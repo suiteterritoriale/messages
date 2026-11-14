@@ -578,3 +578,22 @@ class AddressBookEntryKindChoices(models.TextChoices):
     INDIVIDUAL = "individual", "individual"
     ORG = "org", "org"
     GROUP = "group", "group"
+
+
+class ThreadingSenderAuth(StrEnum):
+    """Accepted values for ``settings.MESSAGES_THREADING_MIN_SENDER_AUTH``.
+
+    The setting is a minimum: an inbound message joins an existing thread
+    only when its sender-auth verdict (``postmark["auth"]``) is at least this
+    good, worst to best: forged < unverified < verified. So ``forged`` lets
+    every message thread, ``unverified`` keeps forged ones out, and
+    ``verified`` admits verified senders only. See
+    ``core.mda.inbound_create.sender_may_thread``.
+    """
+
+    #: Any message, even one marked forged.
+    FORGED = "forged"
+    #: Unverified senders too, but not forged ones.
+    UNVERIFIED = "unverified"
+    #: Only verified senders (or ``inbound_auth`` disabled, which cannot tell).
+    VERIFIED = "verified"

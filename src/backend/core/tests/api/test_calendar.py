@@ -51,6 +51,7 @@ from core.services.calendar.tasks import (
     _lock_busy_delay,
     calendar_apply_reply_task,
 )
+from core.services.dns.resolver import ServfailError
 
 
 class _SilentHandler(WSGIRequestHandler):
@@ -4356,6 +4357,7 @@ def _run_apply_reply_task(apply_reply_results, retries=0, **kwargs):
     return service.apply_reply
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_retries_a_transient_caldav_error():
     apply_reply = _run_apply_reply_task(
         [
@@ -4366,11 +4368,13 @@ def test_apply_reply_task_retries_a_transient_caldav_error():
     assert apply_reply.call_count == 2
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_does_not_retry_a_permanent_caldav_error():
     apply_reply = _run_apply_reply_task([CalDAVError("forbidden", status_code=403)])
     assert apply_reply.call_count == 1
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_does_not_give_the_url_of_a_failure(caplog):
     error = CalDAVError("PUT http://caldav.example/alice/event.ics", status_code=403)
     service = mock.Mock()
@@ -4395,6 +4399,7 @@ def test_apply_reply_task_does_not_give_the_url_of_a_failure(caplog):
     assert "caldav.example" not in str(result)
 
 
+@pytest.mark.django_db()
 @pytest.mark.parametrize(
     "error",
     [ConnectionInterrupted(connection=None), RedisConnectionError("down")],
@@ -4424,6 +4429,7 @@ def _lock_key(uid="event-1", organizer="user@example.com"):
     )
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_holds_a_lock_for_the_event():
     key = _lock_key(organizer="organizer@example.com")
     seen = []
@@ -4449,6 +4455,7 @@ def test_apply_reply_lock_is_for_one_event():
     assert _lock_key("event-1") != _lock_key("event-1", "other@example.com")
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_keeps_the_lock_of_another_task():
     key = _lock_key()
 
@@ -4464,6 +4471,7 @@ def test_apply_reply_task_keeps_the_lock_of_another_task():
         cache.delete(key)
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_retries_after_its_time_limit():
     apply_reply = _run_apply_reply_task(
         [SoftTimeLimitExceeded(), {"applied": True, "reason": "applied"}]
@@ -4471,6 +4479,7 @@ def test_apply_reply_task_retries_after_its_time_limit():
     assert apply_reply.call_count == 2
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_tries_again_later_while_the_lock_is_busy(settings):
     settings.CELERY_TASK_ALWAYS_EAGER = False
     key = _lock_key()
@@ -4499,6 +4508,7 @@ def test_apply_reply_task_tries_again_later_while_the_lock_is_busy(settings):
     assert kwargs["retries"] == 3
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_stops_when_the_lock_stays_busy(settings):
     settings.CELERY_TASK_ALWAYS_EAGER = False
     key = _lock_key()
@@ -4520,6 +4530,7 @@ def test_apply_reply_task_stops_when_the_lock_stays_busy(settings):
     assert requeue.call_count == 0
 
 
+@pytest.mark.django_db()
 def test_eager_apply_reply_task_waits_for_the_lock(settings):
     settings.CELERY_TASK_ALWAYS_EAGER = True
     key = _lock_key()
@@ -4725,16 +4736,28 @@ class TestApplyReplyInboundE2E:
         "symbols, expected",
         [
             # Another domain signed the message and the From domain has no
-            # DMARC policy. The message shows as verified, but the From address
-            # is not proven.
+            # DMARC policy.
             (
                 {"R_DKIM_ALLOW": {"options": ["attacker.example:s=mail"]}},
                 "NEEDS-ACTION",
             ),
             ({"R_DKIM_ALLOW": {"options": ["corp.example:s=mail"]}}, "ACCEPTED"),
+            # DMARC passes with SPF only: no aligned signature.
             (
                 {
                     "R_DKIM_ALLOW": {"options": ["esp.example:s=mail"]},
+                    "DMARC_POLICY_ALLOW": {"score": -0.5},
+                },
+                "NEEDS-ACTION",
+            ),
+            # A subdomain signed the message: DMARC must pass too.
+            (
+                {"R_DKIM_ALLOW": {"options": ["mail.corp.example:s=mail"]}},
+                "NEEDS-ACTION",
+            ),
+            (
+                {
+                    "R_DKIM_ALLOW": {"options": ["mail.corp.example:s=mail"]},
                     "DMARC_POLICY_ALLOW": {"score": -0.5},
                 },
                 "ACCEPTED",
@@ -4792,9 +4815,10 @@ class TestApplyReplyInboundE2E:
                 {"DMARC_NA": {"options": ["No domain in From header"]}},
                 "NEEDS-ACTION",
             ),
-            # No DMARC result, for example after a DNS failure.
+            # The DMARC lookup of rspamd fails.
+            ({"inbound_auth": "rspamd"}, {"DMARC_DNSFAIL": {}}, "NEEDS-ACTION"),
+            # No DMARC result.
             ({"inbound_auth": "rspamd"}, {}, "NEEDS-ACTION"),
-            ({"inbound_auth": "native"}, {}, "NEEDS-ACTION"),
             ({}, {}, "NEEDS-ACTION"),
         ],
     )
@@ -4820,6 +4844,57 @@ class TestApplyReplyInboundE2E:
         ):
             self._deliver(str(mailbox), uid)
 
+        assert self._partstat(calendar_url, uid) == expected
+
+    @pytest.mark.parametrize(
+        "spam_config, dmarc_lookup, expected",
+        [
+            ({"inbound_auth": "native"}, [[]], "ACCEPTED"),
+            ({"inbound_auth": "native"}, [["v=DMARC1; p=none"]], "ACCEPTED"),
+            ({"inbound_auth": "native"}, [["v=DMARC1; p=reject"]], "NEEDS-ACTION"),
+            (
+                {"inbound_auth": "native"},
+                ServfailError("_dmarc.corp.example", "TXT"),
+                "NEEDS-ACTION",
+            ),
+            # The shadow mode has a DMARC result, the mode in use has none.
+            (
+                {"inbound_auth": "rspamd", "inbound_auth_shadow": "native"},
+                [[]],
+                "NEEDS-ACTION",
+            ),
+        ],
+    )
+    def test_unverified_reply_in_native_mode(
+        self,
+        settings,
+        mailbox,
+        caldav_channel,
+        radicale_with_calendar,
+        spam_config,
+        dmarc_lookup,
+        expected,
+    ):
+        settings.CALDAV_ITIP_REPLY_ENABLED = True
+        settings.SPAM_CONFIG = spam_config
+        calendar_url, put_event = radicale_with_calendar
+        uid = "e2e-native@example.com"
+        self._seed(put_event, uid, str(mailbox))
+
+        # One lookup only: the result comes from the evaluation that gave the
+        # verdict.
+        with (
+            mock.patch(
+                "core.mda.dmarc.dmarc_txt_values", side_effect=dmarc_lookup
+            ) as lookup,
+            mock.patch(
+                "core.mda.spam.call_rspamd",
+                return_value=("no action", None, {"symbols": {}}),
+            ),
+        ):
+            self._deliver(str(mailbox), uid)
+
+        lookup.assert_called_once_with("_dmarc.corp.example")
         assert self._partstat(calendar_url, uid) == expected
 
     @pytest.mark.parametrize(
