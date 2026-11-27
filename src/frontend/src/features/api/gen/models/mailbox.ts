@@ -31,7 +31,9 @@ identity mailbox. */
   readonly is_shared: boolean;
   /** @nullable */
   readonly role: MailboxRole;
-  /** Return the number of threads with unread messages in the mailbox. */
+  /** Return the number of unread threads in the inbox of the mailbox. */
+  readonly count_unread_inbox: number;
+  /** Return the number of unread threads in the mailbox, all folders included. */
   readonly count_unread_threads: number;
   /** Return the number of threads in the mailbox. */
   readonly count_threads: number;

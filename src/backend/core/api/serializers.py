@@ -403,6 +403,7 @@ class MailboxSerializer(AbilitiesModelSerializer):
     name = serializers.SerializerMethodField(read_only=True)
     domain_id = serializers.UUIDField(read_only=True)
     role = serializers.SerializerMethodField(read_only=True)
+    count_unread_inbox = serializers.SerializerMethodField(read_only=True)
     count_unread_threads = serializers.SerializerMethodField(read_only=True)
     count_threads = serializers.SerializerMethodField(read_only=True)
     count_delivering = serializers.SerializerMethodField(read_only=True)
@@ -420,6 +421,7 @@ class MailboxSerializer(AbilitiesModelSerializer):
             "is_identity",
             "is_shared",
             "role",
+            "count_unread_inbox",
             "count_unread_threads",
             "count_threads",
             "count_delivering",
@@ -466,6 +468,13 @@ class MailboxSerializer(AbilitiesModelSerializer):
         cache_key = f"_counts_{instance.pk}"
         if not hasattr(self, cache_key):
             counts = instance.thread_accesses.aggregate(
+                # The threads the Inbox folder lists: active ones, minus the
+                # spam the threads list leaves out by default.
+                count_unread_inbox=Count(
+                    "id",
+                    filter=models.ThreadAccess.unread_filter()
+                    & Q(thread__has_active=True, thread__is_spam=False),
+                ),
                 count_unread_threads=Count(
                     "id",
                     filter=models.ThreadAccess.unread_filter(),
@@ -515,8 +524,12 @@ class MailboxSerializer(AbilitiesModelSerializer):
             setattr(self, cache_key, counts)
         return getattr(self, cache_key)
 
+    def get_count_unread_inbox(self, instance) -> int:
+        """Return the number of unread threads in the inbox of the mailbox."""
+        return self._get_cached_counts(instance)["count_unread_inbox"]
+
     def get_count_unread_threads(self, instance) -> int:
-        """Return the number of threads with unread messages in the mailbox."""
+        """Return the number of unread threads in the mailbox, all folders included."""
         return self._get_cached_counts(instance)["count_unread_threads"]
 
     def get_count_threads(self, instance) -> int:
