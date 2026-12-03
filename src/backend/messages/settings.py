@@ -38,6 +38,9 @@ logger = logging.getLogger(__name__)
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# Every recorded refusal clears up to this many past days of its entry.
+MAX_REFUSED_RECIPIENTS_RETENTION_DAYS = 366
+
 
 def get_release():
     """
@@ -681,6 +684,20 @@ class Base(Configuration):
     MESSAGES_ACCEPT_ALL_EMAILS = values.BooleanValue(
         default=False,
         environ_name="MESSAGES_ACCEPT_ALL_EMAILS",
+        environ_prefix=None,
+    )
+
+    # Recipients refused at RCPT time, kept in Redis per domain for the admin
+    # panel. 0 for either disables the recording. Off by default: it keeps the
+    # sender and client IP of the attempts.
+    MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS = values.PositiveIntegerValue(
+        0,
+        environ_name="MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS",
+        environ_prefix=None,
+    )
+    MESSAGES_REFUSED_RECIPIENTS_MAX_PER_DOMAIN = values.PositiveIntegerValue(
+        300,
+        environ_name="MESSAGES_REFUSED_RECIPIENTS_MAX_PER_DOMAIN",
         environ_prefix=None,
     )
 
@@ -1824,6 +1841,13 @@ class Base(Configuration):
                     "PUSH_VAPID_SUBJECT must be a 'mailto:' or 'https:' URI "
                     f"(RFC 8292); got {subject!r}."
                 )
+
+        days = cls.MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS
+        if days > MAX_REFUSED_RECIPIENTS_RETENTION_DAYS:
+            raise ValueError(
+                f"MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS={days} is above "
+                f"{MAX_REFUSED_RECIPIENTS_RETENTION_DAYS}."
+            )
 
 
 class Build(Base):

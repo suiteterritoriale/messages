@@ -8,6 +8,7 @@ export enum FEATURE_KEYS {
     MAILDOMAIN_CREATE = 'maildomain_create',
     MAILDOMAIN_MANAGE_ACCESSES = 'maildomain_manage_accesses',
     MAILDOMAIN_MANAGE_TOTP = 'maildomain_manage_totp',
+    MAILDOMAIN_REFUSED_RECIPIENTS = 'maildomain_refused_recipients',
     THREAD_SPLIT = 'thread_split',
     THREAD_SNIPPET = 'thread_snippet',
 }
@@ -37,6 +38,8 @@ export const useFeatureFlag = (featureKey: FEATURE_KEYS) => {
             return config.FEATURE_MAILDOMAIN_MANAGE_ACCESSES === true;
         case FEATURE_KEYS.MAILDOMAIN_MANAGE_TOTP:
             return config.FEATURE_MAILDOMAIN_MANAGE_TOTP === true;
+        case FEATURE_KEYS.MAILDOMAIN_REFUSED_RECIPIENTS:
+            return config.FEATURE_MAILDOMAIN_REFUSED_RECIPIENTS === true;
         case FEATURE_KEYS.THREAD_SPLIT:
             return config.FEATURE_THREAD_SPLIT === true;
         case FEATURE_KEYS.THREAD_SNIPPET:

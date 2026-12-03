@@ -5,6 +5,7 @@ import { Link } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { AdminMailDomainProvider, useAdminMailDomain } from "@/features/providers/admin-maildomain";
 import useAbility, { Abilities } from "@/hooks/use-ability";
+import { FEATURE_KEYS, useFeatureFlag } from "@/hooks/use-feature";
 import { useDocumentTitle } from "@/hooks/use-document-title";
 import { ErrorPage } from "@/features/ui/components/error-page";
 import { Toaster } from "@/features/ui/components/toaster";
@@ -29,11 +30,13 @@ function AdminLayoutContent({
   const { selectedMailDomain } = useAdminMailDomain();
   const canViewDomainAdmin = useAbility(Abilities.CAN_VIEW_DOMAIN_ADMIN);
   const canImport = useAbility(Abilities.CAN_IMPORT_MAILDOMAIN_MESSAGES, selectedMailDomain);
+  const isRefusedRecipientsEnabled = useFeatureFlag(FEATURE_KEYS.MAILDOMAIN_REFUSED_RECIPIENTS);
   const tabLabels: Record<string, string> = {
     addresses: t("Addresses"),
     dns: t("DNS"),
     signatures: t("Signatures"),
     imports: t("Imports"),
+    "refused-recipients": t("Refused recipients"),
   };
   const domainName = selectedMailDomain?.name || selectedMailDomain?.id;
 
@@ -100,6 +103,12 @@ function AdminLayoutContent({
         label: <ImportsTabLabel maildomainId={selectedMailDomain.id} />,
         to: "/domain/$maildomainId/imports" as const,
         icon: "move_to_inbox",
+    }] : []),
+    ...(isRefusedRecipientsEnabled ? [{
+        id: "refused-recipients",
+        label: t("Refused recipients"),
+        to: "/domain/$maildomainId/refused-recipients" as const,
+        icon: "unsubscribe",
     }] : []),
   ] : [];
 

@@ -43,6 +43,7 @@ export type ConfigRetrieve200 = {
   readonly FEATURE_THREAD_SPLIT: boolean;
   readonly FEATURE_THREAD_SNIPPET: boolean;
   readonly FEATURE_MAILDOMAIN_MANAGE_TOTP: boolean;
+  readonly FEATURE_MAILDOMAIN_REFUSED_RECIPIENTS: boolean;
   /** Number of days after which trashed and spam messages are permanently and automatically deleted. */
   readonly TRASHBIN_CUTOFF_DAYS: number;
   /** Maximum age in seconds for a message to be eligible for manual retry of failed deliveries */
