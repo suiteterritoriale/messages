@@ -139,7 +139,8 @@ class CorrespondentViewSet(
 
         # A correspondent is created for every address a received message carries
         # (spam, newsletters, people in copy), so only the ones the mailbox
-        # wrote to are worth suggesting. The hidden ones are listed too, an
+        # wrote to are worth suggesting, its auto-replies aside: they answer
+        # whoever wrote, spammers included. The hidden ones are listed too, an
         # address of the domain the mailbox never wrote to included.
         # Found from the messages the mailbox sent, their sender being one of
         # its correspondents, rather than from the recipients of its correspondents: its
@@ -150,6 +151,7 @@ class CorrespondentViewSet(
             message__sender__in=correspondents,
             message__is_sender=True,
             message__is_draft=False,
+            message__is_auto_reply=False,
         ).values("correspondent_id")
         queryset = correspondents.filter(Q(id__in=written_to) | Q(is_suggested=False))
 
