@@ -13,7 +13,7 @@ import re
 import uuid
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import StrEnum
 from urllib.parse import quote, unquote, urljoin, urlparse
 from xml.sax.saxutils import escape as xml_escape
@@ -37,7 +37,10 @@ from core.services.calendar.answer import (
     set_schedule_agent_client,
 )
 from core.services.calendar.attendees import attendee_key
-from core.services.calendar.ics_rebuild import rebuild_for_storage
+from core.services.calendar.ics_rebuild import (
+    UnstorableCalendarError,
+    rebuild_for_storage,
+)
 from core.services.calendar.reply import ReplyOutcome, answers_by_key, parse_reply
 from core.services.calendar.reply_order import (
     ReplyOrder,
@@ -115,6 +118,26 @@ def _format_utc(dt):
     return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+_UNUSABLE = object()
+
+
+def _event_date(component, name):
+    """The date or datetime of ``component``'s ``name`` property.
+
+    None when absent. ``_UNUSABLE`` when it cannot be read: repeated (a list),
+    unparseable (icalendar raises on access), or not a single date or
+    datetime (``VALUE=PERIOD``).
+    """
+    prop = component.get(name)
+    if prop is None:
+        return None
+    try:
+        value = prop.dt
+    except Exception:  # pylint: disable=broad-exception-caught
+        return _UNUSABLE
+    return value if isinstance(value, date) else _UNUSABLE
+
+
 class CalDAVError(Exception):
     """CalDAV protocol or server error.
 
@@ -153,6 +176,14 @@ def _no_change_reason(outcomes):
     if ReplyOutcome.APPLIED in outcomes:
         return ReplyOutcome.SUPERSEDED
     return outcomes[0]
+
+
+def _rebuild(cal):
+    """``rebuild_for_storage``, with a refusal as a CalDAVError."""
+    try:
+        return rebuild_for_storage(cal)
+    except UnstorableCalendarError as exc:
+        raise CalDAVError("This event cannot be stored: its data is invalid.") from exc
 
 
 class CalDAVService:  # pylint: disable=too-many-instance-attributes
@@ -730,8 +761,13 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             logger.warning("Could not parse conflicting event", exc_info=True)
             return None
         for comp in cal.walk("VEVENT"):
-            dtstart = comp.get("DTSTART")
-            dtend = comp.get("DTEND")
+            start = _event_date(comp, "DTSTART")
+            end = _event_date(comp, "DTEND")
+            if _UNUSABLE in (start, end):
+                # Unreadable, repeated or of the wrong type: one such event
+                # in a calendar must not fail every conflict check.
+                logger.warning("Skipping conflicting event with an unusable date")
+                continue
             uid = comp.get("UID")
             # All-day events carry a ``date`` (not ``datetime``) — surface
             # the distinction so the UI can format without TZ conversion.
@@ -739,17 +775,12 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             # converts to local time; for users west of UTC the date can
             # display as the day *before*. The ``all_day`` flag lets the
             # client opt into a date-only formatter for those.
-            all_day = bool(
-                dtstart
-                and hasattr(dtstart, "dt")
-                and not isinstance(dtstart.dt, datetime)
-            )
             return {
                 "uid": str(uid) if uid else None,
                 "summary": str(comp.get("SUMMARY") or "Untitled event"),
-                "start": dtstart.dt.isoformat() if dtstart else None,
-                "end": dtend.dt.isoformat() if dtend else None,
-                "all_day": all_day,
+                "start": start.isoformat() if start else None,
+                "end": end.isoformat() if end else None,
+                "all_day": bool(start) and not isinstance(start, datetime),
                 "calendar_name": calendar_name,
             }
         return None
@@ -766,7 +797,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             raise CalDAVError(
                 "An answer to an invitation cannot be added to a calendar."
             )
-        cal = rebuild_for_storage(cal)
+        cal = _rebuild(cal)
         # A personal import must not send invitations to every attendee
         # when the calendar owner is the organizer.
         set_schedule_agent_client(cal)
@@ -801,7 +832,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                 "RSVP would not notify the organizer."
             )
 
-        cal = rebuild_for_storage(cal)
+        cal = _rebuild(cal)
 
         self._write_answer(calendar["id"], cal, identity, response)
         return True
