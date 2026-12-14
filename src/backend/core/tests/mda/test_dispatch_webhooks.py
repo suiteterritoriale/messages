@@ -399,8 +399,9 @@ class TestBuildJmapEmail:
 
     def test_attachments_stripped_of_parser_extensions(self):
         """Attachment parts keep their JMAP metadata but drop the
-        parser's ``content`` bytes and ``sha256`` extension — neither is
-        strict JMAP, and raw bytes aren't JSON-serialisable."""
+        parser's ``content`` bytes and its ``sha256``, ``isEncodingProblem``
+        and ``defects`` extensions: none is strict JMAP, and raw bytes aren't
+        JSON-serialisable."""
         parsed = {
             "subject": "x",
             "from": [{"email": "a@x"}],
@@ -425,6 +426,8 @@ class TestBuildJmapEmail:
                     "cid": "img1",
                     "content": b"\x89PNG\r\n",
                     "sha256": "deadbeef",
+                    "isEncodingProblem": True,
+                    "_ext": {"defects": ["InvalidBase64Defect"]},
                 },
             ],
         }
@@ -437,6 +440,8 @@ class TestBuildJmapEmail:
         # Project extensions are stripped — bytes never travel in the body.
         assert "content" not in email["attachments"][0]
         assert "sha256" not in email["attachments"][0]
+        assert "isEncodingProblem" not in email["attachments"][0]
+        assert "_ext" not in email["attachments"][0]
         assert email["attachments"][0]["blobId"] is None
 
 
@@ -2579,7 +2584,7 @@ class TestPipelineRetry:
     ):
         """Past the 48h window a still-failing blocking webhook stops
         holding: the message is delivered (never dropped), stamped
-        ``X-StMsg-Processing-Failed``, and forced to the inbox so the
+        ``postmark["processing"]``, and forced to the inbox so the
         warning banner is actually seen."""
         mailbox = factories.MailboxFactory()
         raw_data = (
@@ -3412,8 +3417,8 @@ class TestFinalizeStepIsolation:
 @pytest.mark.django_db
 class TestDeferralDelivery:
     """When a blocking webhook fails persistently past ``DEFERRAL_MAX_AGE``,
-    the message is delivered anyway — stamped with the ``X-StMsg-Processing-
-    Failed`` marker, forced to the inbox (``is_spam=False``), and the
+    the message is delivered anyway, stamped ``postmark["processing"]``,
+    forced to the inbox (``is_spam=False``), and the
     autoreply is suppressed."""
 
     @patch("core.mda.autoreply.try_send_autoreply")

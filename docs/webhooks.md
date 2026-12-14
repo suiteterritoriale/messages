@@ -232,15 +232,14 @@ trade against stalling all inbound; the `ERROR` log is your signal to fix it.
 processing step can neither pin a row forever nor lose mail. If a step
 is still failing **48 hours** after the message arrived, we stop holding
 and **deliver the message anyway** — landed in the inbox (`is_spam=False`
-so it isn't buried) and stamped with an `X-StMsg-Processing-Failed`
-marker. The web UI reads that marker and shows a prominent warning banner
+so it isn't buried) and marked as not fully processed. The web UI reads
+that marker and shows a prominent warning banner
 (the same surface as the unverified-sender warning), so the recipient
 knows the message bypassed a processing step and can review it with
 caution. Nothing is ever silently dropped; if the step recovers within
-the window, the next sweep delivers normally with no marker. (That
-`X-StMsg-Processing-Failed` marker rides in the stored MIME as an
-`X-StMsg-*` header; sender-supplied `X-StMsg-*` headers are stripped at
-ingest, so a malicious **sender** can't forge it to fake a bypassed check.)
+the window, the next sweep delivers normally with no marker. (The marker is
+kept in the message's `postmark`, not in its MIME headers, so a
+**sender** can't forge it.)
 
 The mechanism is generic: a blocking webhook is the trigger today, but
 any step that returns `RETRY` (e.g. a persistently-unreachable spam

@@ -21,7 +21,7 @@
 
 ### Mail Transfer Layer
 
-- **MTA-In (Inbound)**: Postfix server with Python-based recipient validation
+- **MTA-In (Inbound)**: pymta, a Python SMTP server that checks recipients and delivers through the backend during the SMTP session
 - **Outbound delivery**: Celery‑based SMTP delivery (direct to MX or via relay), with optional SOCKS proxying
 - **Mail Processing Agent**: rspamd for spam filtering and mail processing
 

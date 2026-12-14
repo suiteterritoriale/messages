@@ -57,7 +57,9 @@ const loadAuth = async (): Promise<AuthTestContext> => {
     status: 200,
     json: () => Promise.resolve({ csrf_token: "csrf-from-exchange" }),
   });
-  vi.stubGlobal("fetch", fetchMock);
+  // i18next may still be loading its locales.
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    String(url).startsWith("/locales/") ? new Promise(() => {}) : fetchMock(url, init));
   const reload = vi.fn();
   vi.stubGlobal("location", { ...window.location, reload });
 

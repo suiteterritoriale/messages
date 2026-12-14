@@ -92,7 +92,7 @@ _JUNK_VERBS = ("NOOP", "RSET", "VRFY", "HELP")
 _LAST_OF_A_GROUP = frozenset({"EHLO", "HELO", "STARTTLS", "DATA"})
 
 # Message bytes are held in blocks of this size: see _Body. The image sets
-# MALLOC_MMAP_THRESHOLD_ to the same value (Dockerfile.pymta).
+# MALLOC_MMAP_THRESHOLD_ to the same value (Dockerfile).
 _DATA_BLOCK = 65536
 # Lines of a message read before the event loop gets a turn.
 _DATA_LINES_PER_TURN = 1024

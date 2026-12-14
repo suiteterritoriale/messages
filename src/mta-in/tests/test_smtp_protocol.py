@@ -128,16 +128,13 @@ def _ehlo_keywords(reply: bytes) -> set[str]:
     return keywords
 
 
-def test_ehlo_advertises_only_the_pinned_extensions(mta_impl):
+def test_ehlo_advertises_only_the_pinned_extensions():
     """Nothing unreviewed reaches the wire, in either phase of the session.
 
     Both halves are checked because the reply differs inside TLS (STARTTLS is
     no longer offered), and a keyword offered only there, as AUTH once was,
     is invisible to a plaintext-only check.
     """
-    if mta_impl == "postfix":
-        pytest.skip("Postfix advertises its own set; this pins pymta's")
-
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.connect((MTA_HOST, 25))
         s.settimeout(10)
@@ -165,16 +162,11 @@ def test_ehlo_advertises_only_the_pinned_extensions(mta_impl):
             tls.send(b"QUIT\r\n")
 
 
-def test_starttls_negotiation(mta_impl):
+def test_starttls_negotiation():
     """STARTTLS is advertised, the handshake completes, and mail flows after it.
 
-    Only the pymta test image has a cert wired (baked into the runtime-dev stage
-    of Dockerfile.pymta); the Postfix dev config has none, so it does not
-    advertise STARTTLS at all.
+    The cert is baked into the runtime-dev stage of the Dockerfile.
     """
-    if mta_impl == "postfix":
-        pytest.skip("no cert wired in the Postfix dev image, so STARTTLS is off")
-
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.connect((MTA_HOST, 25))
         s.settimeout(10)
@@ -209,16 +201,13 @@ def test_starttls_negotiation(mta_impl):
             assert tls.recv(1024).startswith(b"221")
 
 
-def test_starttls_resets_envelope_state(mta_impl):
+def test_starttls_resets_envelope_state():
     """A transaction started before STARTTLS must not survive it.
 
     RFC 3207 §4.2. If MAIL FROM leaked across the handshake, a peer could set up
     an envelope in plaintext and have it accepted as though it had been given
     inside the encrypted session.
     """
-    if mta_impl == "postfix":
-        pytest.skip("no cert wired in the Postfix dev image, so STARTTLS is off")
-
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.connect((MTA_HOST, 25))
         s.settimeout(10)
@@ -271,23 +260,17 @@ def test_connection_limits(mock_api_server):
     assert all(results)
 
 
-def test_per_ip_connection_cap(mta_impl):
+def test_per_ip_connection_cap():
     """One source cannot take every connection slot, and is refused politely.
 
     The share is a fraction of PYMTA_MAX_SESSIONS_TOTAL rather than a fixed
     number, so this asserts the shape (some refused, not all held) rather than
     an exact count.
 
-    pymta-only: the shipped Postfix config disables per-client limits outright
-    with ``smtpd_client_event_limit_exceptions = static:all``.
-
     The point is not just that excess connections fail, but that they get a 421
     and a close rather than a hang. A sender that hangs holds its own queue slot
     and retries slowly; one that gets 421 backs off and comes back.
     """
-    if mta_impl != "pymta":
-        pytest.skip("Postfix ships with per-client limits disabled")
-
     held = []
     refused = 0
     try:
@@ -325,9 +308,7 @@ def test_per_ip_connection_cap(mta_impl):
     "n_recipients, will_fail",
     [
         (99, False),
-        # Just over the 100 cap, not wildly over. Postfix sleeps about a second
-        # per error once past its soft limit, so 1200 recipients cost 41s of
-        # wall clock and proved nothing that 150 does not.
+        # Just over the 100 cap, not wildly over: see below.
         (150, True),
     ],
 )
@@ -351,8 +332,7 @@ def test_max_recipients(smtp_client, mock_api_server, n_recipients, will_fail):
         #
         # Keep the overshoot small. Enough rejections to spend
         # PYMTA_MAX_ERRORS_PER_SESSION would drop the session, which passes this
-        # test for the wrong reason, and Postfix sleeps about a second per error
-        # past its soft limit.
+        # test for the wrong reason.
         refused = smtp_client.send_message(msg)
         assert refused, "nothing was refused past the recipient cap"
         assert len(refused) == n_recipients - 100, sorted(refused)[:5]

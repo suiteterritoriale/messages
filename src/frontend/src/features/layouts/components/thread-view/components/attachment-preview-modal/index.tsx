@@ -8,6 +8,7 @@ import { isNativePlatform } from "@/features/native/platform";
 import { useNativeDownload } from "@/features/native/use-native-download";
 import MailHelper from "@/features/utils/mail-helper";
 import type { Attachment, Message } from "@/features/api/gen/models";
+import type { DriveConfig } from "@/features/config/resolve";
 import type { DriveFile } from "@/features/forms/components/message-form/drive-attachment-picker";
 import { AttachmentPreviewSidebar } from "./sidebar";
 import { withoutPrintAction } from "./without-print-action";
@@ -65,9 +66,9 @@ export const AttachmentPreviewModal = () => {
     const resolved = useMemo<ResolvedAttachment[]>(() => {
         if (!messages) return [];
         return messages.flatMap((message) =>
-            resolveMessageAttachments(message, DRIVE.preview_url),
+            resolveMessageAttachments(message, DRIVE),
         );
-    }, [messages, DRIVE.preview_url]);
+    }, [messages, DRIVE]);
 
     const messagesFiles = useMemo(() => resolved.map((r) => r.file), [resolved]);
     // When the opener supplies its own files (a draft compose form), they take
@@ -246,10 +247,10 @@ export const AttachmentPreviewModal = () => {
 /**
  * Extracts the previewable attachments of a single message — both regular
  * blobs (via ``message.attachments``) and Drive files (extracted from the
- * HTML body via ``MailHelper.extractDriveAttachmentsFromHtmlBody``).
+ * HTML body via ``MailHelper.getDriveAttachmentsFromHtmlBody``).
  */
-function resolveMessageAttachments(message: Message, drivePreviewBaseUrl: string): ResolvedAttachment[] {
-    const senderName = message.sender.name || message.sender.email;
+function resolveMessageAttachments(message: Message, drive: DriveConfig): ResolvedAttachment[] {
+    const senderName = MailHelper.displayName(message.sender.name) || message.sender.email;
     const baseOrigin: AttachmentOrigin = {
         messageId: message.id,
         senderName,
@@ -259,14 +260,15 @@ function resolveMessageAttachments(message: Message, drivePreviewBaseUrl: string
         isSender: message.is_sender,
     };
 
-    const regular: ResolvedAttachment[] = message.attachments.map((attachment) => ({
+    // A withheld attachment has no content to preview.
+    const regular: ResolvedAttachment[] = message.attachments.filter((attachment) => !attachment.isEncodingProblem).map((attachment) => ({
         file: AttachmentHelper.toFilePreviewType(attachment),
         origin: baseOrigin,
     }));
 
-    const driveFiles = collectDriveFiles(message);
+    const driveFiles = collectDriveFiles(message, drive.file_url);
     const drives: ResolvedAttachment[] = driveFiles.map((file) => ({
-        file: AttachmentHelper.driveFileToFilePreviewType(file, drivePreviewBaseUrl),
+        file: AttachmentHelper.driveFileToFilePreviewType(file, drive.preview_url),
         origin: { ...baseOrigin, driveUrl: file.url },
     }));
 
@@ -279,13 +281,13 @@ function resolveMessageAttachments(message: Message, drivePreviewBaseUrl: string
  * extraction already done by ThreadMessage so the modal stays in sync
  * with what's visible in the conversation pane.
  */
-function collectDriveFiles(message: Message): DriveFile[] {
+function collectDriveFiles(message: Message, driveUrl: string): DriveFile[] {
     if (message.htmlBody.length === 0) return [];
     const collected: DriveFile[] = [];
     for (const part of message.htmlBody) {
-        const partContent = part?.content || "";
-        const [, attachments] = MailHelper.extractDriveAttachmentsFromHtmlBody(partContent);
-        collected.push(...attachments);
+        if ((part?.type || "text/html") === "text/html") {
+            collected.push(...MailHelper.getDriveAttachmentsFromHtmlBody(part?.content || "", driveUrl));
+        }
     }
     return collected;
 }

@@ -18,7 +18,7 @@ validating it buys nothing — and skipping it means attacker-controlled mail
 import logging
 from typing import Any, Dict, Optional, Set, Tuple
 
-from dkim import ARC, CV_Pass, arc_verify
+from dkim import ARC, CV_Fail, CV_Pass, ValidationError
 from dkim.util import parse_tag_value
 
 from core.mda.addresses import ascii_lower
@@ -102,16 +102,56 @@ def arc_dns_txt(name, timeout=5):  # pylint: disable=unused-argument
 _MAX_ARC_INSTANCES = 20
 
 # Upper bound on key lookups for one message, and the cap that actually bounds
-# the DNS cost of a forged chain. ``ARC.verify`` walks every instance looking
-# up both the ARC-Message-Signature and the ARC-Seal key, so the instance cap
-# alone still allows ~40 recursive-from-root resolutions, and only the
-# *outermost* d= is checked against the allowlist, so every inner d=/s= is
-# attacker-chosen and may point at a deliberately slow authoritative server.
-# At DNS_RESOLVER_MAX_RESOLUTION_TIME each, that is an inbound worker held for
-# minutes by one message. A genuine chain resolves a handful of keys, so this
-# only ever bites forgeries; past it the lookups return "no key", which fails
-# the chain into ``untrusted`` rather than into a retry hold.
+# the DNS cost of a chain. The key of every ARC-Seal is looked up, and only the
+# *outermost* d= is checked against the allowlist, so every inner d=/s= may be
+# attacker-chosen and point at a deliberately slow authoritative server. At
+# DNS_RESOLVER_MAX_RESOLUTION_TIME each, up to the instance cap, that is an
+# inbound worker held for minutes by one message. A name is looked up once per
+# message, so 8 lookups are about 8 hops, more than real chains have. Past it
+# the lookups return "no key", which fails the chain into ``untrusted`` rather
+# than into a retry hold.
 _MAX_ARC_DNS_LOOKUPS = 8
+
+
+class _Chain(ARC):
+    """An ARC chain verified without the work that cannot change its verdict.
+
+    dkimpy verifies both signatures of every instance, outermost first, then
+    fails the chain. Here:
+
+    - it stops at the first instance that fails the chain. No one but a trusted
+      sealer can make the outermost one verify, so a forged chain costs one;
+    - only the outermost ``ARC-Message-Signature`` is verified, the only one
+      that has to be (RFC 8617 5.2) and that dkimpy counts. The body is hashed
+      once, not once per instance.
+    """
+
+    is_outermost = True
+
+    def verify_instance(self, arc_headers_w_instance, instance, dnsfunc=None):
+        """dkimpy's result for the instance; raises when it fails the chain."""
+        self.is_outermost = instance == max(i for i, _ in arc_headers_w_instance)
+        result = super().verify_instance(
+            arc_headers_w_instance, instance, dnsfunc=dnsfunc
+        )
+        if (
+            not result["as-valid"]
+            or result["cv"] == CV_Fail
+            or (self.is_outermost and not result["ams-valid"])
+        ):
+            raise ValidationError(f"ARC instance {instance} fails the chain")
+        return result
+
+    def verify_sig(self, sig, include_headers, sig_header, dnsfunc):
+        """False, without a look, for the AMS of an inner instance."""
+        if not self.is_outermost and sig_header[0].lower() == b"arc-message-signature":
+            return False
+        return super().verify_sig(sig, include_headers, sig_header, dnsfunc)
+
+
+def arc_verify(raw_data: bytes, dnsfunc) -> Tuple[Any, list, str]:
+    """``dkim.arc_verify`` on a ``_Chain``."""
+    return _Chain(raw_data).verify(dnsfunc=dnsfunc)
 
 
 def _sealer_trusted(sealer: Optional[str], trusted: Set[str]) -> bool:
@@ -261,9 +301,12 @@ def arc_result(raw_data: bytes, trusted_sealers: Set[str]) -> Dict[str, Any]:
     # --- The outermost sealer could be trusted: verify the chain (crypto+DNS).
     dns_incomplete = False
     lookups = 0
+    answers: Dict[bytes, Optional[bytes]] = {}
 
     def _tracking_dnsfunc(name, timeout=5):
         nonlocal dns_incomplete, lookups
+        if name in answers:
+            return answers[name]
         if lookups >= _MAX_ARC_DNS_LOOKUPS:
             # Refused, not failed: reported as "no key" so the chain settles
             # into untrusted. Raising here would set dns_incomplete and hold
@@ -276,7 +319,8 @@ def arc_result(raw_data: bytes, trusted_sealers: Set[str]) -> Dict[str, Any]:
             return None
         lookups += 1
         try:
-            return arc_dns_txt(name, timeout=timeout)
+            answers[name] = arc_dns_txt(name, timeout=timeout)
+            return answers[name]
         except Exception:  # pylint: disable=broad-exception-caught
             # Only a lookup that did not complete is indeterminate. A settled
             # "this sealer publishes no key" comes back as None: the seal can

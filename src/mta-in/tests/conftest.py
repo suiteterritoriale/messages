@@ -22,19 +22,12 @@ MDA_API_SECRET = os.getenv("MDA_API_SECRET")
 MTA_HOST = os.getenv("MTA_HOST")
 MTA_PORT = int(os.getenv("MTA_PORT", "25"))
 
-# When MTA_METRICS_URL is set (only by the pymta test runner) the metrics
-# tests in tests/test_metrics.py become exercisable. The Postfix-based
-# implementation has no Prometheus endpoint, so those tests skip on it.
+# The metrics tests in tests/test_metrics.py skip when MTA_METRICS_URL is unset.
 MTA_METRICS_URL = os.getenv("MTA_METRICS_URL")
 
-# pymta.mda_async.ENVELOPED_CONTENT_TYPE, spelled out: this file also runs
-# against the Postfix image.
+# pymta.mda_async.ENVELOPED_CONTENT_TYPE, spelled out so the mock MDA checks
+# the wire form rather than pymta's own constant.
 ENVELOPED_CONTENT_TYPE = "application/vnd.stmsg.mta-delivery"
-
-# Tag tests with the implementation under test, exposed through the
-# `mta_impl` fixture below. Useful for skipping the few tests that assert
-# implementation-specific behaviour (e.g. metrics-shape).
-MTA_IMPL = os.getenv("MTA_IMPL", "postfix")
 
 
 class MockAPIServer:
@@ -78,8 +71,8 @@ class MockAPIServer:
             if h != payload["body_hash"]:
                 return JSONResponse(status_code=401, content={"detail": "Invalid body hash"})
 
-            # pymta sends the envelope as the first line of the body, the
-            # milter as JWT claims. Present both the same way to the tests.
+            # A deliver request carries the envelope as the first line of the
+            # body. A check request is JSON.
             if request.headers.get("Content-Type") == ENVELOPED_CONTENT_TYPE:
                 head, _, raw_data = raw_data.partition(b"\n")
                 # The session id stays the signed claim, as on the real MDA.
@@ -206,12 +199,6 @@ def smtp_client():
         client.quit()
     except smtplib.SMTPServerDisconnected:
         pass
-
-
-@pytest.fixture
-def mta_impl() -> str:
-    """Identifier for the implementation under test: ``postfix`` or ``pymta``."""
-    return MTA_IMPL
 
 
 @pytest.fixture

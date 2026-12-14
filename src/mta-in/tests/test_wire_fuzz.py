@@ -1,7 +1,7 @@
 """Fuzzing the pure byte and text transforms: line endings, log quoting, the
 MAIL/RCPT parameter filter and the MDA response reader.
 
-Run with: make fuzz-mta-in-py
+Run with: make fuzz-mta-in
 """
 
 from __future__ import annotations

@@ -3,7 +3,7 @@
 import logging
 from enum import StrEnum
 
-from jmap_email import body_part_text
+from jmap_email import body_part_text, single_from_address
 
 from core.services.calendar.attendees import attendee_key
 from core.services.calendar.untrusted_ics import parse_untrusted_ics
@@ -149,28 +149,15 @@ def evaluate_inbound_reply(parsed_email, auth_verdict, apply_unverified):
     should_apply, flag = decide(auth_verdict, apply_unverified)
     if not should_apply:
         return None, None, None
-    # The parsed addresses keep only the first From header. A check of the
-    # sender can read another one, and rspamd does not check DMARC then.
-    from_headers = [
-        header
-        for header in parsed_email.get("headers") or []
-        if isinstance(header, dict) and (header.get("name") or "").lower() == "from"
-    ]
-    if len(from_headers) > 1:
-        logger.info("iTIP REPLY has %d From headers; skipping", len(from_headers))
+    # One From field holding one mailbox, else the checks of the sender may
+    # have read another address than the one the answer is applied for.
+    sender = single_from_address(parsed_email)
+    if sender is None:
+        logger.info("iTIP REPLY has no single From address; skipping")
         return None, None, None
     # Not ``str.lower()``: it maps some non-ASCII letters to ASCII letters, and
     # the sender would then match the address of another attendee.
-    senders = {
-        attendee_key(address.get("email")) for address in parsed_email.get("from") or []
-    }
-    # ``alice@a.example <bob@b.example>`` gives two addresses. The checks of
-    # the sender can read Bob, and Alice must not get the answer of Bob.
-    # jmap-email keeps only the angle-addr after #884 is released.
-    if len(senders) != 1:
-        logger.info("iTIP REPLY From has %d addresses; skipping", len(senders))
-        return None, None, None
-    (from_addr,) = senders
+    from_addr = attendee_key(sender["email"])
     if not from_addr:
         return None, None, None
     ics = find_reply_ics(parsed_email)

@@ -60,14 +60,14 @@ def _valid_vapid_subject(subject) -> bool:
     401, so we treat a malformed subject as "not configured" rather than sending
     requests doomed to fail.
 
-    BLIND SPOT: this only validates the URI *scheme*, not that the correspondent is
+    BLIND SPOT: this only validates the URI *scheme*, not that the contact is
     real/routable. Apple's push service (Safari) additionally validates the
-    correspondent and rejects a scheme-valid but non-routable domain — e.g. a
-    ``.local``/``localhost`` address like ``mailto:admin@admin.local`` — with a
+    contact and rejects a scheme-valid but non-routable domain (e.g. a
+    ``.local``/``localhost`` address like ``mailto:admin@admin.local``) with a
     **403**, while Chrome/FCM accept it. So a subject can pass this check and
     still break Safari *only*, with no clue beyond the 403 in the send logs.
     That case can't be caught here (it's Apple's runtime decision); configure a
-    real, routable correspondent. ``post_setup`` in settings enforces the scheme so a
+    real, routable contact. ``post_setup`` in settings enforces the scheme so a
     missing/mis-schemed subject fails fast at boot rather than silently here.
     """
     return bool(subject) and (

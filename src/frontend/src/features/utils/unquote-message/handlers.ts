@@ -1,5 +1,20 @@
-import { FORWARD_PATTERNS, REPLY_PATTERNS } from "./constants";
+import { findReplyHeader, FORWARD_PATTERNS } from "./constants";
 import { CustomHandler } from "./types";
+
+/**
+ * `element` and its next siblings, up to one already visited: what follows it
+ * was taken then.
+ */
+const takeFollowing = (element: HTMLElement, visited: Set<HTMLElement>): HTMLElement[] => {
+  const taken: HTMLElement[] = [];
+  let sibling: Element | null = element;
+  while (sibling && !visited.has(sibling as HTMLElement)) {
+    visited.add(sibling as HTMLElement);
+    taken.push(sibling as HTMLElement);
+    sibling = sibling.nextElementSibling;
+  }
+  return taken;
+};
 
 /**
  * Unified email client handlers
@@ -114,15 +129,7 @@ export const HANDLERS: CustomHandler[] = [
   {
     name: "Ymail",
     selector: "div.ymail_android_signature",
-    detect: (element) => {
-      const detectedElements: HTMLElement[] = [element];
-      let sibling = element.nextElementSibling;
-      while (sibling) {
-        detectedElements.push(sibling as HTMLElement);
-        sibling = sibling.nextElementSibling;
-      }
-      return detectedElements;
-    },
+    detect: takeFollowing,
   },
 
   // ==================== Microsoft Outlook ====================
@@ -130,14 +137,17 @@ export const HANDLERS: CustomHandler[] = [
   {
     name: "Microsoft Outlook Web",
     selector: 'div[style^="border:none;border-top:solid"]>p.MsoNormal>b',
-    detect: (element) => {
+    detect: (element, visited) => {
       const detectedElements: HTMLElement[] = [];
       if (!element.parentElement?.parentElement) {
         return detectedElements;
       }
 
       let msoRoot = element.parentElement.parentElement;
-      const style = msoRoot.getAttribute("style") || "";
+      // The header has several <b>.
+      if (visited.has(msoRoot)) return detectedElements;
+      // Its end only, as it is read for each <b>.
+      const style = (msoRoot.getAttribute("style") || "").slice(-40);
 
       // Normalize units to 'in' and check for specific padding pattern
       const normalizedStyle = style.replaceAll(/(cm|pt|mm)/g, "in");
@@ -167,16 +177,12 @@ export const HANDLERS: CustomHandler[] = [
           ) {
             break;
           }
+          visited.add(msoRoot);
           msoRoot = msoRoot.parentElement;
         }
 
         // Collect all next siblings
-        detectedElements.push(msoRoot);
-        let sibling = msoRoot.nextElementSibling;
-        while (sibling) {
-          detectedElements.push(sibling as HTMLElement);
-          sibling = sibling.nextElementSibling;
-        }
+        return takeFollowing(msoRoot, visited);
       }
 
       return detectedElements;
@@ -187,10 +193,13 @@ export const HANDLERS: CustomHandler[] = [
   {
     name: "Microsoft Outlook Desktop",
     selector: "div#divRplyFwdMsg",
-    detect: (element) => {
+    detect: (element, visited) => {
       const detectedElements: HTMLElement[] = [];
+      if (visited.has(element)) return detectedElements;
       let prev = element.previousElementSibling;
-      while (prev) {
+      // Up to another header: with a separator before it, it would have taken
+      // this one.
+      while (prev && !prev.matches("div#divRplyFwdMsg")) {
         // Outlook renders the reply separator either as a bare <hr>
         // or as an <hr> alone inside a centering div
         const isSeparator =
@@ -200,13 +209,7 @@ export const HANDLERS: CustomHandler[] = [
             !prev.textContent?.trim());
         if (isSeparator) {
           // It's a reply from Outlook!
-          detectedElements.push(element, prev as HTMLElement);
-          let sibling = element.nextElementSibling;
-          while (sibling) {
-            detectedElements.push(sibling as HTMLElement);
-            sibling = sibling.nextElementSibling;
-          }
-          return detectedElements;
+          return [prev as HTMLElement, ...takeFollowing(element, visited)];
         }
         prev = prev.previousElementSibling;
       }
@@ -243,13 +246,9 @@ export const HANDLERS: CustomHandler[] = [
   {
     name: "Zoho",
     selector: 'div[title="beforequote:::"]',
-    detect: (element) => {
-      const detectedElements: HTMLElement[] = [element];
-      let sibling = element.nextElementSibling;
-      while (sibling) {
-        detectedElements.push(sibling as HTMLElement);
-        sibling = sibling.nextElementSibling;
-      }
+    detect: (element, visited) => {
+      const detectedElements = takeFollowing(element, visited);
+      if (detectedElements.length === 0) return detectedElements;
       // Check previous sibling for separator
       const previous = element.previousElementSibling as HTMLElement;
       if (previous && previous.textContent?.trim().startsWith("---")) {
@@ -328,9 +327,8 @@ export const HANDLERS: CustomHandler[] = [
       const detectedElements: HTMLElement[] = [];
       const textContent = element.textContent?.trim().substring(0, 255) || '';
       if (textContent) {
-        const isForwardOrReply = [...REPLY_PATTERNS, ...FORWARD_PATTERNS].some((pattern) => {
-          return textContent?.match(pattern);
-        });
+        const isForwardOrReply = FORWARD_PATTERNS.some((pattern) => pattern.test(textContent))
+          || findReplyHeader(textContent) !== -1;
         if (isForwardOrReply) {
           detectedElements.push(element);
         }

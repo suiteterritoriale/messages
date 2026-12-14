@@ -13,7 +13,7 @@ must hold whatever a peer sends:
   HELO that can be stored;
 * a message is acknowledged with 250 only if the MDA took it.
 
-Run with: make fuzz-mta-in-py
+Run with: make fuzz-mta-in
 """
 
 from __future__ import annotations

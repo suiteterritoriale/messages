@@ -124,20 +124,22 @@ Services:
 
 - `backend.{defaults,local}` - Main Django application settings
 - `frontend.{defaults,local}` - Frontend configuration
-- `mta-in.{defaults,local}` and `mta-in-py.{defaults,local}` - Inbound mail server settings
+- `mta-in-py.{defaults,local}` - Inbound mail server settings
 - `postgresql.{defaults,local}` - Database configuration
 - `keycloak.{defaults,local}` - Identity provider settings
 
 Edit `.local` rather than `.defaults`: the defaults ship with the repo and are
 overwritten on update, and secrets in a tracked file end up in git.
+The defaults hold development values (public secrets, local hostnames, test
+timeouts such as `MDA_API_TIMEOUT=2`): override each one in `.local`.
 
 **For detailed environment variable documentation, see [Environment Variables](./env.md).**
 
 ### 3. MTA Configuration
 
 #### MTA-in (Inbound Email)
-- Configured via `deploy/env/mta-in.local`
-- Uses custom milter for synchronous delivery during SMTP sessions
+- Configured via `deploy/env/mta-in-py.local`; its variables are listed in [`src/mta-in/README.md`](../src/mta-in/README.md), with a production checklist
+- Runs the `mta-in-py` image (pymta), which delivers synchronously during SMTP sessions
 - Validates recipients via REST API before accepting messages
 
 #### Outbound Email

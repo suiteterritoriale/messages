@@ -22,15 +22,14 @@ export const parseDimension = (dimension: string = ''): number => {
 // so as in the HTML spec, the URL ends at the first whitespace and only its
 // trailing commas are candidate separators.
 export const getFirstSrcsetUrl = (srcset: string): string | null => {
-    const url = srcset.replace(/^[\s,]+/, "").match(/^\S+/)?.[0].replace(/,+$/, "");
-    return url || null;
+    return srcset.replace(/^[\s,]+/, "").match(/^\S*[^\s,]/)?.[0] ?? null;
 };
 
 // A length relative to the viewport height: vh, vb, vmin, vmax, their small,
 // large and dynamic variants (svh, lvh, dvh...), and the container query units,
 // which fall back to the viewport without a size container. The number must
 // follow a separator or a sign, so that a name like `slide-100vh` is kept.
-const VIEWPORT_HEIGHT_LENGTH = /(?:^|[\s(,/*+])[-+]?\d*\.?\d+(?:[sld]?v|cq)(?:h|b|min|max)(?![\w-])/i;
+const VIEWPORT_HEIGHT_LENGTH = /(?:^|[\s(,/*+])[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[sld]?v|cq)(?:h|b|min|max)(?![\w-])/i;
 // SVG anchors may still carry their target in the legacy `xlink:href`.
 export const XLINK_NAMESPACE = "http://www.w3.org/1999/xlink";
 
@@ -81,8 +80,10 @@ export const findAnchorTarget = (doc: Document, fragment: string): Element | nul
 // VIEWPORT_HEIGHT_LENGTH, cheap enough to test the whole message HTML.
 const VIEWPORT_HEIGHT_UNIT_HINT = /\d(?:[sld]?v|cq)(?:h|b|min|max)/i;
 // URLs and strings may hold text looking like a length. The browser serializes
-// them between double quotes, escaping the quotes they contain.
-const URLS_AND_STRINGS = /url\("(?:[^"\\]|\\.)*"\)|url\([^)]*\)|"(?:[^"\\]|\\.)*"/gi;
+// them between double quotes, escaping the quotes they contain, but gives a
+// custom property as written: one left open there runs to the end, else each
+// opening would be a scan to the end.
+const URLS_AND_STRINGS = /url\("(?:[^"\\]|\\.)*"\)|url\([^)]*(?:\)|$)|"(?:[^"\\]|\\[\s\S]?)*(?:"|$)/gi;
 
 const removeViewportHeightDeclarations = (style: CSSStyleDeclaration) => {
     // Copy the property names first: removing one shifts the live list.
@@ -102,6 +103,23 @@ const removeViewportHeightRules = (rules: CSSRuleList) => {
         if (style) removeViewportHeightDeclarations(style);
         if (cssRules) removeViewportHeightRules(cssRules);
     });
+};
+
+/**
+ * Replace the children of `target` by copies of the nodes of `message`'s
+ * body. Copies, so that `message` can fill another element again, and never
+ * serialized: `target` shows the tree that was checked.
+ *
+ * @param target - The element to fill, such as the body of the message iframe
+ * @param message - A document holding the message, or null for none
+ */
+export const copyMessageInto = (target: Element, message: Document | null): void => {
+    const doc = target.ownerDocument;
+    target.replaceChildren();
+    // One by one: a call takes a limited number of arguments.
+    for (let node = message?.body.firstChild; node; node = node.nextSibling) {
+        target.append(doc.importNode(node, true));
+    }
 };
 
 /**

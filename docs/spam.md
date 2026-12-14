@@ -85,6 +85,28 @@ scanned once. When a `sender_trust` rule needs the authentication verdict before
 rspamd, the order flips: the check fetches the response and the rspamd step
 reuses it, errors included.
 
+### Antivirus
+
+The app offers every MIME part that is not shown as the body for download,
+named or not. By default, rspamd's `antivirus` module sends ClamAV a part
+only when it recognizes its content as a risky type (an executable, an
+archive, a PDF, ...), or when the part has a filename or
+`Content-Disposition: attachment` and is not an image. Images, and the
+parts without a name holding text, HTML or a format rspamd does not
+recognize, are not scanned. A filter matching every
+`Content-Type` makes it send every part with content, the text body and the
+parts of an attached message included:
+
+```
+# local.d/antivirus.conf
+clamav {
+  # servers, action, ...
+  mime_parts_filter_regex {
+    ANY = ".";
+  }
+}
+```
+
 ## Configuration: global and per-domain
 
 Spam behavior is driven by a single `SPAM_CONFIG` dictionary.
@@ -128,6 +150,12 @@ global → mail domain. (A future enhancement could add a per-mailbox layer.)
 
 > Note: there are no dedicated `RSPAMD_*` env vars — the rspamd URL and auth
 > live inside `SPAM_CONFIG` (`rspamd_url`, `rspamd_auth`).
+
+### Patched rspamd
+
+The MPA's rspamd is patched to read text and base64 as the app does. A
+stock rspamd still works, at a cost: see
+[mail-parsing.md](./mail-parsing.md#rspamd-patches).
 
 ## Sender authentication (DKIM / DMARC)
 
@@ -226,14 +254,21 @@ otherwise an aligned signature that only verifies with a short RSA key yields
 DKIM is not an aligned `pass`, **unverified** (`auth = "none"`); otherwise
 verified. A DMARC lookup that
 failed, or a broken record (which `native` mode reads as `p=none` instead), is
-not a forgery, but it does not tell us the `adkim` the domain asks for. A
-message with several `From:` domains, or a
-repeated header field that may occur only once (`From:`, `Sender:`,
-`Reply-To:`, `To:`, `Cc:`, `Bcc:`, `Subject:`, `Date:`, `Message-ID:`,
-`In-Reply-To:`, `References:`, `MIME-Version:`, `Content-Type:`,
-`Content-Transfer-Encoding:`), is never verified: the UI shows the first
-field, while a DKIM signature covers the last one. Apart from `From:`, the
-From domain is still evaluated, so a DMARC fail still shows as forged.
+not a forgery, but it does not tell us the `adkim` the domain asks for.
+
+Two kinds of message are never verified:
+
+- A message without exactly one `From:` address, even when the addresses share
+  a domain: the checks vouch for one author (RFC 9989 §11.5).
+- A message repeating a header field that may occur only once (`From:`,
+  `Sender:`, `Reply-To:`, `To:`, `Cc:`, `Bcc:`, `Subject:`, `Date:`,
+  `Message-ID:`, `In-Reply-To:`, `References:`, `MIME-Version:`,
+  `Content-Type:`, `Content-Transfer-Encoding:`): the UI shows the first field
+  (`To:`, `Cc:` and `Bcc:` merged), while a DKIM signature covers the last one.
+  `Reply-To:` copies that differ only in white space count as one.
+
+With a single `From:` field and a single From domain, DMARC is still evaluated,
+so a DMARC fail still shows as forged.
 
 ### Native mode (DKIM + SPF + DMARC)
 
@@ -277,8 +312,7 @@ resolver selected by `DNS_RESOLVER_BACKEND` (see [env.md](./env.md#dns-resolutio
   **aligns** with
   the `From:` domain, in the `adkim` mode the From domain's DMARC record asks
   for (relaxed by default: same organizational domain, per the Public Suffix
-  List). A `From:` with several distinct domains, or a repeated header field
-  that may occur once, is never verified (RFC 7489 6.6.1).
+  List). With several From domains, nothing is evaluated (RFC 7489 6.6.1).
 - **SPF**: RFC 7208 `check_host()` on the SMTP envelope: client IP, MAIL FROM
   (or HELO for a null sender). Evaluated only for mail our MTA received
   (`origin == "mta"`), and **skipped when `trusted_relays` > 0**: the SMTP peer is
@@ -407,8 +441,9 @@ indeterminate and matches **neither** verdict.
 key-record lookup that doesn't complete (timeout / SERVFAIL) is
 **indeterminate**, not a forgery. A *settled* answer (NXDOMAIN, NODATA, a name
 that cannot be formed, a selector with no key record) is not held: the seal can
-never validate, so it is `untrusted` at once. At most 8 key lookups are made
-per message; past that, lookups are refused as "no key". Because we only
+never validate, so it is `untrusted` at once. Each key is looked up once, and at
+most 8 per message, so a chain of over about 8 hops is `untrusted`: past that,
+lookups are refused as "no key". Because we only
 verify seals from a listed sealer, a `dnsfail` only ever arises for a message
 **claiming one of your trusted sealers**. Such a message is held for retry
 (`Decision.RETRY`) by the `arc` pipeline step — never delivered unverified,
@@ -684,9 +719,10 @@ delivery.
 
 ## User-facing warnings in the reading UI
 
-The reading view shows up to four banners, derived from the message's
-`stmsg_headers` (a serializer projection of the internal `Message.postmark`
-JSONField; legacy `X-StMsg-*` MIME headers are also merged for old messages).
+The reading view shows these banners, derived from the message's
+`stmsg_headers`: a serializer projection of the internal `Message.postmark`
+JSONField, plus `unreadable` and `encoding-problem`, computed when the message
+is read. `X-StMsg-*` MIME headers are not read.
 
 > Naming note: "postmark" here is an **internal per-delivery pipeline record**
 > (`Message.postmark`), not the Postmark email SaaS.
@@ -696,6 +732,8 @@ JSONField; legacy `X-StMsg-*` MIME headers are also merged for old messages).
 | **Forged sender** | error | `sender-auth == "fail"` | "This message failed sender authentication and is likely a forgery. Do not trust it." |
 | **Unverified sender** | warning | `sender-auth == "none"` | "This contact's identity could not be verified. Proceed with caution." |
 | **Weak signature** | warning | `sender-auth == "weak"` | "The sender's domain uses a signing key too weak to prove this message comes from it. Proceed with caution." |
+| **Unreadable message** | error | `unreadable` truthy | "This message could not be read and cannot be displayed. Its content is still stored and support can retrieve it." |
+| **Encoding problem** | warning | `encoding-problem` truthy | "Part of this message could not be read safely: it may be missing or garbled." See [mail-parsing.md](./mail-parsing.md). |
 | **Processing failed** | error | `processing-failed` truthy | "This message was delivered without our usual safety checks. Please review it with caution." |
 | **Suspected spam** | warning | `spam == "likely"` / `"possible"` | "This message is likely spam…" / "This message may be spam. Review it with caution." |
 
@@ -706,7 +744,7 @@ and weak senders, and a `gpp_bad` icon for forged senders.
 
 | Banner            | Source signal | Produced by |
 |-------------------|---------------|-------------|
-| Forged / Unverified sender | `postmark["auth"]` = `fail` / `none` | Inbound-auth step (DKIM/DMARC) — for mode `rspamd`, from the symbol table above |
+| Forged / Unverified sender, Weak signature | `postmark["auth"]` = `fail` / `none` / `weak` | Inbound-auth step (DKIM/DMARC). For mode `rspamd`, from the symbol table above |
 | Suspected spam    | `postmark["spam"]` = `possible` / `likely` | rspamd **action** `add header` → possible, `rewrite subject` → likely; `quarantine` / `reject` on a message an `inbox` rule matched (e.g. a [trusted sender](#trusted-senders)), except an antivirus `reject` → likely |
 | Processing failed | `postmark["processing"]` = `fail` | Deferral-window expiry force-delivery (any persistently failing step). When that step came before the inbound-auth one, the message is also marked unverified |
 

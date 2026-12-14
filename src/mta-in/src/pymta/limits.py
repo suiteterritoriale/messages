@@ -14,10 +14,9 @@ A source is an IPv4 address or an IPv6 /64. Its share is at most
 takes ten sources), and less once more sources than that are present: see
 :meth:`IPGate._share`.
 
-A cap of 0 switches the refusals of that kind off, as the shipped Postfix
-config does (``smtpd_client_event_limit_exceptions = static:all``). That suits
-dev and tests, where all the load comes from one loopback address. Slots are
-counted all the same: see :meth:`IPGate.acquire_data`.
+A cap of 0 switches the refusals of that kind off. That suits dev and tests,
+where all the load comes from one loopback address. Slots are counted all the
+same: see :meth:`IPGate.acquire_data`.
 
 ``PYMTA_MAX_SESSIONS_TOTAL`` defaults to ``PYMTA_MAX_CONCURRENT_DATA * 3``, so
 a zero DATA cap switches both off and one host can hold unlimited sessions.

@@ -13,7 +13,12 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 
 from drf_spectacular.utils import extend_schema
-from jmap_email import find_headers, parse_email
+from jmap_email import (
+    find_headers,
+    is_valid_addr_spec,
+    parse_email,
+    single_from_address,
+)
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
@@ -27,6 +32,12 @@ from core.mda.addresses import normalize_address
 from core.mda.inbound_create import _create_message_from_inbound
 from core.mda.outbound import prepare_outbound_message
 from core.mda.outbound_tasks import send_message_task
+from core.mda.refusal import (
+    header_refusal,
+    mime_header_refusal,
+    reply_to_refusal,
+    signing_refusal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +107,12 @@ class SubmitRawEmailView(APIView):
                 {"detail": "X-Rcpt-To header is empty."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        # Each entry becomes a Correspondent and an envelope recipient as written.
+        if not all(is_valid_addr_spec(addr) for addr in recipient_emails):
+            return Response(
+                {"detail": "X-Rcpt-To holds an invalid address."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         raw_mime = request.body
         if not raw_mime:
@@ -105,30 +122,43 @@ class SubmitRawEmailView(APIView):
             )
 
         # Parse to validate structure
-        parsed = parse_email(raw_mime)
+        parsed = parse_email(raw_mime, extensions=True)
         if parsed is None:
             return Response(
                 {"detail": "Failed to parse email message."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Validate sender matches the mailbox. A multi-address From
-        # would let the caller pair their authorised mailbox with an
-        # unrelated identity that the receiver may display instead —
-        # the From header must collapse to exactly one entry, the
-        # acting mailbox.
+        # Validate sender matches the mailbox. A second From address, in
+        # the same field or another one, would let the caller pair their
+        # authorised mailbox with an unrelated identity that the receiver
+        # may display instead.
         # Compared folded, never ``str.lower()``: that maps non-ASCII onto
         # ASCII, so ``nicK@`` (U+212A) would satisfy a check for ``nick@``
         # and get a homoglyph From DKIM-signed as this mailbox.
-        from_list = parsed.get("from") or []
+        sender = single_from_address(parsed)
         mailbox_email = str(mailbox)
-        if len(from_list) != 1 or normalize_address(
-            from_list[0].get("email") or ""
-        ) != normalize_address(mailbox_email):
+        if sender is None or normalize_address(sender["email"]) != normalize_address(
+            mailbox_email
+        ):
             return Response(
                 {"detail": f"From header does not match mailbox '{mailbox_email}'."},
                 status=status.HTTP_403_FORBIDDEN,
             )
+
+        # We would sign a message that its readers each take differently. A
+        # second From is refused above.
+        refusal = (
+            header_refusal(parsed)
+            or mime_header_refusal(parsed)
+            or reply_to_refusal(parsed)
+            or signing_refusal(parsed)
+        )
+        if refusal is not None:
+            return Response(
+                {"detail": refusal["detail"]}, status=status.HTTP_400_BAD_REQUEST
+            )
+        parsed.pop("_ext")
 
         # Bcc must travel in the X-Rcpt-To envelope, never in the MIME: a Bcc
         # header would be signed and delivered visibly to every recipient
