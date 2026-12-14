@@ -19,7 +19,7 @@ from django.utils import timezone
 
 from celery.exceptions import SoftTimeLimitExceeded
 from celery.utils.log import get_task_logger
-from jmap_email import first_address_email, parse_email
+from jmap_email import parse_email, single_from_address
 from jmap_email.types import JmapEmail
 
 from core import models
@@ -136,8 +136,8 @@ def _is_selfcheck(parsed_email: JmapEmail, recipient_email: str) -> bool:
     if not selfcheck_from or not selfcheck_to:
         return False
 
-    from_email = normalize_address(first_address_email(parsed_email.get("from")))
-    if from_email != selfcheck_from:
+    sender = single_from_address(parsed_email)
+    if sender is None or normalize_address(sender["email"]) != selfcheck_from:
         return False
     return normalize_address(recipient_email or "") == selfcheck_to
 
@@ -582,6 +582,10 @@ def process_inbound_message_task(self, inbound_message_id: str):
         )
         # Same reasoning for how the message arrived: only the envelope knows.
         _record_transport_security(ctx.postmark, inbound_message.envelope or {})
+        # And for the page a widget form was sent from.
+        referer = (inbound_message.envelope or {}).get("widget_referer")
+        if referer:
+            ctx.postmark["widget-referer"] = referer
 
         itip_reply_ics, itip_reply_attendee = _itip_reply_to_apply(
             ctx, inbound_message, mailbox, deferral_expired

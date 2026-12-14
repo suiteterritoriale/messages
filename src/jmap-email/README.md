@@ -1,10 +1,13 @@
 # jmap-email
 
 A strict-JMAP RFC 8621 Email object library for Python 3.14+, with
-lenient RFC 5322 / MIME parsing and strict-by-design composition.
-**One runtime dependency** — the package is a clean wrapper around
-the Python stdlib `email` package, plus null-safe shape accessors over
-the JMAP Email object. The single dependency is
+tolerant MIME parsing, strict address parsing and strict-by-design
+composition.
+**One runtime dependency**: the package is built on the Python stdlib
+`email` package, plus null-safe shape accessors over the JMAP Email
+object. Where a multipart body splits and how its parts decode follow
+one existing MIME parser instead, so as not to add a reading of its
+own (see [The MIME tree](#the-mime-tree)). The single dependency is
 [`idna`](https://pypi.org/project/idna/), for UTS 46 non-transitional
 domain encoding: the stdlib codec is IDNA2003, which silently folds
 `faß.de` into the *distinct* registrable domain `fass.de`.
@@ -19,29 +22,18 @@ a regression test under `tests/`.
 > and moved the `TypedDict` shapes to `jmap_email.types`; every breaking
 > change is called out in the [CHANGELOG](CHANGELOG.md).
 
-## Why a Python 3.14.6 floor?
+## Why a Python 3.14.10 floor?
 
-The standard library `email` package receives frequent bug fixes
-between patch releases, and this library wraps it directly — every fix
-to header parsing, RFC 2047 encoded-words, address-list defects, etc.
-surfaces immediately in our output. The 3.14.6 floor is not arbitrary:
-it carries
-[gh-128110](https://github.com/python/cpython/issues/128110)
-(RFC 2047 §6.2 encoded-word adjacent-pair spacing under modern
-policies), which materially affects the composer, plus the further
-`email` fixes shipped in 3.14.6.
+The library still relies on the stdlib `email` package to read header
+fields, decode encoded words and write composed messages, so its fixes
+change our output. 3.14.10 is the release CI tests on. Earlier ones lack:
 
-Where a later fix is one we can absorb ourselves, we do that instead of
-raising the floor — 3.14.7's
-[gh-153406](https://github.com/python/cpython/issues/153406)
-(`parsedate_to_datetime` raising `ValueError` rather than
-`OverflowError` on an out-of-range `Date:`) is handled by catching both,
-so a 3.14.6 deployment is not left behind by a bug-fix release.
-
-**Aligning on the latest 3.14.x patch is recommended for any
-production deployment.** Each CPython patch release that touches
-`email` is one less class of malformed-input edge case downstream
-pipelines need to paper over manually.
+- [CVE-2026-1299](https://osv.dev/vulnerability/CVE-2026-1299), fixed in
+  3.14.3: `BytesGenerator`, which the composer writes with, let a newline
+  in a header value inject a header;
+- the 3.14.7 change that makes `parsedate_to_datetime` raise
+  `ValueError`, not `OverflowError`, for a year or zone out of range,
+  which `parse_date` relies on.
 
 ## Quick start
 
@@ -118,9 +110,10 @@ through `compose_email` is harmless.
 These fields are NOT in RFC 8621 — they expose information the parser
 already computes so consumers don't have to re-walk the message:
 
-- `_ext.defects` — stdlib `MessageDefect` class names collected during
-  the parse walk, plus the parser-ambiguity markers below; useful for
-  message-store quarantine policies (the Mailman pattern).
+- `_ext.defects`: the damage found in the message and its parts, named
+  as the stdlib names it (`CloseBoundaryNotFoundDefect`, …), plus the
+  parser-ambiguity markers below; useful for message-store quarantine
+  policies (the Mailman pattern).
 - `_ext.resent` — Resent-* typed projection (see below). Present only
   when the wire carries at least one Resent-* header.
 
@@ -134,7 +127,8 @@ content the client goes on to render. Differential fuzzing of Postfix,
 SpamAssassin, ClamAV, Evolution and Thunderbird demonstrates working
 smuggling on exactly these constructs.[^mime2025]
 
-This parser resolves each the way the stdlib does and carries on. What
+This parser resolves each one way (see [The MIME tree](#the-mime-tree))
+and carries on. What
 it will not do is hand you a confident parse without telling you a
 choice was made, so each construct also lands in `_ext.defects`:
 
@@ -142,25 +136,72 @@ choice was made, so each construct also lands in `_ext.defects`:
 | --- | --- | --- |
 | `DuplicateFromDefect` | more than one `From` | one identity for the filter that authenticated the message, another for the human who reads it (CERT VU#517845) |
 | `DuplicateScalarHeaderDefect` | any other RFC 5322 §3.6 max=1 header twice | `Subject`, `Date`, `Message-ID`, … — first wins here, last may win elsewhere |
-| `DuplicateContentTypeDefect` | more than one `Content-Type` | we take the first; a client honouring the second sees a multipart tree, and its attachments never reach you |
+| `DuplicateContentTypeDefect` | more than one `Content-Type` | we take the first that reads, or a later multipart one; a client honouring the last sees another tree |
+| `ConflictingContentTypeDefect` | with it, when the `Content-Type` values differ (case, parameter order and quoting aside) | two readers, two trees |
 | `DuplicateTransferEncodingDefect` | more than one `Content-Transfer-Encoding` | filter and client can disagree on whether the body is encoded at all |
-| `UnrecognizedTransferEncodingDefect` | token outside RFC 2045 §6.1 (`bas64`, `: base64`, …) | we leave the body undecoded; lenient clients guess and reveal it |
+| `ConflictingTransferEncodingDefect` | with it, when the values differ (case and white space aside) | one reader decodes the body, the other shows it as it is |
+| `UnrecognizedTransferEncodingDefect` | an unknown value (`bas64`, `ba(c)se64`, …) | we show the body undecoded; lenient clients guess and reveal it |
 | `DuplicateBoundaryParameterDefect` | two `boundary=` parameters | whichever we honour, the other delimits parts we never see |
+| `ConflictingBoundaryParameterDefect` | with it, when the boundaries differ | the same, a repeat of one value being harmless |
 | `MissingMimeVersionDefect` | MIME syntax with no `MIME-Version` | a strict receiver reads the body as flat text and never sees the parts |
 | `NonEmptyPreambleDefect` | text before the first boundary | RFC 2046 §5.1 says ignore it, and we do — Thunderbird and Evolution show it as the first line |
 | `NonEmptyEpilogueDefect` | text after the closing boundary | the same gap at the other end of the body |
 | `ConflictingAttachmentNameDefect` | part names itself twice, differently | `Content-Type: name=` vs `Content-Disposition: filename=` vs `filename*` — the recipient saves it under a name you never saw |
+| `ConflictingAttachmentExtensionDefect` | a part's names end in different extensions | the one checked may be `.pdf` and the one saved `.exe` |
 | `ControlCharInHeaderDefect` | NUL or control character in a MIME header | read three ways: stripped (us), truncated at it, or kept — one part, three filenames |
-| `EmptyBoundaryDefect` | multipart with an absent or empty `boundary=` | no agreed way to split the body |
+| `NulInHeaderDefect` | NUL in a MIME header, or in a part header line skipped as not a field | C readers end the value or the line there; `Content-Transfer-Encoding\0: base64` is a field to a reader that drops the NUL |
+| `NoBoundaryInMultipartDefect` | multipart with an absent or empty `boundary=` | no agreed way to split the body; we split at the first `--` line |
+| `UnreadableBoundaryDefect` | RFC 2231 `boundary*` values with no value we read (a bad `%` escape, no piece 0) | the reference parser splits at what they hold, we at the first `--` line |
+| `BoundaryContinuationDefect` | a `boundary` in RFC 2231 pieces (`boundary*0`, `boundary*1`...) | readers join the pieces differently when one is missing, repeated or percent-encoded; no mailer splits a boundary of at most 70 characters |
+| `InvalidBoundaryDefect` | a `boundary` that is not 1 to 70 RFC 2046 characters, the last not a space | readers agree on long ones; we drop a final space, so a delimiter line without it gives `InexactDelimiterDefect` |
+| `InexactDelimiterDefect` | a delimiter line matching the boundary only without case, or without the boundary's trailing space | we split there; the stdlib does not, and keeps that text in the part before it or the preamble |
+| `DelimiterAfterCloseDefect` | a closing delimiter followed by a delimiter line of its boundary | we go on to the next part; the stdlib stops there and keeps the rest as the epilogue |
+| `InvalidMultipartContentTransferEncodingDefect` | a multipart whose `Content-Transfer-Encoding` is not 7bit, 8bit or binary (RFC 2045 §6.4) | with base64, we decode its parts that have none as base64 when they look like base64; other readers show them as they are |
+| `MalformedTransferEncodingDefect` | a `Content-Transfer-Encoding` readable only once cleaned up (`base64;`, `base-64`, `base64 (c)`) | we decode it; a reader that wants the exact name shows the body undecoded |
+| `InvalidQuotedPrintableDefect` | a `=` not before two hex digits or a line break (RFC 2045 §6.7) | decoders differ: `via=\rJUNK\ngra` is `viagra` for the stdlib, `viaJUNK\ngra` for us |
+| `InvalidBase64Defect` | base64 that is not whole padded groups once white space is removed (RFC 2045 §6.8) | decoders stop, skip or go on at the bad character or after the padding; mailing lists that append a footer cause it too |
 | `EncodedWordInParameterDefect` | RFC 2047 `=?…?=` in a MIME parameter | not permitted there (RFC 2231 is the mechanism); we decode it, others show it raw |
+| `EncodedWordInBoundaryDefect` | `=?` in a multipart's `boundary` | decoders read a damaged encoded word (bad escape, empty charset or text, invalid UTF-8) differently: the parts split differently |
 | `FoldInQuotedParameterDefect` | a header folds *inside* a quoted parameter value | `filename="pay<CRLF> load.exe"` — we unfold to `pay load.exe`, a parser dropping the whole fold reads `payload.exe`, one truncating at CR reads `pay` |
 | `PartialMessageDefect` | `message/partial` | RFC 2046 §5.2.2 splits one message across several; the payload exists only after a reassembly a per-message scanner never does |
 | `ExternalBodyDefect` | `message/external-body` | the content is fetched from elsewhere, so it is not in this message for anyone to scan |
 | `AddressListTruncatedDefect` | address header past `max_address_list_bytes` | entries past the cut are dropped, so the list we report is shorter than the wire's — and empty (`[]`) when no mailbox separator precedes the cap. A recipient you never see is one you cannot act on |
+| `InvalidAddressDefect` | an entry of an address field that gives no mailbox (see [Parsing addresses](#parsing-addresses)) | the list we report is shorter than the wire's, and another reader may take an address from that entry |
 
-None is an error, and well-formed mail raises none of them. Treat them
-as input to a policy: score them, quarantine on them, or log them and
-move on.
+None is an error. Mail from common clients raises few of them, but RFC
+2046 allows a preamble, and many clients write one ("This is a multi-part
+message in MIME format."). Treat them as input to a policy: score them,
+quarantine on them, or log them and move on.
+
+The top-level header section is read as DKIM verifiers read it, which
+the reference parser does not do in three cases: a line that is not a
+field (`MissingHeaderBodySeparatorDefect`), a lone CR
+(`LoneCarriageReturnInHeaderDefect`) and a folded first line
+(`FirstHeaderLineIsContinuationDefect`). RFC 5322 allows neither the
+first nor the last. A lone CR is obsolete syntax in an unstructured field
+(RFC 5322 §4.1), but no SMTP client may send one (RFC 5321 §2.3.8). A
+receiver should refuse all three. A line that is not a field in a part's
+header section is skipped, as the reference parser skips it, and gives
+`SkippedHeaderLineDefect`.
+
+The stdlib neither splits nor decodes the body, so its own defects
+(`InvalidBase64PaddingDefect`, `MultipartInvariantViolationDefect`, …) are
+not reported: damaged encodings give `InvalidBase64Defect` and
+`InvalidQuotedPrintableDefect`. The damage this parser finds keeps the
+stdlib name where one exists: `NoBoundaryInMultipartDefect` (for an empty
+boundary too), `InvalidMultipartContentTransferEncodingDefect`,
+`StartBoundaryNotFoundDefect`, `CloseBoundaryNotFoundDefect`,
+`MisplacedEnvelopeHeaderDefect` (an mbox `From ` line after the first
+field), `MissingHeaderBodySeparatorDefect` and
+`FirstHeaderLineIsContinuationDefect`.
+
+Header values are read under `compat32`, which checks none of them, so the
+defects the stdlib finds in a value under its default policy are not
+reported either: `InvalidDateDefect`, `ObsoleteHeaderDefect`,
+`InvalidHeaderDefect` (junk in Content-Type, Content-Disposition,
+MIME-Version or Message-ID), `NonASCIILocalPartDefect`,
+`UndecodableBytesDefect`. None changes how the message is split or shown.
+They could be added later, for scoring.
 
 One related scope boundary, which is *not* a marker because it would
 fire on every forwarded message: attachments nested inside a
@@ -169,9 +210,15 @@ list. The nested message arrives whole, as one attachment carrying its
 raw bytes in `content` — re-run `parse_email` on those bytes if you
 scan attachments, or a payload one level down stays invisible to you.
 
-The last three are the anomaly classes named by
-[draft-chen-email-mime-ambiguity-defense][ietf-mime] that the stdlib does
-not already flag for you.
+[draft-chen-email-mime-ambiguity-defense][ietf-mime] names these anomaly
+classes: `dup-content-type` (`DuplicateContentTypeDefect`),
+`nul-in-header` (`NulInHeaderDefect`, `ControlCharInHeaderDefect` for the
+other control characters), `empty-boundary`
+(`NoBoundaryInMultipartDefect`), `invalid-b64-char` (`InvalidBase64Defect`),
+`qp-broken-softbreak` (`InvalidQuotedPrintableDefect`) and
+`encoded-word-in-parameter` (`EncodedWordInParameterDefect`). It asks that
+an empty boundary, a NUL in a MIME header and conflicting MIME headers be
+refused or quarantined by default.
 
 [^mime2025]: S. B. Andarzian, M. Meyers, E. Poll, *Email Smuggling with
 Differential Fuzzing of MIME Parsers*, Radboud University, 2025. See also
@@ -179,6 +226,54 @@ J. Chen et al., *Inbox Invasion: Exploiting MIME Ambiguities to Evade
 Email Attachment Detectors*, CCS '24.
 
 [ietf-mime]: https://datatracker.ietf.org/doc/draft-chen-email-mime-ambiguity-defense/
+
+### The MIME tree
+
+Every program on a message's way splits and decodes damaged MIME its own
+way: the spam filter, the antivirus, the mail client. Each new way of
+reading is one more place for a payload to hide, in a part one program
+checks and another shows differently. So this parser adds no reading of
+its own: `jmap_email.multipart` reads the MIME tree as one existing
+parser does, the reference parser. For now that is rspamd 4.3.3's, the
+spam filter in front of the app this library was written for, so the
+parts shown are the parts it scanned. The stdlib reads damaged mail
+otherwise, so the reference parser is followed for:
+
+- which `Content-Type` counts (the first that reads, unless a later one
+  is multipart), its type and subtype, and its `boundary`, RFC 2231 and
+  RFC 2047 forms included, with a white space as a space, a control
+  character as `?` and a byte that is not UTF-8 as U+FFFD, and a NUL of
+  the header dropped;
+- the delimiter lines, compared without case and trailing white space,
+  and with no boundary, the first `--` line taken as one; a closing line
+  followed by another of its boundary does not close;
+- where a part's header section ends, and which of its lines are fields;
+- the transfer encoding of each part, inherited from a multipart, and
+  how base64, quoted-printable and uuencode decode, damaged input
+  included, the stdlib decoding in bulk what it decodes alike.
+
+The stdlib still reads the header fields, the other parameters and the
+charsets, but for the Python codecs that are no character set
+(`unicode_escape`, `punycode`, ...), which read as UTF-8. Where this
+parser still differs from the reference one:
+
+- the reference parser also reads the delimiter lines outside the
+  declared structure: those parts are scanned and not shown;
+- by default, a multipart deeper than 31 levels is kept without parts,
+  as the reference parser keeps it; past `max_mime_parts` (1000 by
+  default) the next parts are left out, where the reference parser reads
+  up to 10 000, the parts of carried messages included. Raising either
+  past its limits shows parts it did not scan (see
+  [Parse options](#parse-options));
+- RFC 2231 boundaries it reads and we do not are flagged
+  (`UnreadableBoundaryDefect`) rather than read;
+- an RFC 2047 encoded word in a boundary is decoded by the stdlib, which
+  reads a damaged one otherwise (`EncodedWordInBoundaryDefect`).
+
+Decoding crafted input costs at most about 1 s per 10 MB (base64 with a
+"=" every four characters, quoted-printable made of `==`, uuencode lines
+of two characters), against 0.1 to 0.6 s for ordinary bodies of that
+size.
 
 ### `EmailBodyPart` extensions
 
@@ -269,8 +364,8 @@ leaves to the server, such as the `preview` length.
 
 | Attribute                    | Default | Source                                   |
 | ---------------------------- | ------- | ---------------------------------------- |
-| `max_mime_nesting_depth`     | 100     | Postfix `mime_nesting_limit`             |
-| `max_mime_parts`             | 1000    | Go `multipartmaxparts`                   |
+| `max_mime_nesting_depth`     | 31      | the reference parser's depth (see [The MIME tree](#the-mime-tree)), lower than any resource cap; above it, parts it did not scan are shown |
+| `max_mime_parts`             | 1000    | Go `multipartmaxparts`, lower than the reference parser's 10000; it counts the parts of carried messages too, this parser does not |
 | `max_header_value_bytes`     | 102 400 | Postfix `header_size_limit`              |
 | `max_address_list_bytes`     | 100 000 | Dovecot CVE-2024-23184 analogue          |
 | `max_preview_chars`          | 256     | RFC 8621 §4.1.4 `preview` ceiling        |
@@ -298,7 +393,7 @@ they travel with the call, never via shared module state:
 ```python
 from jmap_email import ParseOptions, parse_email
 
-bulk = ParseOptions(max_mime_parts=5000, max_mime_nesting_depth=200)
+bulk = ParseOptions(max_mime_parts=5000)
 gateway = ParseOptions(max_mime_parts=500)
 
 parse_email(big_archive_message, options=bulk)
@@ -418,7 +513,7 @@ on purpose**:
 | Direction | Policy | Why |
 |---|---|---|
 | **Compose** (`compose_email`) | `email.policy.SMTP` (cloned, CTE 7-bit) | Caller-controlled input → must produce strictly RFC-compliant output. Enforces address-list folding, RFC 2047 / 2231 encoding, CRLF, line-length limits. |
-| **Parse** (`parse_email`)     | `email.policy.compat32`                 | Real-world inbound MIME violates the spec routinely. `compat32` is lenient: it returns raw header strings and recovers what it can from broken Content-Transfer-Encoding, missing charsets, malformed structural delimiters. |
+| **Parse** (`parse_email`)     | `email.policy.compat32`                 | Used only to read header fields, from a header section this library has already cut out: `compat32` returns the raw strings. The MIME split and the Content-Transfer-Encoding decoding are this library's own (see [The MIME tree](#the-mime-tree)). Address fields are not read through it either: see [Parsing addresses](#parsing-addresses). |
 
 ### Parser failure mode
 
@@ -479,12 +574,17 @@ then indexing, then `.get`. Skip that with these helpers:
 
 ```python
 from jmap_email import (
+    single_from_address,
     first_address, first_address_email, first_address_name,
     first_msgid, msgid_chain, sent_at_to_datetime,
     find_header, find_headers, has_header,
     body_part_text, body_text_joined,
 )
 ```
+
+`first_address*` read the first entry of a list, which is fine for
+display. For the author as an identity, use `single_from_address` (see
+[Who sent it](#who-sent-it-single_from_address)).
 
 About `body_part_text(parsed, part)`: a text body part can have its
 text stored two ways depending on how `parse_email` was called. Either
@@ -524,6 +624,14 @@ Mailsploit NUL truncation — which is the reason to use it over calling
 archives are full of, where the stdlib `parsedate_to_datetime` throws. Use
 it for any date header you read raw; the `sentAt` field is already parsed
 for you, and `sent_at_to_datetime` converts *that* back to a `datetime`.
+
+`repeated_once_only_headers(parsed)` names, lowercased and sorted, the
+headers RFC 5322 §3.6 allows once (From, Sender, Reply-To, To, Cc, Bcc,
+Message-ID, In-Reply-To, References, Subject, Date) that the message
+repeats. Readers disagree on which copy counts, so a receiver can refuse
+the message with the names in its answer. It reads `parsed["headers"]`,
+so it needs no `extensions=True`, unlike `DuplicateFromDefect` and
+`DuplicateScalarHeaderDefect`.
 
 ## Preview extraction
 
@@ -643,9 +751,9 @@ so a value one side calls an address is never one the other would mangle.
 It checks the shape a mailbox-list entry requires — one bare
 `local@domain` addr-spec, nothing that would split it into two
 mailboxes or need quoting on the way out — but returns `True`/`False`
-instead of raising. Useful for lenient parse paths (archive importers,
-inbound salvaging) that need to decide between keeping an address and
-dropping it without catching an exception.
+instead of raising. Use it for a value that must be a bare address (a
+form field, an envelope recipient): `parse_address` would also accept
+`Name <addr>` there.
 
 **`True` means the value is usable as it stands.** The predicate
 rejects anything `compose_email` would refuse — a line terminator, a
@@ -657,26 +765,87 @@ composer enforces the same rule: a malformed `email` value raises
 predicate and the composer agree — `True` here is exactly the set of
 values the composer emits unchanged.
 
-## Strict vs. lenient `parse_address`
+## Parsing addresses
 
-`parse_address(s)` is **strict by default**: an input that can't be
-parsed into a valid addr-spec returns `("", "")`. Use this for entry-
-point validation (CLI flags, web form input) — `parse_address("no-at")`
-returning `("", "")` lets the caller reject garbage without a second
-`"@" in result` check.
+One parser reads every address field: `parse_email` uses it for
+`from`, `to`, `cc`, `bcc`, `replyTo` and `sender`, and it is public as
+`parse_addresses` (a list) and `parse_address` (exactly one mailbox).
+There is no lenient mode: a value is never handed back as an address
+because it was not understood, and text in display-name position never
+becomes an address.
 
-Pass `lenient=True` for archive-import paths that must preserve the
-original wire bytes even when invalid:
+The value is cut into entries at top-level `,`. Each entry gives one
+mailbox or none, in two shapes only:
+
+- an addr-spec, with comments around it: `user@example.com (Name)`. A
+  trailing comment is the name (RFC 8621 §4.1.2.3);
+- `[display-name] <addr-spec>`, with only comments and white space
+  after the `>`. The address is the one in the brackets, the one DMARC
+  reads. A display name that is not an RFC 5322 phrase, as in
+  `victim@bank.com <attacker@evil.co>`, is dropped.
+
+Any other entry gives nothing: two angle-addrs, a stray `<` or `>`, an
+unclosed quoted-string, comment or domain-literal. An unclosed `<` ends
+at the next `,` or `;` (unless it opens a source route), so it costs
+its own entry and not the rest of the list. Obsolete syntax with one
+reading is accepted (RFC 5322 §4): a source route, dots in a display
+name, comments and folding white space around the dots and the `@` of
+an addr-spec. White space *between two words* of an addr-spec is not an
+address.
 
 ```python
-parse_address("no-at-sign")               # → ("", "")
-parse_address("no-at-sign", lenient=True) # → ("", "no-at-sign")
+parse_addresses("a@x.com, Bob <b@y.com>")     # [("", "a@x.com"), ("Bob", "b@y.com")]
+parse_addresses("victim@bank.com <a@evil.co>") # [("", "a@evil.co")]
+parse_addresses("Bank <victim@bank.com")       # []
+parse_address("a@x.com, b@y.com")              # ("", ""): two mailboxes
+parse_address("no-at-sign")                    # ("", "")
 ```
 
-`parse_addresses(s)` is always strict per-entry: tuples whose addr-spec
-fails the shape check are silently dropped — so
-`len(parse_addresses(header)) != header.count(",") + 1` is expected
-when the header carries garbage between real entries.
+Other rules:
+
+- **`;`** ends a group, and separates entries outside one. RFC 5322
+  does not allow that use, but broken senders write
+  `a@x.com; b@y.com`, and most readers and filters (rspamd, Python's
+  `getaddresses`, Thunderbird, Stalwart, Postfix) split there. Reading
+  it as one entry would give nothing; reading it as two agrees with
+  them. A group whose name is not a phrase gives no mailbox at all.
+- **RFC 2047 encoded-words** are decoded in display names only, after
+  the value has been cut, so an encoded `@`, `,` or `<` cannot create
+  an address or a separator. An encoded-word in an addr-spec makes the
+  entry give nothing.
+- **A name that is the address** (`"a@x.com" <a@x.com>`, ASCII case
+  ignored) is dropped. A name holding *another* address is kept as
+  text: it is never read as an address.
+- Names lose the C0 controls but TAB, DEL, the C1 controls, U+2028,
+  U+2029 and the bidi embeddings, overrides and isolates. The set is
+  public as `UNSAFE_NAME_CHARACTERS`, to clean names stored before.
+- `parse_address` refuses anything but exactly one mailbox, groups
+  included, so `parse_address(v)[1]` is an address or `""`.
+
+`len(parse_addresses(header))` is at most the number of separators
+plus one, and is smaller when an entry gives nothing.
+
+### Who sent it: `single_from_address`
+
+Use `single_from_address(email)` wherever the author is an identity
+(authentication, trust, display as the sender, auto-replies), not the
+first entry of `email["from"]`. It returns the author when the message
+has exactly one `From` field holding exactly one mailbox, else `None`.
+With `a@x.com, b@y.com`, readers disagree on whose domain was checked
+(OpenDMARC reads only the first address; RFC 9989 §11.5 describes the
+bypass). For a parsed message it reads the raw header again; for a
+dict you built, `email["from"]` must hold exactly one entry, with an
+address that is not blank. `compose_email` refuses any other `from`.
+
+### Address lookup keys
+
+`normalize_address`, `normalize_domain` and `ascii_lower` give the form
+to look an address up or compare it by, never one to send. They split
+at the last `@`, so a quoted local part (`"a@b"@example.com`) survives,
+and fold case on ASCII only: `str.lower()` maps U+212A KELVIN SIGN to
+`k`, which merges addresses that are not the same (CVE-2019-19844). A
+non-ASCII domain becomes its A-label, UTS 46 non-transitional (`faß.de`
+gives `xn--fa-hia.de`, not `fass.de`).
 
 ### Formatting addresses for display
 
@@ -718,7 +887,15 @@ below. See the `tests/` directory for regression coverage of each.
   where the authoritative angle-addr is taken rather than the first
   tuple) and the unclosed-comment variant
   (`victim@bank.com( <attacker@evil.co>`, where the comment eats the
-  angle-addr and leaves only the display-name-as-addr-spec — refused)
+  angle-addr and leaves only the display-name-as-addr-spec: refused).
+  More generally, text in display-name position never becomes an
+  address; `tests/test_address_list.py` checks it on every string of up
+  to six tokens built around a victim and an attacker address
+- **Multiple authors** (RFC 9989 §11.5): `From: a@x.com, b@y.com`
+  passes DMARC for the domain a relay checked while a client shows the
+  other one; `single_from_address` gives no author for it
+- **CVE-2019-19844**: Unicode case folding merging two addresses
+  (`ascii_lower`, `normalize_address`)
 - **CVE-2019-16056** — multiple-`@` addr-spec: an allowlist keyed on the
   domain talked into accepting one it meant to deny
 - **CVE-2023-36632** — `parseaddr` `RecursionError` on nested comments
@@ -742,16 +919,21 @@ below. See the `tests/` directory for regression coverage of each.
 - **PortSwigger "Splitting the Email Atom"** (DEF CON 32 2024) —
   encoded-word smuggling of structural chars (`@`, `,`, `<`, `>`, NUL)
 - **Inbox Invasion (CCS '24)** — duplicate boundary parser confusion
+- **Filter and reader reading different bodies**: the multipart split,
+  part headers, transfer encoding and base64, quoted-printable and
+  uuencode decoding follow the reference parser, checked against its own
+  MIME dump (`via=\rJUNK\ngra` was shown as "viagra" while the filter
+  scanned "viaJUNK"). See [The MIME tree](#the-mime-tree)
 - **Mailsploit** — NUL-byte truncation in encoded-words
 - **USENIX 2020 "Weak Links in Auth Chains"** — duplicate `From:`,
   group-syntax, CFWS-in-address handling
 - **CVE-2026-1299** — `BytesGenerator` header injection via unquoted
-  newlines. Fixed in CPython 3.14.3, below this package's 3.14.6 floor,
-  so the floor is what defends it — not our code
+  newlines. Fixed in CPython 3.14.3, below this package's 3.14.10 floor,
+  so the floor is what defends it, not our code
 
 ## Compatibility
 
-- **Python** 3.14.6+ (see [Why a Python 3.14.6 floor?](#why-a-python-3146-floor))
+- **Python** 3.14.10+ (see [Why a Python 3.14.10 floor?](#why-a-python-31410-floor))
 - **Platforms tested in CI:** Linux on x86_64 and arm64
 - **macOS / Windows / PyPy / free-threaded build:** untested; expected
   to work since the package has zero compiled extensions and a single

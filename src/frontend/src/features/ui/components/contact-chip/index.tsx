@@ -6,6 +6,7 @@ import { Correspondent } from "@/features/api/gen/models";
 import { Icon } from "@/features/ui/components/icon";
 import { ContactPopover } from "./contact-popover";
 import { DateHelper } from "@/features/utils/date-helper";
+import MailHelper from "@/features/utils/mail-helper";
 import clsx from "clsx";
 
 
@@ -39,6 +40,7 @@ export const ContactChip = ({ contact, status, displayOnlyEmail = false, display
 
     // Get delivery status info for popover (only if status is an object, not a sender status)
     const deliveryStatusInfo = status instanceof Object ? status : undefined;
+    const name = MailHelper.displayName(contact.name);
 
     const chipContent = (
         <div className={clsx(["contact-chip", className])} {...props}>
@@ -58,9 +60,9 @@ export const ContactChip = ({ contact, status, displayOnlyEmail = false, display
                 {status instanceof Object && status.status === 'cancelled' && (
                     <Icon name="cancel" type={IconType.FILLED} size={IconSize.SMALL} className="contact-chip__icon contact-chip__icon--muted" />
                 )}
-                {(!displayOnlyEmail && (contact.name || isUser)) ? (
+                {(!displayOnlyEmail && (name || isUser)) ? (
                     <>
-                        <strong className="contact-chip__identity-name">{isUser ? t('You') : contact.name}</strong>{' '}
+                        <strong className="contact-chip__identity-name">{isUser ? t('You') : name}</strong>{' '}
                         {!displayOnlyFullName && (
                             <span className="contact-chip__identity-email">&lt;{contact.email}&gt;</span>
                         )}

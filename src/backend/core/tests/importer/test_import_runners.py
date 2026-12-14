@@ -32,9 +32,20 @@ from core.services.importer.mbox import (
     strip_message_separator,
     unescape_from_lines,
 )
-from core.services.importer.pst import run_pst
+from core.services.importer.pst import (
+    X500Map,
+    _collect_pst_plan,
+    reconstruct_eml,
+    run_pst,
+)
 from core.services.importer.tasks import run_import_task
 from core.services.importer.utils import TransientImportError, deliver
+from core.services.search import (
+    create_index_if_not_exists,
+    delete_index,
+    get_opensearch_client,
+)
+from core.services.search.mapping import MESSAGE_INDEX
 
 pytestmark = pytest.mark.django_db
 
@@ -268,6 +279,37 @@ class TestDeliverGuards:
         )
         assert deliver(b"", mailbox, channel) is False
         assert not models.Message.objects.filter(channel=channel).exists()
+
+
+class TestDeliverIsSender:
+    """Mail is filed as sent by the mailbox only when it is the one author."""
+
+    @pytest.mark.parametrize(
+        ("from_lines", "is_sender"),
+        [
+            ("From: Me <{me}>\r\n", True),
+            ("From: other@example.org\r\n", False),
+            ("From: {me}, other@example.org\r\n", False),
+            ("From: {me}; other@example.org\r\n", False),
+            ("From: {me}\r\nFrom: other@example.org\r\n", False),
+        ],
+    )
+    def test_is_sender_needs_the_mailbox_as_single_from(
+        self, mailbox, user, from_lines, is_sender
+    ):
+        channel = create_import_channel(
+            recipient=mailbox,
+            user=user,
+            source_type=enums.ImportSource.MBOX.value,
+            file_key="k",
+        )
+        raw = (
+            from_lines.format(me=mailbox)
+            + "To: someone@example.org\r\nSubject: s\r\n\r\nbody\r\n"
+        ).encode()
+        assert deliver(raw, mailbox, channel) is True
+        message = models.Message.objects.get(channel=channel)
+        assert message.is_sender is is_sender
 
 
 # --- run_mbox -------------------------------------------------------------
@@ -659,6 +701,85 @@ class TestRunPst:
                 models.Message.objects.filter(channel=channel, is_sender=False).count()
                 == 8
             )
+        finally:
+            s3_client.delete_object(Bucket=storage.bucket_name, Key=file_key)
+
+    def test_outlook_pst_sent_items_get_recipients_from_the_table(self, mailbox, user):
+        """The Sent Items of Outlook.pst have no transport headers: their To
+        comes from the recipient table."""
+        file_key, storage, s3_client = _upload_pst_to_s3("Outlook.pst")
+        try:
+            channel = create_import_channel(
+                recipient=mailbox,
+                user=user,
+                source_type=enums.ImportSource.PST.value,
+                file_key=file_key,
+            )
+            run_pst(channel, {})
+
+            sent = models.Message.objects.filter(channel=channel, is_sender=True)
+            assert sent.count() == 6
+            for message in sent:
+                assert [
+                    (r.type, r.correspondent.email) for r in message.recipients.all()
+                ] == [(enums.MessageRecipientTypeChoices.TO, "saqib.razzaq@xp.local")]
+        finally:
+            s3_client.delete_object(Bucket=storage.bucket_name, Key=file_key)
+
+    def test_imported_messages_are_indexed_at_the_end(self, mailbox, user, settings):
+        """The import itself indexes what it delivered, in real OpenSearch."""
+        settings.OPENSEARCH_INDEX_THREADS = True
+        delete_index()
+        create_index_if_not_exists()
+        file_key, storage, s3_client = _upload_pst_to_s3("sample.pst")
+        try:
+            channel = create_import_channel(
+                recipient=mailbox,
+                user=user,
+                source_type=enums.ImportSource.PST.value,
+                file_key=file_key,
+            )
+            run_pst(channel, {})
+
+            message = models.Message.objects.get(channel=channel)
+            es = get_opensearch_client()
+            es.indices.refresh(index=MESSAGE_INDEX)
+            hits = es.search(
+                index=MESSAGE_INDEX,
+                body={"query": {"term": {"message_id": str(message.id)}}},
+            )["hits"]["hits"]
+            assert [hit["_source"]["thread_id"] for hit in hits] == [
+                str(message.thread_id)
+            ]
+        finally:
+            s3_client.delete_object(Bucket=storage.bucket_name, Key=file_key)
+            delete_index()
+
+    def test_x500_map_of_the_plan_is_used_to_reconstruct(self, mailbox, user):
+        """The DNs collected in the plan pass resolve addresses of every message."""
+        file_key, storage, s3_client = _upload_pst_to_s3("sample.pst")
+        try:
+            channel = create_import_channel(
+                recipient=mailbox,
+                user=user,
+                source_type=enums.ImportSource.PST.value,
+                file_key=file_key,
+            )
+            with (
+                patch(
+                    "core.services.importer.pst._collect_pst_plan",
+                    wraps=_collect_pst_plan,
+                ) as collect,
+                patch(
+                    "core.services.importer.pst.reconstruct_eml",
+                    wraps=reconstruct_eml,
+                ) as reconstruct,
+            ):
+                run_pst(channel, {})
+
+            x500 = collect.call_args.kwargs["x500"]
+            assert isinstance(x500, X500Map)
+            assert reconstruct.call_args.kwargs["x500"] is x500
         finally:
             s3_client.delete_object(Bucket=storage.bucket_name, Key=file_key)
 

@@ -380,6 +380,19 @@ class MailHelper {
     }
 
     /**
+     * The name to show for a contact, or null to show its address instead.
+     *
+     * A name holding an "@" is never shown: `"support@bank.test" <x@evil.test>`
+     * must not read as support@bank.test. NFKC folds the full-width and small
+     * at signs (U+FF20, U+FE6B) onto "@".
+     */
+    static displayName(name: string | null | undefined): string | null {
+        const trimmed = name?.trim();
+        if (!trimmed || trimmed.normalize('NFKC').includes('@')) return null;
+        return trimmed;
+    }
+
+    /**
      * Lowercase the domain of an address, leaving the local part alone.
      *
      * DNS is case-insensitive so the domain has one canonical spelling, but

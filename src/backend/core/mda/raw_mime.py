@@ -1,27 +1,20 @@
 """Raw-byte manipulation of RFC 5322 message head sections.
 
-Used by the inbound MTA path to strip Messages-internal ``X-StMsg-*``
-hint headers from received bytes before re-processing, without going
-through the stdlib ``email`` parser/serialiser round-trip (which would
-re-fold every retained header and break the DKIM body hash on signed
-input).
+Used by the inbound MTA path to strip a sender's ``Return-Path`` from
+received bytes, without going through the stdlib ``email``
+parser/serialiser round-trip (which would re-fold every retained header
+and break DKIM signatures).
 """
 
 import typing
 
 
-def remove_mime_headers(
-    raw_email: bytes,
-    *,
-    prefixes: typing.Iterable[str] = (),
-    names: typing.Iterable[str] = (),
-) -> bytes:
+def remove_mime_headers(raw_email: bytes, *, names: typing.Iterable[str]) -> bytes:
     """Remove headers from the head section of a raw MIME message.
 
-    A header is dropped when its name (case-insensitive, ASCII) either
-    equals one of *names* or starts with one of *prefixes*. RFC 5322
-    §2.2.3 folded continuation lines (lines beginning with SP or HTAB)
-    are dropped along with the header they continue.
+    A header is dropped when its name (case-insensitive, ASCII) equals one
+    of *names*. RFC 5322 §2.2.3 folded continuation lines (lines beginning
+    with SP or HTAB) are dropped along with the header they continue.
 
     Operates on the head as raw bytes split at the first blank line;
     the body and the bytes of every retained header are left byte-
@@ -31,8 +24,7 @@ def remove_mime_headers(
     Returns the input unchanged when nothing matched.
     """
     name_set = {n.lower().encode("ascii") for n in names}
-    prefix_tuple = tuple(p.lower().encode("ascii") for p in prefixes)
-    if not name_set and not prefix_tuple:
+    if not name_set:
         return raw_email
 
     split = raw_email.find(b"\r\n\r\n")
@@ -56,8 +48,10 @@ def remove_mime_headers(
             dropping = False
             out.append(line)
             continue
-        name_lc = name.lower()
-        if name_lc in name_set or (prefix_tuple and name_lc.startswith(prefix_tuple)):
+        # White space before the colon is RFC 5322 §4.5.8 syntax, which
+        # jmap_email reads: "Return-Path : x" is a Return-Path.
+        name_lc = name.rstrip(b" \t").lower()
+        if name_lc in name_set:
             dropping = True
             continue
         dropping = False

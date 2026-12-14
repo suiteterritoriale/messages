@@ -29,6 +29,7 @@ from core.mda.inbound import (
     deliver_inbound_message,
 )
 from core.mda.raw_mime import remove_mime_headers
+from core.mda.refusal import header_refusal
 from core.services.refused_recipients import record_refused_recipients
 
 logger = logging.getLogger(__name__)
@@ -389,15 +390,9 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
             _mta_session(mta_metadata),
         )
 
-        # Strip sender-supplied headers we own or authoritatively rewrite:
-        #  - ``X-StMsg-*``: our pipeline namespace (sender-auth etc.) — must not
-        #    be forgeable.
-        #  - ``Return-Path``: only the delivering MTA may write it (RFC 5321
-        #    §4.4); we rewrite it below from the real envelope MAIL FROM, so any
-        #    inbound copy is forged and must go first.
-        raw_data = remove_mime_headers(
-            raw_data, prefixes=["x-stmsg-"], names=["return-path"]
-        )
+        # Only the delivering MTA may write ``Return-Path`` (RFC 5321 §4.4): we
+        # write it below from the envelope MAIL FROM, so a sender's copy goes.
+        raw_data = remove_mime_headers(raw_data, names=["return-path"])
 
         def sanitize_header(header: str) -> str:
             # NUL and TAB alongside CR/LF: pymta forbids all four in these
@@ -425,13 +420,14 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
         # Cut inside the brackets, so a long sender keeps the closing one:
         # 256 octets with them (RFC 5321 section 4.5.3.1.3).
         return_path = f"<{sanitize_header(sender)[:254]}>" if sender else "<>"
+        starts_folded = raw_data[:1] in (b" ", b"\t")
         raw_data = (
             f"Return-Path: {return_path}\r\n"
             + _received_header(mta_metadata, timezone.now())
         ).encode("utf-8") + raw_data
 
         # Parse the email message once
-        parsed_email = parse_email(raw_data)
+        parsed_email = parse_email(raw_data, extensions=True)
         if parsed_email is None:
             # Sender-supplied malformed input; not an internal error.
             logger.warning("Failed to parse inbound email (returning 400)")
@@ -440,6 +436,19 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
                 {"status": "error", "detail": "Failed to parse email"},
                 status=status.HTTP_400_BAD_REQUEST,  # Bad request as email is malformed
             )
+
+        # Refused while pymta still holds the session, so the sender is told.
+        refusal = header_refusal(parsed_email, starts_folded=starts_folded)
+        if refusal is not None:
+            logger.warning(
+                "Refused inbound email: %s [mta_session=%s]",
+                refusal["detail"],
+                _mta_session(mta_metadata),
+            )
+            return Response(
+                {"status": "error", **refusal}, status=status.HTTP_400_BAD_REQUEST
+            )
+        parsed_email.pop("_ext", None)
 
         # Structured SMTP envelope carried alongside the bytes while the
         # message is queued, for the pipeline (rspamd, autoreply). ``sender``

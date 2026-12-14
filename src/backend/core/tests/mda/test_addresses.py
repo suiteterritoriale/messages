@@ -1,15 +1,14 @@
 """Unit tests for :mod:`core.mda.addresses`."""
 
 import pytest
+from jmap_email import is_valid_addr_spec
 
 from core.mda.addresses import (
+    UNKNOWN_SENDER,
     address_domain,
     address_local_part,
-    ascii_lower,
     envelope_address,
     needs_smtputf8,
-    normalize_address,
-    normalize_domain,
     organizational_domain,
     split_address,
 )
@@ -71,32 +70,18 @@ def test_fold_pairs_really_collide(lookalike, ascii_char):
     assert not lookalike.isascii()
 
 
-class TestAsciiLower:
-    """``ascii_lower`` folds A-Z and nothing else."""
+def test_helpers_are_the_jmap_email_ones():
+    """One implementation: the backend re-exports, it does not redefine.
+    Their own tests are in jmap_email."""
+    import jmap_email
 
-    def test_folds_ascii_uppercase(self):
-        assert ascii_lower("John.DOE-1_x") == "john.doe-1_x"
+    from core.mda import addresses
 
-    def test_leaves_non_ascii_untouched(self):
-        assert ascii_lower("JOSÉ") == "josÉ"
-        assert ascii_lower("ÀÉÎÕÜ") == "ÀÉÎÕÜ"
-
-    @pytest.mark.parametrize("lookalike", UNICODE_ASCII_LOOKALIKES)
-    def test_never_folds_a_lookalike_onto_ascii(self, lookalike):
-        """The whole point: no non-ASCII code point may become ASCII here."""
-        folded = ascii_lower(lookalike)
-        assert folded == lookalike
-        assert not folded.isascii()
-
-    def test_str_lower_would_have_folded_the_kelvin_sign(self):
-        """Guard the premise: str.lower() really is unsafe for this."""
-        assert "nicK".lower() == "nick"
-        assert ascii_lower("nicK") != "nick"
+    for name in ("ascii_lower", "normalize_address", "normalize_domain"):
+        assert getattr(addresses, name) is getattr(jmap_email, name), name
 
 
 class TestSplitAddress:
-    """``split_address`` splits on the last @ and rejects malformed input."""
-
     def test_splits_on_the_last_at_sign(self):
         assert split_address('"weird@local"@example.com') == (
             '"weird@local"',
@@ -114,8 +99,6 @@ class TestSplitAddress:
 
 
 class TestAddressParts:
-    """``address_local_part`` / ``address_domain`` project ``split_address``."""
-
     def test_splits_on_the_last_at_sign(self):
         address = '"weird@local"@example.com'
         assert address_local_part(address) == '"weird@local"'
@@ -130,50 +113,14 @@ class TestAddressParts:
         "value", ["", "   ", "nodomain", "@example.com", "user@", "@"]
     )
     def test_returns_empty_on_malformed(self, value):
-        # Empty rather than None: every caller uses these for a display-name
-        # fallback or a log field, where a falsy string is the useful default.
         assert address_local_part(value) == ""
         assert address_domain(value) == ""
 
 
-class TestNormalizeDomain:
-    """``normalize_domain`` lowercases and A-labels."""
-
-    def test_lowercases_ascii(self):
-        assert normalize_domain("EXAMPLE.COM") == "example.com"
-
-    def test_encodes_idn_to_a_label(self):
-        assert normalize_domain("exemplé.example") == "xn--exempl-gva.example"
-
-    def test_a_label_round_trips(self):
-        assert normalize_domain("XN--EXEMPL-GVA.EXAMPLE") == "xn--exempl-gva.example"
-
-    def test_uts46_maps_fullwidth_to_ascii(self):
-        """UTS-46 mapping is the standard DNS behaviour, unlike for local parts."""
-        assert normalize_domain("\uff45xample.com") == "example.com"
-
-    def test_leaves_ascii_that_idna_would_refuse(self):
-        """An underscore label or a bare hostname must survive unchanged."""
-        assert normalize_domain("_dmarc.Example.com") == "_dmarc.example.com"
-        assert normalize_domain("LOCALHOST") == "localhost"
-
-    def test_returns_undecodable_non_ascii_unchanged(self):
-        assert normalize_domain("a..é") == "a..é"
-
-
-class TestNormalizeAddress:
-    """``normalize_address`` is total and folds both halves."""
-
-    def test_folds_both_halves(self):
-        assert normalize_address("John.DOE@EXEMPLÉ.example") == (
-            "john.doe@xn--exempl-gva.example"
-        )
-
-    def test_keeps_non_ascii_local_part_as_is(self):
-        assert normalize_address("JOSÉ@Example.com") == "josÉ@example.com"
-
-    def test_folds_a_value_without_an_at_sign(self):
-        assert normalize_address("  NOT-AN-EMAIL ") == "not-an-email"
+def test_unknown_sender_is_nobodys_address():
+    """RFC 2606 reserves ``.invalid``: no domain we host can end with it."""
+    assert UNKNOWN_SENDER.endswith(".invalid")
+    assert is_valid_addr_spec(UNKNOWN_SENDER)
 
 
 class TestEnvelopeAddress:

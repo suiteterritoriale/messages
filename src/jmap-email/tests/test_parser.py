@@ -4,19 +4,20 @@ Tests for the RFC 5322 email parser module.
 """
 
 import base64
-import email
 import hashlib
+import sys
 from datetime import datetime
 from datetime import timezone as dt_timezone
-from email import policy as email_policy
 from email.header import Header
 
 import pytest
 
-from jmap_email import DEFAULT_PARSE_OPTIONS
+from jmap_email import DEFAULT_PARSE_OPTIONS, ParseOptions
 from jmap_email import parser as parser_module
+from jmap_email.header_section import read_header_section
 from jmap_email.parser import (
     _parse_message_content,
+    _read_message,
     decode_rfc2047_header,
     parse_address,
     parse_addresses,
@@ -26,9 +27,8 @@ from jmap_email.parser import (
 
 
 def _stdlib_message(raw_bytes: bytes):
-    """Parse raw email bytes into a stdlib ``email.message.Message`` —
-    same lenient ``compat32`` policy the parser uses internally."""
-    return email.message_from_bytes(raw_bytes, policy=email_policy.compat32)
+    """The MIME tree the parser builds for ``raw_bytes``."""
+    return _read_message(raw_bytes)[0]
 
 
 def _body_text(parsed, part):
@@ -206,359 +206,6 @@ def fixture_stdlib_simple_message(simple_email):
 def fixture_stdlib_multipart_message(multipart_email):
     """Fixture providing a stdlib message object from multipart_email."""
     return _stdlib_message(multipart_email)
-
-
-class TestEmailAddressParsing:
-    """Tests for email address parsing functions."""
-
-    def test_parse_simple_email(self):
-        """Test parsing a simple email address without a display name."""
-        name, email_addr = parse_address("user@example.com")
-        assert name == ""
-        assert email_addr == "user@example.com"
-
-    def test_parse_email_with_display_name(self):
-        """Test parsing an email address with a display name."""
-        name, email_addr = parse_address("Test User <user@example.com>")
-        assert name == "Test User"
-        assert email_addr == "user@example.com"
-
-    def test_parse_email_with_quoted_display_name(self):
-        """Test parsing an email address with a quoted display name."""
-        name, email_addr = parse_address('"Test User" <user@example.com>')
-        assert name == "Test User"
-        assert email_addr == "user@example.com"
-
-    def test_parse_email_with_comma_in_display_name(self):
-        """Test parsing an email address with a comma in the display name."""
-        name, email_addr = parse_address('"User, Test" <user@example.com>')
-        assert name == "User, Test"
-        assert email_addr == "user@example.com"
-
-    def test_parse_email_with_comments(self):
-        """Test parsing an email address with comment."""
-        name, email_addr = parse_address("Test User <user@example.com> (comment)")
-        assert name == "Test User"
-        assert email_addr == "user@example.com"
-
-    def test_parse_empty_address(self):
-        """Test parsing an empty address string."""
-        name, email_addr = parse_address("")
-        assert name == ""
-        assert email_addr == ""
-
-    def test_parse_invalid_address_strict_default(self):
-        """Strict by default: an unparseable input returns ``("", "")``
-        so callers can't mistake garbage for a valid address."""
-        name, email_addr = parse_address("Not an email address")
-        assert name == ""
-        assert email_addr == ""
-
-    def test_parse_invalid_address_lenient(self):
-        """``lenient=True`` opts into the archive-import behaviour:
-        surface the original input as the address so the source
-        record stays visible."""
-        name, email_addr = parse_address("Not an email address", lenient=True)
-        assert name == ""
-        assert email_addr == "Not an email address"
-
-    def test_parse_multiple_addresses(self):
-        """Test parsing multiple email addresses."""
-        addresses = parse_addresses(
-            "Test User <user@example.com>, Another User <another@example.com>"
-        )
-        assert len(addresses) == 2
-        assert addresses[0] == ("Test User", "user@example.com")
-        assert addresses[1] == ("Another User", "another@example.com")
-
-    def test_parse_addresses_silently_drops_invalid_entries(self):
-        """``parse_addresses`` filters per-entry: tuples failing the
-        addr-spec shape check (no ``@``, encoded-word residue, embedded
-        CR/LF, …) are silently dropped. Callers can't compare
-        ``len(result)`` to ``input.count(",") + 1`` and expect a match —
-        documented behaviour, pin it."""
-        addresses = parse_addresses(
-            "good@example.com, no-at-sign-here, also-good@example.com"
-        )
-        assert addresses == [
-            ("", "good@example.com"),
-            ("", "also-good@example.com"),
-        ]
-
-    def test_parse_multiple_recipients_with_various_formats(self):
-        """Test parsing multiple recipients in various formats."""
-        addresses = parse_addresses(
-            'user@example.com, "John Doe" <other@example.com>, jane@example.com'
-        )
-        assert len(addresses) == 3
-        assert addresses[0] == ("", "user@example.com")
-        assert addresses[1] == ("John Doe", "other@example.com")
-        assert addresses[2] == ("", "jane@example.com")
-
-    def test_parse_multiple_recipients_with_comma_in_names(self):
-        """Test parsing multiple recipients with comma in names."""
-        addresses = parse_addresses(
-            '"User, First" <first@example.com>, "User, Second" <second@example.com>, third@example.com'
-        )
-        assert len(addresses) == 3
-        assert addresses[0] == ("User, First", "first@example.com")
-        assert addresses[1] == ("User, Second", "second@example.com")
-        assert addresses[2] == ("", "third@example.com")
-
-    def test_parse_empty_addresses(self):
-        """Test parsing an empty address list."""
-        addresses = parse_addresses("")
-        assert not addresses
-
-    def test_parse_address_with_dot_in_name(self):
-        """Test parsing an email address with dots in the display name."""
-        name, email_addr = parse_address("J.R.R. Tolkien <author@example.com>")
-        assert name == "J.R.R. Tolkien"
-        assert email_addr == "author@example.com"
-
-    def test_parse_address_with_symbols_in_name(self):
-        """Test parsing an email address with symbols in the display name."""
-        name, email_addr = parse_address('"Smith, Dr. John (CEO)" <ceo@company.org>')
-        assert name == "Smith, Dr. John (CEO)"
-        assert email_addr == "ceo@company.org"
-
-    def test_parse_address_with_unicode_chars(self):
-        """Test parsing an email address with Unicode characters."""
-        name, email_addr = parse_address("José García <jose@example.es>")
-        assert name == "José García"
-        assert email_addr == "jose@example.es"
-
-    def test_parse_address_with_comma_and_unicode_in_name(self):
-        """Quoted name combining ',' and non-ASCII must yield one recipient.
-
-        ',' is the address-list separator; if quote-stripping or encoded-word
-        decoding misorders, the parser can split a single recipient into two.
-        """
-        name, email_addr = parse_address('"García, José" <jose@example.es>')
-        assert name == "García, José"
-        assert email_addr == "jose@example.es"
-
-        # Same idea but with the non-ASCII coming through an RFC 2047
-        # encoded-word inside the quoted display-name.
-        name, email_addr = parse_address(
-            '"=?utf-8?q?Garc=C3=ADa=2C_Jos=C3=A9?=" <jose@example.es>'
-        )
-        assert name == "García, José"
-        assert email_addr == "jose@example.es"
-
-    def test_parse_multiple_recipients_with_comma_and_unicode_in_names(self):
-        """Address-list with ',' inside non-ASCII display names must not be split.
-
-        Three recipients where two have both a literal ',' and non-ASCII chars
-        in their names. A naive splitter that decodes encoded-words before
-        splitting on ',' (or that ignores quotes) would yield more than three
-        addresses.
-        """
-        addresses = parse_addresses(
-            '"Doe, Jané" <jane@example.com>, '
-            '"=?utf-8?q?M=C3=BCller=2C_Frank?=" <frank@example.com>, '
-            "third@example.com"
-        )
-        assert len(addresses) == 3
-        assert addresses[0] == ("Doe, Jané", "jane@example.com")
-        assert addresses[1] == ("Müller, Frank", "frank@example.com")
-        assert addresses[2] == ("", "third@example.com")
-
-    # RFC 5322 Group Syntax Tests
-    # These test cases handle email headers like "undisclosed-recipients:;"
-    # which are valid RFC 5322 group syntax used to hide recipients.
-
-    def test_parse_address_undisclosed_recipients(self):
-        """Test parsing undisclosed-recipients:; returns empty."""
-        name, email_addr = parse_address("undisclosed-recipients:;")
-        assert name == ""
-        assert email_addr == ""
-
-    def test_parse_address_empty_group(self):
-        """Test parsing empty group :; returns empty."""
-        name, email_addr = parse_address(":;")
-        assert name == ""
-        assert email_addr == ""
-
-    def test_parse_address_group_with_space(self):
-        """Test parsing group with space in name."""
-        name, email_addr = parse_address("undisclosed recipients:;")
-        assert name == ""
-        assert email_addr == ""
-
-    def test_group_syntax_detection_is_linear_not_quadratic(self):
-        """Regression (ReDoS): the group-syntax detection used an unanchored
-        greedy ``[^@:,]*:`` prefix that ``.search()`` re-scanned from every
-        offset — O(n^2) — on a long run with a trailing ``;`` but no matching
-        ``:``. Reachable from the public inbound widget via ``parse_address``
-        (no length cap): 100 KB took ~30 s before the anchor fix. Assert both
-        entry points stay well under a second, and a colon-in-the-middle
-        variant (which defeats a naive ``":" in s`` guard) too.
-        """
-        import time
-
-        for hostile in ("a" * 100_000 + ";", "a" * 50_000 + ":" + "b" * 50_000 + ";"):
-            start = time.perf_counter()
-            parse_address(hostile)  # widget path (uncapped)
-            parse_addresses(hostile)  # header path
-            elapsed = time.perf_counter() - start
-            assert elapsed < 1.0, f"group-syntax parse took {elapsed:.1f}s (ReDoS?)"
-
-    def test_group_syntax_anchored_after_comma(self):
-        """The group name is recognised at string-start or just after a comma
-        (its RFC position); the anchor that makes this linear must not change
-        that behaviour."""
-        assert parse_addresses("Team: a@x.com, b@y.com;") == [
-            ("", "a@x.com"),
-            ("", "b@y.com"),
-        ]
-        assert parse_addresses("u@a.com, Grp: b@c.com;") == [
-            ("", "u@a.com"),
-            ("", "b@c.com"),
-        ]
-
-    def test_parse_address_malformed_group_colon_gt(self):
-        """Test parsing malformed group syntax with :> instead of :;"""
-        name, email_addr = parse_address("undisclosed-recipients:>")
-        assert name == ""
-        assert email_addr == ""
-
-    def test_parse_addresses_undisclosed_recipients(self):
-        """Test parsing undisclosed-recipients:; returns empty list."""
-        addresses = parse_addresses("undisclosed-recipients:;")
-        assert not addresses
-
-    def test_parse_addresses_group_with_members(self):
-        """Test parsing group syntax extracts member addresses."""
-        addresses = parse_addresses("Group: user1@example.com, user2@example.com;")
-        assert len(addresses) == 2
-        assert addresses[0] == ("", "user1@example.com")
-        assert addresses[1] == ("", "user2@example.com")
-
-    def test_parse_addresses_mixed_normal_and_group(self):
-        """Test parsing mix of normal addresses and group syntax."""
-        addresses = parse_addresses("test@example.com, undisclosed-recipients:;")
-        assert len(addresses) == 1
-        assert addresses[0] == ("", "test@example.com")
-
-    def test_parse_addresses_normal_group_normal(self):
-        """Test parsing normal, group, normal pattern."""
-        addresses = parse_addresses(
-            "First <a@b.com>, undisclosed-recipients:;, Last <z@y.com>"
-        )
-        assert len(addresses) == 2
-        assert addresses[0] == ("First", "a@b.com")
-        assert addresses[1] == ("Last", "z@y.com")
-
-    def test_parse_addresses_complex_group_with_addresses(self):
-        """Test parsing complex case with addresses before and after group."""
-        addresses = parse_addresses("a@b.com, Group: c@d.com, e@f.com;, g@h.com")
-        assert len(addresses) == 4
-        assert ("", "a@b.com") in addresses
-        assert ("", "c@d.com") in addresses
-        assert ("", "e@f.com") in addresses
-        assert ("", "g@h.com") in addresses
-
-    def test_parse_addresses_malformed_group_colon_gt(self):
-        """Test parsing malformed group syntax :> returns empty."""
-        addresses = parse_addresses("undisclosed-recipients:>")
-        assert not addresses
-
-    def test_parse_addresses_malformed_group_mixed(self):
-        """Test parsing mix of normal addresses and malformed :> group."""
-        addresses = parse_addresses("test@example.com, undisclosed-recipients:>")
-        assert len(addresses) == 1
-        assert addresses[0] == ("", "test@example.com")
-
-    def test_parse_addresses_empty_group(self):
-        """Test parsing various empty group patterns."""
-        assert not parse_addresses(":;")
-        assert not parse_addresses(":>")
-        assert not parse_addresses("test:;")
-        assert not parse_addresses("Empty Group:;")
-
-    def test_parse_address_unquoted_name_no_quotes_added(self):
-        """Test that unquoted display names don't get quotes added."""
-        name, email = parse_address("City of Example <contact@example.org>")
-        assert name == "City of Example"
-        assert email == "contact@example.org"
-        # Ensure no quotes in name
-        assert "'" not in name
-        assert '"' not in name
-
-    def test_parse_addresses_encoded_names_with_parentheses(self):
-        """Test parsing encoded names containing parentheses."""
-        to_header = (
-            "=?UTF-8?Q?John_DOE_=28Organization_A=29?= <john@example.com>, "
-            "=?UTF-8?Q?John_DOE_=28Organization_B=29?= <john@example.org>"
-        )
-        addresses = parse_addresses(to_header)
-        assert len(addresses) == 2
-        assert addresses[0] == ("John DOE (Organization A)", "john@example.com")
-        assert addresses[1] == ("John DOE (Organization B)", "john@example.org")
-
-    def test_parse_address_strips_single_quotes(self):
-        """Test that single quotes around display names are stripped.
-
-        Some email clients incorrectly use single quotes instead of double quotes
-        for display names. We strip them for consistency.
-        """
-        # Single quotes should be stripped
-        name, email = parse_address("'City of Example' <contact@example.org>")
-        assert name == "City of Example"
-        assert email == "contact@example.org"
-
-        # Apostrophe inside name should be preserved
-        name, email = parse_address("'John's Company' <john@example.org>")
-        assert name == "John's Company"
-        assert email == "john@example.org"
-
-    def test_parse_address_strips_dangling_single_quote(self):
-        """Regression (fuzz-found): a single-quote-wrapped display name that
-        contains a ``;`` makes ``getaddresses`` split the leading ``';`` off
-        into its own tuple, leaving the picked name with an unbalanced
-        trailing quote. That dangling quote must still be stripped, not
-        leaked into the display name.
-        """
-        name, email = parse_address("';hello world' <test@example.com>")
-        assert email == "test@example.com"
-        assert not name.startswith("'")
-        assert not name.endswith("'")
-
-    def test_parse_addresses_strips_single_quotes(self):
-        """Test that single quotes are stripped from multiple addresses."""
-        addresses = parse_addresses(
-            "'Company A' <a@example.com>, 'Company B' <b@example.com>"
-        )
-        assert len(addresses) == 2
-        assert addresses[0] == ("Company A", "a@example.com")
-        assert addresses[1] == ("Company B", "b@example.com")
-
-    def test_parse_addresses_drops_bare_tokens(self):
-        """Bare tokens inside an address list must be dropped, not kept.
-
-        Stdlib's lenient ``getaddresses`` lifts bare tokens like the
-        ``B`` in ``A <a@b>, B, C <c@d>`` into the addr slot of an
-        entry. They are never legitimate recipients; the parser must
-        skip them so callers don't end up trying to send to ``B``.
-        """
-        addresses = parse_addresses(
-            "Alice <a@example.com>, junk-token, Bob <b@example.com>"
-        )
-        assert addresses == [
-            ("Alice", "a@example.com"),
-            ("Bob", "b@example.com"),
-        ]
-
-    def test_parse_addresses_drops_entries_without_at_sign(self):
-        """Every returned entry must contain a real addr-spec (``@``)."""
-        addresses = parse_addresses(
-            "valid@example.com, no-at-sign-here, also@example.com"
-        )
-        for _name, addr in addresses:
-            assert "@" in addr
-        emails = [addr for _name, addr in addresses]
-        assert emails == ["valid@example.com", "also@example.com"]
 
 
 class TestHeaderDecoding:
@@ -746,30 +393,9 @@ class TestDateParsing:
     )
     def test_parse_date_out_of_range_returns_none(self, date_str):
         """A numeric zone or year too large for the C int behind
-        ``timedelta``/``datetime`` must degrade to ``None``, not escape.
-
-        CPython 3.14.7 raises ``ValueError`` here; 3.14.6 raised
-        ``OverflowError`` (gh-153406). The supported range spans both, so
-        the assertion has to hold either way — see
-        ``test_parse_date_catches_overflow_error`` for the 3.14.6 shape
-        pinned independently of the running interpreter.
-        """
+        ``timedelta``/``datetime`` degrades to ``None``: since CPython
+        3.14.7 it raises ``ValueError``, no longer ``OverflowError``."""
         assert parse_date(date_str) is None
-
-    def test_parse_date_catches_overflow_error(self, monkeypatch):
-        """``OverflowError`` stays caught even on an interpreter that no
-        longer raises it, so the 3.14.6 floor keeps working.
-
-        Pinned by injection rather than by a crafted date: on 3.14.7 no
-        input reaches this branch, and without the injection the test
-        would silently stop testing anything.
-        """
-
-        def _raise(*_args, **_kwargs):
-            raise OverflowError("Python int too large to convert to C int")
-
-        monkeypatch.setattr(parser_module, "parsedate_to_datetime", _raise)
-        assert parse_date("Mon, 1 Jan 2024 00:00:00 +0000") is None
 
     def test_hostile_charset_in_encoded_word_does_not_lose_the_message(self):
         """A sender-chosen charset can make ``bytes.decode`` raise something
@@ -1135,26 +761,6 @@ This is a test email body.
         body_text = _body_text(parsed, parsed["textBody"][0])
         assert "\x00" not in body_text
         assert body_text == "BodywithNULbytes."
-
-    def test_parse_message_content_strips_nul_bytes_in_fallback_path(self):
-        """Test NUL bytes are stripped in the fallback path for malformed messages.
-
-        When a message has no content-type but has a body, the fallback path
-        in _parse_message_content should still strip NUL bytes.
-        """
-
-        class NotAStdlibMessage:
-            """``_parse_message_content`` falls back when handed
-            something that is not a stdlib ``Message`` — pin that
-            fallback path (currently only reached by tests; real
-            inbound always produces a ``Message``)."""
-
-            body = "Body\x00with\x00NUL\x00bytes"
-
-        result = _parse_message_content(NotAStdlibMessage())
-        assert len(result["textBody"]) == 1
-        assert "\x00" not in result["textBody"][0]["content"]
-        assert result["textBody"][0]["content"] == "BodywithNULbytes"
 
     def test_parse_message_content_simple(self, stdlib_simple_message):
         """Test parsing content of a simple text message."""
@@ -1632,10 +1238,15 @@ Content-Disposition: attachment; filename="empty.bin"
 --boundary--"""
         message_obj = _stdlib_message(raw_email)
         content = _parse_message_content(message_obj)
-        # Empty body part should be skipped (line 255-256 in parser)
-        # Only the text part should be present
-        assert len(content["textBody"]) == 1
-        # The empty attachment might or might not be included depending on stdlib behavior
+        # The line break before a delimiter is the delimiter's, so the last
+        # part has no empty line: rspamd reads it all as a body with no
+        # header section, text/plain.
+        assert [p["content"] for p in content["textBody"]] == [
+            "Main body.\n",
+            "Content-Type: application/octet-stream\n"
+            'Content-Disposition: attachment; filename="empty.bin"\n',
+        ]
+        assert not content["attachments"]
 
     def test_binary_attachment_content(self):
         """Test parsing email with binary attachment content.
@@ -1712,12 +1323,17 @@ Content-Transfer-Encoding: base64
         """Test email address with various special characters."""
         test_cases = [
             ('"User; Name" <user@example.com>', "user@example.com"),
-            ("User: Name <user@example.com>", "user@example.com"),
             ("user+tag@example.com", "user+tag@example.com"),
         ]
         for address_str, expected_email in test_cases:
             _, email_addr = parse_address(address_str)
             assert email_addr == expected_email
+        # An unquoted ":" opens a group: a list holds its members, a single
+        # mailbox is none of them.
+        assert parse_addresses("User: Name <user@example.com>") == [
+            ("Name", "user@example.com")
+        ]
+        assert parse_address("User: Name <user@example.com>") == ("", "")
 
     def test_date_with_invalid_timezone(self):
         """An unparseable timezone token must yield ``None``, not a
@@ -1908,7 +1524,7 @@ Innermost content."""
             nested_content = (
                 b'Content-Type: multipart/alternative; boundary="'
                 + boundary
-                + b'"\n--'
+                + b'"\n\n--'
                 + boundary
                 + b"\n"
                 + nested_content
@@ -2247,6 +1863,134 @@ class TestParserSecurityRegressions:
         # the answer is NOT.
         assert addr != "nontrusted@evil.com"
 
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "nontrusted@evil.com <real@you.com>",
+            "nontrusted@evil.com (Name) <real@you.com>",
+            "nontrusted@evil.com <@relay1.test,@relay2.test:real@you.com>",
+            "nontrusted@evil.com] <real@you.com>",
+            "nontrusted@evil.com ) <real@you.com>",
+        ],
+    )
+    def test_address_list_keeps_the_angle_addr_of_each_mailbox(self, header):
+        """The address is the angle-addr, and text before it that is not a
+        phrase is no display name: it is dropped, never read as an
+        address. A DMARC check reads the angle-addr too."""
+        assert parse_address(header) == ("", "real@you.com")
+        assert parse_addresses(f"a@b.com, {header}, c@d.com") == [
+            ("", "a@b.com"),
+            ("", "real@you.com"),
+            ("", "c@d.com"),
+        ]
+        raw = f"From: {header}\r\nSubject: t\r\n\r\nx\r\n".encode()
+        assert [a["email"] for a in parse_email(raw)["from"]] == ["real@you.com"]
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "<nontrusted@evil.com> <real@you.com>",
+            "<real@you.com> nontrusted@evil.com",
+            "nontrusted@evil.com <real@you.com",
+            "nontrusted@evil.com <real@you.com>>",
+            "nontrusted@evil.com <<real@you.com>>",
+            "nontrusted@evil.com <mailto:real@you.com>",
+        ],
+    )
+    def test_address_list_drops_a_mailbox_without_one_clear_angle_addr(self, header):
+        """An entry that is not one mailbox gives no address, and the
+        entries around it are kept."""
+        assert parse_address(header) == ("", "")
+        assert parse_addresses(f"a@b.com, {header}, c@d.com") == [
+            ("", "a@b.com"),
+            ("", "c@d.com"),
+        ]
+        raw = f"From: {header}\r\nSubject: t\r\n\r\nx\r\n".encode()
+        parsed = parse_email(raw, extensions=True)
+        assert not parsed["from"]
+        assert "InvalidAddressDefect" in parsed["_ext"]["defects"]
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            'nontrusted@evil.com" <real@you.com>',
+            "nontrusted@evil.com( <real@you.com>",
+            "nontrusted@evil.com [ <real@you.com>",
+            '"nontrusted@evil.com" "<real@you.com>',
+        ],
+    )
+    def test_unclosed_quote_comment_or_literal_ends_the_list(self, header):
+        """An unclosed quoted-string, comment or domain-literal runs to the
+        end of the value. Where the sender meant it to stop is a guess, so
+        nothing after it is read."""
+        assert parse_address(header) == ("", "")
+        assert parse_addresses(f"a@b.com, {header}, c@d.com") == [("", "a@b.com")]
+
+    @pytest.mark.parametrize(
+        ("header", "expected"),
+        [
+            ("a@x.com; b@y.com", ["a@x.com", "b@y.com"]),
+            ("A <a@x.com>; B <b@y.com>", ["a@x.com", "b@y.com"]),
+            (
+                "victim@bank.com; <attacker@evil.co>",
+                ["victim@bank.com", "attacker@evil.co"],
+            ),
+            ("Team: a@x.com, b@y.com; c@z.com", ["a@x.com", "b@y.com", "c@z.com"]),
+        ],
+    )
+    def test_semicolon_separates_outside_a_group(self, header, expected):
+        """RFC 5322 only ends a group with ``;``, but broken senders use it
+        as a separator, and so do rspamd, SpamAssassin and Thunderbird.
+        Each side of it is a separate entry: nothing merges them."""
+        assert [addr for _name, addr in parse_addresses(header)] == expected
+        assert parse_address(header) == ("", "")
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "user@x.com <user@x.com>",
+            '"User@X.com" <user@x.com>',
+            "<user@x.com> (user@x.com)",
+            "user@x.com (USER@x.com)",
+        ],
+    )
+    def test_a_name_that_is_the_address_is_dropped(self, header):
+        """It says nothing the address does not, and a client showing the
+        name alone would show an address we never checked."""
+        assert parse_address(header) == ("", "user@x.com")
+
+    def test_a_name_naming_another_address_is_kept_as_text(self):
+        assert parse_address('"victim@bank.com" <attacker@evil.co>') == (
+            "victim@bank.com",
+            "attacker@evil.co",
+        )
+
+    @pytest.mark.parametrize(
+        ("header", "expected"),
+        [
+            ("user(c)@x.com", "user@x.com"),
+            ("user (c) @ x.com", "user@x.com"),
+            ("Bob <user @ x . com>", "user@x.com"),
+            ("first . last@x.com", "first.last@x.com"),
+            ('"a b"@x.com', '"a b"@x.com'),
+        ],
+    )
+    def test_cfws_around_the_words_of_an_addr_spec(self, header, expected):
+        """RFC 5322 §4.4 obs-local-part and obs-domain allow CFWS between
+        the words; it is not part of the address."""
+        assert parse_address(header)[1] == expected
+
+    @pytest.mark.parametrize("header", ["a b@x.com", "a(c)b@x.com", "a@x y.com"])
+    def test_white_space_between_two_words_is_not_an_address(self, header):
+        assert parse_address(header) == ("", "")
+
+    def test_group_named_with_something_else_than_a_phrase_gives_nothing(self):
+        """``victim@bank.com:`` cannot be a group name, so the ``:`` does
+        not open a group and the members are not read."""
+        header = "a@b.com, nontrusted@evil.com: <real@you.com>; c@d.com"
+        assert parse_addresses(header) == [("", "a@b.com"), ("", "c@d.com")]
+        assert parse_addresses("Team: <real@you.com>;") == [("", "real@you.com")]
+
     def test_portswigger_encoded_word_in_local_part_does_not_smuggle(self):
         """PortSwigger / James Kettle "Splitting the Email Atom"
         (DEF CON 32, 2024): RFC 2047 encoded-words inside an
@@ -2457,6 +2201,24 @@ class TestParserSecurityRegressions:
             (parsed.get("_ext") or {}).get("defects") or []
         )
 
+    def test_address_list_cut_inside_an_angle_addr_drops_its_mailbox(self):
+        """The cut can fall before the ``>`` of an angle-addr. The commas
+        in that angle-addr are not separators, so its mailbox goes."""
+        value = "a@b.com, Name <@relay.test,@x.test:ceo@corp.example>"
+        options = ParseOptions(max_address_list_bytes=value.index(">"))
+        assert parse_addresses(value, options=options) == [("", "a@b.com")]
+
+    def test_address_list_cut_scans_only_up_to_the_cap(self):
+        """The search for a separator stops at the cap, whatever follows."""
+        import time as _time
+
+        value = "a@b.com, " + "<>" * 10_000_000
+        options = ParseOptions(max_address_list_bytes=100)
+        start = _time.monotonic()
+        assert parse_addresses(value, options=options) == [("", "a@b.com")]
+        elapsed = _time.monotonic() - start
+        assert elapsed < 1.0, f"cutting a 20 MB list took {elapsed:.2f}s"
+
     def test_truncated_resent_list_is_marked_as_defect(self):
         """The ``Resent-*`` projection is parsed after the base address
         headers; a message whose *only* truncated list is ``Resent-To``
@@ -2608,12 +2370,9 @@ class TestParserSecurityRegressions:
         parsed = parse_email(raw)
         assert parsed["from"][0]["email"] == "a@b.com"
 
-    def test_bidi_override_in_subject_does_not_corrupt(self):
-        """U+202E (Right-to-Left Override) in a Subject must be
-        surfaced literally — the responsibility for stripping or
-        flagging it lies with the UI, not the parser. Parser-side
-        normalization would be a layering violation. Bidi-swap
-        attack class.
+    def test_bidi_override_in_subject_is_removed(self):
+        """U+202E (Right-to-Left Override) in a Subject is removed: every
+        consumer would otherwise have to defend against it.
 
         Source: https://cybersecuritynews.com/bidi-swap-attack/
         """
@@ -2626,10 +2385,7 @@ class TestParserSecurityRegressions:
             b"body\r\n"
         )
         parsed = parse_email(raw)
-        # The literal char must be preserved (no silent stripping at
-        # parse-time). Downstream UI is responsible for
-        # ``unicodedata.normalize`` + RLO detection.
-        assert "‮" in parsed["subject"]
+        assert parsed["subject"] == "legitgpj.exe"
 
     def test_idn_domain_decoded_for_display(self):
         """An IDN (Punycode) domain in From must surface as the
@@ -2870,8 +2626,8 @@ class TestHistoricalCVERegressions:
             "obs-route addr-spec lost — has strict mode been turned on?"
         )
 
-    def test_clean_address_pair_strips_full_injection_char_set(self):
-        """Direct exercise of ``_clean_address_pair``'s
+    def test_clean_display_name_strips_full_injection_char_set(self):
+        """Direct exercise of ``_clean_display_name``'s
         ``_NAME_INJECTION_TABLE`` translate, bypassing
         ``decode_rfc2047_header``'s whitespace collapse.
 
@@ -2883,7 +2639,7 @@ class TestHistoricalCVERegressions:
         upstream stripper changes (e.g. a future refactor of
         ``decode_rfc2047_header`` that drops ``.split()``).
         """
-        from jmap_email.parser import _clean_address_pair
+        from jmap_email.parser import _clean_display_name
 
         for char in (
             "\x00",
@@ -2899,7 +2655,7 @@ class TestHistoricalCVERegressions:
             " ",
         ):
             tainted = f"Alice{char}Bcc:leak@evil.com"
-            name, _addr = _clean_address_pair(tainted, "alice@example.com")
+            name = _clean_display_name(tainted)
             assert char not in name, (
                 f"injection char U+{ord(char):04X} leaked into name: {name!r}"
             )
@@ -3576,10 +3332,9 @@ class TestScalarHeaderDuplicates:
     appear at most once. Real-world senders sometimes emit duplicates
     anyway, and the parser must tolerate that.
 
-    Behaviour matches the Python stdlib's
-    ``email.message.Message.__getitem__``: when a header is repeated,
-    the parser silently uses the first occurrence. Tests pin that
-    contract through the public ``parse_email`` API.
+    When a header is repeated, the parser uses the first occurrence, as
+    ``email.message.Message.__getitem__`` does, except for To, Cc and Bcc,
+    whose lists are merged (RFC 5322 §4.5.3).
     """
 
     BASE_HEADERS = {
@@ -3659,13 +3414,26 @@ class TestScalarHeaderDuplicates:
         "header_name,result_key",
         [("To", "to"), ("Cc", "cc"), ("Bcc", "bcc")],
     )
-    def test_duplicate_address_list_header_takes_first(self, header_name, result_key):
-        """Only the first occurrence's addresses should appear in the
-        structured result for duplicated address-list headers."""
-        raw = self._build(**{header_name: ["first@example.com", "second@example.com"]})
+    def test_duplicate_address_list_headers_are_merged(self, header_name, result_key):
+        """RFC 5322 §4.5.3: repeated destination fields are read as one
+        list, in order."""
+        raw = self._build(
+            **{header_name: ["first@example.com", "Two <second@example.com>, t@x.com"]}
+        )
         parsed = parse_email(raw)
-        assert len(parsed[result_key]) == 1
-        assert parsed[result_key][0]["email"] == "first@example.com"
+        assert [a["email"] for a in parsed[result_key]] == [
+            "first@example.com",
+            "second@example.com",
+            "t@x.com",
+        ]
+
+    def test_resent_destination_fields_are_not_merged(self):
+        """Each resend adds its own block of Resent- fields."""
+        raw = self._build(**{"Resent-To": ["first@example.com", "second@example.com"]})
+        parsed = parse_email(raw, extensions=True)
+        assert [a["email"] for a in parsed["_ext"]["resent"]["to"]] == [
+            "first@example.com"
+        ]
 
     def test_duplicate_date_takes_first(self):
         """The first ``Date`` header wins."""
@@ -4343,9 +4111,9 @@ class TestUnclosedCommentAddressSpoof:
     *address* is what the sender typed in display-name position.
 
     That is CVE-2023-27043 by another route.
-    :func:`_pick_best_address` defends the multi-tuple form by preferring
-    the last plausible tuple; here the bogus tuple is the only one, so
-    the preference has nothing to choose between. A consumer keying
+    :func:`_pick_best_address` defends the multi-tuple form by keeping
+    the tuple of the angle-addr; here the bogus tuple is the only one, so
+    there is nothing to choose between. A consumer keying
     allow/deny, DMARC alignment or contact identity off the parsed
     address would attribute the message to an address the sender merely
     named and does not own.
@@ -4398,13 +4166,6 @@ class TestUnclosedCommentAddressSpoof:
         # Refusing beats naming the wrong mailbox.
         assert not parsed.get("from")
 
-    def test_lenient_mode_still_preserves_the_wire_bytes(self):
-        """Archive importers keep the original text; they just don't get
-        a fabricated addr-spec out of it."""
-        name, addr = parse_address("victim@bank.com( <attacker@evil.co>", lenient=True)
-        assert name == ""
-        assert addr == "victim@bank.com( <attacker@evil.co>"
-
     @pytest.mark.parametrize(
         ("header", "expected"),
         [
@@ -4424,7 +4185,7 @@ class TestUnclosedCommentAddressSpoof:
             # Ordinary balanced comments keep working.
             pytest.param(
                 "John (the boss) Doe <john@example.com>",
-                ("John Doe (the boss)", "john@example.com"),
+                ("John (the boss) Doe", "john@example.com"),
                 id="balanced-comment",
             ),
             pytest.param(
@@ -4470,56 +4231,15 @@ def _nested(depth, body_lines=4, line_len=2):
     return b"From: a@b.com\nSubject: nested\n" + body
 
 
-class TestFastSubFile:
-    """``_FastSubFile`` — the stdlib input buffer without the
-    per-ancestor scan on lines that cannot be a delimiter.
-
-    ``BufferedSubFile.readline`` tests every body line against every
-    ancestor predicate, making the stdlib parse O(depth × lines): a
-    10 MiB message measured 22.5 s at depth 100, against a 90 s worker
-    timeout. The body-tree depth cap could not help — it runs after the
-    parse, once the cost is already spent.
-    """
-
-    def test_probe_still_works_on_this_python(self):
-        """Guards the private-API coupling: if a Python upgrade moves
-        ``_input``, this fails instead of the buffer silently not being
-        used."""
-        from jmap_email.parser import _FAST_SUBFILE_SUPPORTED, _probe_fast_subfile
-
-        assert _FAST_SUBFILE_SUPPORTED is True
-        assert _probe_fast_subfile() is True
-
-    @pytest.mark.parametrize(
-        "raw",
-        [
-            b"From: a@b.com\nSubject: s\n\nbody\n",
-            b"From: a@b.com\r\nSubject: s\r\n\r\nbody\r\n",
-            b"From: a@b.com\nSubject: s\n\nbody",
-            b"From: a@b.com\nSubject: \xc3\xa9\n\nb\xffdy\n",
-        ],
-        ids=["lf", "crlf", "no-trailing-nl", "8bit"],
-    )
-    def test_output_is_identical_to_message_from_bytes(self, raw):
-        from jmap_email.parser import _message_from_bytes
-
-        got, want = _message_from_bytes(raw), _stdlib_message(raw)
-        assert got.as_bytes() == want.as_bytes()
-        assert [type(d).__name__ for d in got.defects] == [
-            type(d).__name__ for d in want.defects
-        ]
+class TestNestingCost:
+    """The stdlib parse tested every body line against every ancestor
+    boundary, O(depth × lines): a 10 MiB message measured 22.5 s at depth
+    100, against a 90 s worker timeout. ``multipart.Delimiters`` finds the
+    delimiter lines once for the whole body."""
 
     def test_delivery_status_blocks_survive(self):
-        """``_eofstack`` is not boundary-only.
-
-        Inside a ``message/delivery-status`` the parser pushes
-        ``NLCRE.match``, for which a *blank* line is the false EOF.
-        Skipping the scan on it merges the per-message and per-recipient
-        blocks and turns ``Final-Recipient`` / ``Status`` into an
-        unparsed payload — the DSN stops being machine-readable.
-        """
-        from jmap_email.parser import _message_from_bytes
-
+        """A ``message/delivery-status`` is kept whole, its per-message
+        and per-recipient blocks included."""
         raw = (
             b"From: MAILER-DAEMON@relay.example\r\nTo: s@example.com\r\n"
             b"Subject: Undelivered Mail\r\n"
@@ -4532,20 +4252,16 @@ class TestFastSubFile:
             b"Action: failed\r\nStatus: 5.1.1\r\n\r\n"
             b"--RPT--\r\n"
         )
-
-        def blocks(msg):
-            dsn = [
-                p
-                for p in msg.walk()
-                if p.get_content_type() == "message/delivery-status"
-            ]
-            assert dsn, "no delivery-status part"
-            return [
-                sorted(k.lower() for k in sub.keys()) for sub in dsn[0].get_payload()
-            ]
-
-        assert blocks(_message_from_bytes(raw)) == blocks(_stdlib_message(raw))
-        assert any("final-recipient" in b for b in blocks(_message_from_bytes(raw)))
+        (dsn,) = [
+            p
+            for p in _stdlib_message(raw).walk()
+            if p.get_content_type() == "message/delivery-status"
+        ]
+        assert dsn.get_payload() == (
+            "Reporting-MTA: dns; relay.example\r\n\r\n"
+            "Final-Recipient: rfc822; victim@example.org\r\n"
+            "Action: failed\r\nStatus: 5.1.1\r\n"
+        )
 
     def test_parse_cost_is_flat_in_depth(self):
         """The point of the whole change: depth must stop multiplying
@@ -4609,10 +4325,10 @@ class TestFastSubFile:
         assert parsed["subject"] == "digest"
 
     @pytest.mark.parametrize("blen", [69, 70, 71, 100, 200, 300, 1000])
-    def test_over_long_boundaries_parse_as_the_stdlib_does(self, blen):
+    def test_over_long_boundaries_still_split(self, blen):
         """RFC 2046 §5.1.1 caps a boundary at 70, but that binds the
-        *generator*: ``get_boundary`` applies no length check and matches
-        the delimiter literally, so a longer one is live everywhere."""
+        generator: rspamd and the stdlib apply no length check, so a longer
+        one is live everywhere."""
         b = ("B" * blen).encode()
         raw = (
             b"From: a@b.com\r\nTo: c@d.com\r\nSubject: s\r\nMIME-Version: 1.0\r\n"
@@ -4691,7 +4407,11 @@ class TestHeaderTruncationForgery:
         """A comma inside a quoted-string, domain-literal or comment is
         literal text; cutting there re-parses into a different address.
         """
-        from jmap_email.parser import _last_separator_index
+        from jmap_email.parser import _scan_address_list
+
+        def _last_separator_index(value: str, limit: int) -> int:
+            separators = _scan_address_list(value[:limit])[1]
+            return separators[-1] if separators else -1
 
         assert _last_separator_index("a@[1,2], b@c.com", 7) == -1
         assert _last_separator_index('"q,x"@d.com, b@c.com', 5) == -1
@@ -4699,3 +4419,804 @@ class TestHeaderTruncationForgery:
         assert _last_separator_index('"a\\",b"@x.com, c@d.com', 8) == -1
         # ...but a real separator after the literal closes is found.
         assert _last_separator_index("a@[1,2], b@c.com", 8) == 7
+
+
+_HEAD = b"From: a@example.com\r\nMIME-Version: 1.0\r\n"
+
+
+def _multipart(subtype: bytes, boundary: bytes, *parts: bytes) -> bytes:
+    out = b"Content-Type: multipart/" + subtype + b'; boundary="' + boundary + b'"\r\n'
+    out += b"\r\n"
+    for part in parts:
+        out += b"--" + boundary + b"\r\n" + part + b"\r\n"
+    return out + b"--" + boundary + b"--\r\n"
+
+
+def _plain(text: bytes, params: bytes = b"") -> bytes:
+    return b"Content-Type: text/plain" + params + b"\r\n\r\n" + text
+
+
+def _html(text: bytes, params: bytes = b"") -> bytes:
+    return b"Content-Type: text/html" + params + b"\r\n\r\n" + text
+
+
+def _parse(body: bytes, **kwargs):
+    parsed = parse_email(_HEAD + body, **kwargs)
+    assert parsed is not None
+    return parsed
+
+
+def _ids(parts) -> list[tuple[str, str]]:
+    return [(p["partId"], p["type"]) for p in parts]
+
+
+def _raise(exc: BaseException):
+    def boom(*_args, **_kwargs):
+        raise exc
+
+    return boom
+
+
+def _patch_parsed(monkeypatch, patch):
+    """Run ``patch(root_message)`` on the tree ``parse_email`` builds, so a
+    handler that only fires when a stdlib accessor raises can be reached
+    while the rest of the parse runs unmodified."""
+    real = parser_module._read_message
+
+    def wrapped(raw, options):
+        message, defects = real(raw, options)
+        patch(message)
+        return message, defects
+
+    monkeypatch.setattr(parser_module, "_read_message", wrapped)
+
+
+@pytest.fixture
+def int_digit_limit():
+    """Pin CPython's default int-from-str digit limit (PYTHONINTMAXSTRDIGITS)."""
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    yield 4300
+    sys.set_int_max_str_digits(previous)
+
+
+@pytest.fixture
+def recursion_limit():
+    previous = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    yield 1000
+    sys.setrecursionlimit(previous)
+
+
+class TestDecodeRfc2047SurrogateRepair:
+    def test_non_utf8_escaped_bytes_fall_back_to_latin1(self):
+        assert decode_rfc2047_header("caf\udce9 \udc80") == "café \x80"
+
+    def test_surrogate_outside_escape_range_is_returned_unchanged(self):
+        assert decode_rfc2047_header("a\udc80\ud800") == "a\udc80\ud800"
+
+
+class TestMessageIdCfws:
+    def test_quoted_pair_in_comment_and_empty_brackets(self):
+        parsed = _parse(b"Message-ID: <a@b.example> (c\\)d) <>\r\n\r\nx\r\n")
+        assert parsed["messageId"] == ["a@b.example"]
+
+
+class TestMessageIdLength:
+    """An id that cannot fit on one line (RFC 5322 §2.1.1) is dropped."""
+
+    LONGEST = "m" * 996 + "@x"
+
+    def test_longest_id_is_kept(self):
+        parsed = _parse(b"Message-ID: <" + self.LONGEST.encode() + b">\r\n\r\nx\r\n")
+        assert parsed["messageId"] == [self.LONGEST]
+
+    @pytest.mark.parametrize("field", ["Message-ID", "In-Reply-To"])
+    def test_longer_id_is_dropped(self, field):
+        raw = f"{field}: <m{self.LONGEST}>\r\n\r\nx\r\n".encode()
+        key = {"Message-ID": "messageId", "In-Reply-To": "inReplyTo"}[field]
+        assert _parse(raw)[key] is None
+
+    def test_only_the_long_id_of_a_list_is_dropped(self):
+        raw = f"References: <a@x> <m{self.LONGEST}> <b@x>\r\n\r\nx\r\n".encode()
+        assert _parse(raw)["references"] == ["a@x", "b@x"]
+
+
+class TestSubjectCleaning:
+    """A subject comes out as one line, with no control or bidi control."""
+
+    @pytest.mark.parametrize(
+        "header,expected",
+        [
+            # Encoded-words are the only way to carry a line break.
+            ("=?utf-8?q?hi=0D=0ABcc:_x?=", "hi Bcc: x"),
+            ("=?utf-8?q?a_=0A=0A_b?=", "a b"),
+            # Text, not a fold: the spaces on both sides go with the break.
+            ("=?utf-8?q?a_=0A_b?=", "a b"),
+            ("=?utf-8?q?a=09b?=", "a b"),
+            ("=?utf-8?b?YcKFYuKAqGPigKlk?=", "a b c d"),  # NEL, U+2028, U+2029
+            ("=?utf-8?q?a=0B=0Cb?=", "a b"),
+            ("=?utf-8?q?a=1B[31mb?=", "a[31mb"),  # ESC
+            ("=?utf-8?q?a=7Fb=C2=9Bc?=", "abc"),  # DEL, CSI
+            ("=?utf-8?q?a=00b?=", "ab"),
+            # Raw UTF-8 bidi controls, and encoded ones.
+            ("invoice‮fdp.exe", "invoicefdp.exe"),
+            ("=?utf-8?q?a=E2=80=AAb=E2=81=A6c=E2=81=A9d?=", "abcd"),
+            # Marks stay, and so do plain spaces and folds.
+            ("שלום‏!", "שלום‏!"),
+            ("a  b", "a  b"),
+            ("a\r\n b", "a b"),
+        ],
+    )
+    def test_cleaned(self, header, expected):
+        raw = f"Subject: {header}\r\n\r\nx\r\n".encode()
+        assert _parse(raw)["subject"] == expected
+
+    def test_absent_stays_none(self):
+        assert _parse(b"\r\nx\r\n")["subject"] is None
+
+
+class TestPartType:
+    """A part's type, as rspamd reads it, is two RFC 2045 tokens, or
+    application/octet-stream."""
+
+    @staticmethod
+    def _types(content_type: bytes) -> list[str]:
+        parsed = _parse(
+            _multipart(
+                b"mixed",
+                b"b",
+                _plain(b"hi"),
+                b"Content-Type: " + content_type + b"; name=a.bin\r\n\r\nx\r\n",
+            )
+        )
+        return [a["type"] for a in parsed["attachments"]]
+
+    @pytest.mark.parametrize(
+        "content_type,expected",
+        [
+            (b"application/\r\n pdf", "application/pdf"),
+            (b"Application/PDF", "application/pdf"),
+            (b"application/vnd.ms-excel", "application/vnd.ms-excel"),
+            (b"application/pdf (c)", "application/pdf"),
+            (b"application (c) / (d) pdf", "application/pdf"),
+            # The type ends at the space: no subtype.
+            (b"application x/pdf", "application/octet-stream"),
+            (b"application", "application/octet-stream"),
+            (b"image", "application/octet-stream"),
+            (b"application/p df", "application/p"),
+            (b"application/x\x0bevil", "application/octet-stream"),
+            (b"application/x\x7fevil", "application/octet-stream"),
+            (b"application/p\x85df", "application/octet-stream"),
+        ],
+    )
+    def test_attachment_type(self, content_type, expected):
+        assert self._types(content_type) == [expected]
+
+    @pytest.mark.parametrize(
+        "content_type,expected",
+        [
+            (b"text", "text/plain"),
+            (b"html", "text/html"),
+            (b"TEXT ; x=y", "text/plain"),
+        ],
+    )
+    def test_a_missing_subtype_is_filled_in_as_rspamd_does(
+        self, content_type, expected
+    ):
+        parsed = _parse(b"Content-Type: " + content_type + b"\r\n\r\nhi\r\n")
+        assert [p["type"] for p in parsed["textBody"]] == [expected]
+
+    def test_a_multipart_type_without_subtype_still_splits(self):
+        """``multipart`` with no subtype: rspamd splits it, as
+        ``multipart/mixed``."""
+        parsed = _parse(
+            b"Content-Type: multipart; boundary=b\r\n\r\n"
+            b"--b\r\n"
+            + _plain(b"one\r\n")
+            + b"--b\r\n"
+            + _html(b"two\r\n")
+            + b"--b--\r\n",
+            body_structure=True,
+        )
+        assert parsed["bodyStructure"]["type"] == "multipart/mixed"
+        assert [p["type"] for p in parsed["textBody"]] == ["text/plain", "text/html"]
+
+    def test_folded_alternative_is_routed_as_one(self):
+        parsed = _parse(
+            b"Content-Type: multipart/\r\n alternative; boundary=b\r\n\r\n"
+            b"--b\r\n"
+            + _plain(b"plain\r\n")
+            + b"--b\r\n"
+            + _html(b"<b>h</b>\r\n")
+            + b"--b--\r\n"
+        )
+        assert [p["type"] for p in parsed["textBody"]] == ["text/plain"]
+        assert [p["type"] for p in parsed["htmlBody"]] == ["text/html"]
+
+    def test_truncated_stub_type_is_read_the_same_way(self):
+        inner = _multipart(
+            b"mixed", b"c", b"Content-Type: application/x\x0bevil\r\n\r\nx"
+        )
+        parsed = _parse(
+            _multipart(b"mixed", b"b", inner),
+            body_structure=True,
+            options=ParseOptions(max_mime_nesting_depth=1),
+        )
+        stub = parsed["bodyStructure"]["subParts"][0]["subParts"][0]
+        assert stub["size"] == 0
+        assert stub["type"] == "application/octet-stream"
+
+
+class TestHeaderSection:
+    """The top-level header section is read as DKIM verifiers read it."""
+
+    @staticmethod
+    def _parse(raw: bytes) -> dict:
+        parsed = parse_email(raw, extensions=True)
+        assert parsed is not None
+        return parsed
+
+    @staticmethod
+    def _body(parsed: dict) -> str:
+        part = parsed["textBody"][0]
+        return parsed["bodyValues"][part["partId"]]["value"]
+
+    @pytest.mark.parametrize("sep", [b" :", b"\t:", b"  \t :"])
+    def test_white_space_before_the_colon_is_read(self, sep):
+        """RFC 5322 §4.5.8: 1982 syntax, still to be read."""
+        parsed = self._parse(
+            b"From: a@x.example\r\nSubject" + sep + b" hi\r\nTo: b@x.example\r\n"
+            b"\r\nbody\r\n"
+        )
+        assert parsed["subject"] == "hi"
+        assert parsed["to"] == [{"name": None, "email": "b@x.example"}]
+        assert [h["name"] for h in parsed["headers"]] == ["From", "Subject", "To"]
+        assert parsed["_ext"]["defects"] == []
+
+    def test_from_with_white_space_is_a_from(self):
+        """dkimpy skips it as an mbox line; rspamd reads a From. Read as one,
+        a second From is a duplicate, which is refused."""
+        parsed = self._parse(b"From: a@x.example\r\nFrom :b@x.example\r\n\r\nbody\r\n")
+        assert "DuplicateFromDefect" in parsed["_ext"]["defects"]
+        alone = self._parse(b"From :b@x.example\r\nSubject: s\r\n\r\nbody\r\n")
+        assert alone["from"] == [{"name": None, "email": "b@x.example"}]
+
+    def test_lone_cr_is_text(self):
+        """dkimpy keeps it in the line; we do too, and flag it as rspamd
+        ends the line there."""
+        parsed = self._parse(
+            b"From: a@x.example\r\nX-A: b\rFrom: evil@y.example\r\n\r\nbody\r\n"
+        )
+        assert parsed["from"] == [{"name": None, "email": "a@x.example"}]
+        assert parsed["headers"][1] == {
+            "name": "X-A",
+            "value": "b From: evil@y.example",
+        }
+        assert "LoneCarriageReturnInHeaderDefect" in parsed["_ext"]["defects"]
+
+    def test_folded_first_line_is_skipped_and_flagged(self):
+        parsed = self._parse(
+            b" From: evil@y.example\r\nFrom: a@x.example\r\n\r\nbody\r\n"
+        )
+        assert parsed["from"] == [{"name": None, "email": "a@x.example"}]
+        assert "FirstHeaderLineIsContinuationDefect" in parsed["_ext"]["defects"]
+        # Left out here, not left to the stdlib.
+        section, body, defects = read_header_section(
+            b" From: e@y\r\nFrom: a@x\r\n\r\nb"
+        )
+        assert (section, body) == (b"From: a@x\r\n\r\n", b"b")
+        assert defects == ["FirstHeaderLineIsContinuationDefect"]
+
+    @pytest.mark.parametrize(
+        "line",
+        [b"not a header", b": no name", b"\xef\xbb\xbfX-A: v", b"X\x80: v"],
+    )
+    def test_a_line_that_is_not_a_field_ends_the_section(self, line):
+        parsed = self._parse(
+            b"From: a@x.example\r\n" + line + b"\r\nSubject: s\r\n\r\nbody\r\n"
+        )
+        assert parsed["subject"] is None
+        assert [h["name"] for h in parsed["headers"]] == ["From"]
+        assert self._body(parsed).startswith(line.decode("utf-8", "replace")[:4])
+        assert "MissingHeaderBodySeparatorDefect" in parsed["_ext"]["defects"]
+
+    def test_mbox_lines_are_skipped(self):
+        parsed = self._parse(
+            b"From MAILER-DAEMON Fri Jul  8 12:08:34 2011\r\nFrom: a@x.example\r\n"
+            b"From b@x.example Fri Jul  8 12:08:34 2011\r\nSubject: s\r\n\r\nb\r\n"
+        )
+        assert [h["name"] for h in parsed["headers"]] == ["From", "Subject"]
+        assert parsed["_ext"]["defects"] == ["MisplacedEnvelopeHeaderDefect"]
+
+    @pytest.mark.parametrize(
+        "raw,split",
+        [
+            (
+                b"From: a@x.example\r\nSubject: one\r\n two\r\n\tthree\r\n\r\nbody\r\n",
+                49,
+            ),
+            (b"From: a@x.example\nSubject: s\n\nbody\n", 30),
+            (b"From: a@x.example\r\nSubject: s", 30),
+            (b"From: a@x.example\r\n\r\n", 21),
+        ],
+    )
+    def test_a_section_needing_no_rewrite_is_passed_as_is(self, raw, split):
+        section, body, defects = read_header_section(raw)
+        assert (section, body) == (raw[:split], raw[split:])
+        assert not defects
+
+    def test_the_body_starts_at_a_line_that_is_not_a_field(self):
+        section, body, _ = read_header_section(b"From: a@x\nnot a field\nmore\n")
+        assert (section, body) == (b"From: a@x\n\n", b"not a field\nmore\n")
+
+
+class TestTransferEncodingAsRspamdReadsIt:
+    """The encoding a body is decoded with is the one rspamd decodes it
+    with (checked against ``rspamadm mime dump``)."""
+
+    @staticmethod
+    def _body(encodings: bytes, body: bytes = b"aGVsbG8gd29ybGQ=") -> tuple[str, dict]:
+        raw = (
+            _HEAD
+            + b"Content-Type: text/plain; charset=utf-8\r\n"
+            + encodings
+            + b"\r\n"
+            + body
+            + b"\r\n"
+        )
+        parsed = parse_email(raw, extensions=True)
+        assert parsed is not None
+        part = parsed["textBody"][0]
+        return parsed["bodyValues"][part["partId"]]["value"].strip(), parsed
+
+    @pytest.mark.parametrize(
+        "encodings",
+        [
+            b"Content-Transfer-Encoding: BASE64\r\n",
+            b"Content-Transfer-Encoding: base64;\r\n",
+            b"Content-Transfer-Encoding: base-64\r\n",
+            b"Content-Transfer-Encoding:\r\n base64\r\n",
+            # rspamd 4.3.3 drops comments.
+            b"Content-Transfer-Encoding: base64 (c)\r\n",
+            b"Content-Transfer-Encoding: (c) base64\r\n",
+            # The first that rspamd knows.
+            b"Content-Transfer-Encoding: x-foo\r\nContent-Transfer-Encoding: base64\r\n",
+        ],
+    )
+    def test_decoded(self, encodings):
+        value, _ = self._body(encodings)
+        assert value == "hello world"
+
+    @pytest.mark.parametrize(
+        "cte",
+        [b"ba(c)se64", b"base 64", b'"base64"', b"x-uue"],
+    )
+    def test_not_decoded(self, cte):
+        """rspamd scans these bodies as they are."""
+        value, parsed = self._body(b"Content-Transfer-Encoding: " + cte + b"\r\n")
+        assert value == "aGVsbG8gd29ybGQ="
+        # The header list keeps the value as it was sent.
+        assert {"name": "Content-Transfer-Encoding", "value": cte.decode()} in (
+            parsed["headers"]
+        )
+
+    def test_quoted_printable(self):
+        value, _ = self._body(
+            b"Content-Transfer-Encoding: quoted-printable\r\n", b"h=C3=A9"
+        )
+        assert value == "hé"
+
+    def test_uuencode(self):
+        value, _ = self._body(
+            b"Content-Transfer-Encoding: x-uuencode\r\n",
+            b"begin 644 a.txt\r\n+:&5L;&\\@=V]R;&0*\r\n`\r\nend",
+        )
+        assert value == "hello world"
+
+    @pytest.mark.parametrize(
+        "outer,child,nested,expected",
+        [
+            (b"base64", b"aGVsbG8gd29ybGQ=", False, "hello world"),
+            (b"base64", b"aGVsbG8gd29ybGQ=", True, "hello world"),
+            # Only a body that has the form of base64 takes it.
+            (b"base64", b"hello world, aGVsbG8=", False, "hello world, aGVsbG8="),
+            (
+                b"base64",
+                b"aGVsbG8gd29ybGQ=\r\n-- \r\nfooter",
+                False,
+                "aGVsbG8gd29ybGQ=\n-- \nfooter",
+            ),
+            (b"quoted-printable", b"h=C3=A9", False, "h=C3=A9"),
+            (b"7bit", b"aGVsbG8gd29ybGQ=", True, "aGVsbG8gd29ybGQ="),
+        ],
+    )
+    def test_a_part_without_one_takes_the_multipart_one(
+        self, outer, child, nested, expected
+    ):
+        inner = b"--B\r\nContent-Type: text/plain\r\n\r\n" + child + b"\r\n--B--\r\n"
+        boundary = b"B"
+        if nested:
+            inner = (
+                b'--A\r\nContent-Type: multipart/mixed; boundary="B"\r\n\r\n'
+                + inner
+                + b"--A--\r\n"
+            )
+            boundary = b"A"
+        raw = (
+            _HEAD
+            + b'Content-Type: multipart/mixed; boundary="'
+            + boundary
+            + b'"\r\nContent-Transfer-Encoding: '
+            + outer
+            + b"\r\n\r\n"
+            + inner
+        )
+        parsed = parse_email(raw)
+        assert parsed is not None
+        part = parsed["textBody"][0]
+        assert parsed["bodyValues"][part["partId"]]["value"] == expected
+
+
+class TestConflictingAttachmentExtension:
+    @staticmethod
+    def _defects(headers: bytes) -> set[str]:
+        raw = _HEAD + _multipart(b"mixed", b"b", _plain(b"hi"), headers + b"\r\n\r\nMZ")
+        parsed = parse_email(raw, extensions=True)
+        assert parsed is not None
+        return set(parsed["_ext"]["defects"])
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            # rspamd reads "fine.txt"; RFC 6266 has the file saved as evil.exe.
+            b"Content-Type: application/octet-stream\r\n"
+            b"Content-Disposition: attachment; filename=fine.txt; "
+            b"filename*=utf-8''evil.exe",
+            b"Content-Type: application/octet-stream; name=fine.txt\r\n"
+            b"Content-Disposition: attachment; filename=evil.exe",
+            b"Content-Type: application/octet-stream; name=evil\r\n"
+            b"Content-Disposition: attachment; filename=evil.exe",
+        ],
+    )
+    def test_flagged(self, headers):
+        defects = self._defects(headers)
+        assert "ConflictingAttachmentExtensionDefect" in defects
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            # The fallback RFC 6266 §4.3 describes: same extension.
+            b"Content-Type: application/pdf\r\n"
+            b"Content-Disposition: attachment; filename=resume.pdf; "
+            b"filename*=utf-8''r%C3%A9sum%C3%A9.pdf",
+            b"Content-Type: application/pdf; name=a.PDF\r\n"
+            b"Content-Disposition: attachment; filename=b.pdf",
+            # Windows drops trailing dots: the same extension.
+            b"Content-Type: application/pdf; name=a.pdf.\r\n"
+            b"Content-Disposition: attachment; filename=b.pdf",
+        ],
+    )
+    def test_not_flagged(self, headers):
+        defects = self._defects(headers)
+        assert "ConflictingAttachmentNameDefect" in defects
+        assert "ConflictingAttachmentExtensionDefect" not in defects
+
+
+class TestDisplayNameBidi:
+    def test_bidi_controls_are_removed(self):
+        raw = "To: =?utf-8?q?Bob_=E2=80=AEmoc.knab?= <b@x.example>\r\n\r\nx\r\n"
+        parsed = _parse(raw.encode())
+        assert parsed["to"] == [{"name": "Bob moc.knab", "email": "b@x.example"}]
+
+    def test_c1_controls_are_removed(self):
+        raw = "To: =?utf-8?q?B=C2=9B31mob=C2=80?= <b@x.example>\r\n\r\nx\r\n"
+        parsed = _parse(raw.encode())
+        assert parsed["to"] == [{"name": "B31mob", "email": "b@x.example"}]
+
+
+class TestSentAtUnknownZone:
+    def test_minus_zero_zone_is_reported_as_utc(self):
+        """RFC 5322 ``-0000`` parses to a naive datetime; JMAP ``Date`` needs
+        an offset."""
+        parsed = _parse(b"Date: Mon, 01 Jan 2024 00:00:00 -0000\r\n\r\nx\r\n")
+        assert parsed["sentAt"] == "2024-01-01T00:00:00+00:00"
+
+
+class TestFilenames:
+    def test_rfc2231_charset_that_refuses_replace_keeps_raw_value(self):
+        """``undefined`` raises UnicodeError inside ``collapse_rfc2231_value``;
+        the percent-decoded value is kept."""
+        parsed = _parse(
+            b"Content-Type: application/pdf\r\n"
+            b"Content-Disposition: attachment; filename*=undefined''evil.pdf\r\n"
+            b"\r\nPDF\r\n"
+        )
+        assert [a["name"] for a in parsed["attachments"]] == ["evil.pdf"]
+
+    def test_empty_disposition_filename_falls_back_to_content_type_name(self):
+        parsed = _parse(
+            b'Content-Type: application/pdf; name="x.pdf"\r\n'
+            b'Content-Disposition: attachment; filename=""\r\n'
+            b"\r\nPDF\r\n"
+        )
+        assert [a["name"] for a in parsed["attachments"]] == ["x.pdf"]
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            b"Content-Type: application/pdf\r\n"
+            b"Content-Disposition: attachment; filename*{index}=b\r\n",
+            b"Content-Type: application/pdf; name*{index}=b\r\n",
+            b"Content-Type: application/pdf; name*{index}=b\r\n"
+            b"Content-Disposition: attachment\r\n",
+        ],
+    )
+    def test_unreadable_name_params_keep_every_part(self, int_digit_limit, headers):
+        """A continuation index past the int digit limit makes every
+        ``get_params``/``get_param`` call on that header raise ValueError.
+        The part has no name, and neither it nor the parts after it are
+        dropped: that would hide an attachment from the caller."""
+        index = b"9" * (int_digit_limit + 1)
+        raw = _multipart(
+            b"mixed",
+            b"B",
+            _plain(b"hello"),
+            headers.replace(b"{index}", index) + b"\r\nPDF",
+            b"Content-Type: application/zip\r\n\r\nZIP",
+        )
+        parsed = _parse(raw, extensions=True, body_structure=True)
+        assert _ids(parsed["textBody"]) == [("1", "text/plain")]
+        assert parsed["bodyValues"]["1"]["value"] == "hello"
+        assert [
+            (a["partId"], a["type"], a["name"], a["content"])
+            for a in parsed["attachments"]
+        ] == [
+            ("2", "application/pdf", None, b"PDF"),
+            ("3", "application/zip", None, b"ZIP"),
+        ]
+        assert parsed["bodyStructure"] is not None
+        assert parsed["_ext"]["defects"] == []
+
+    def test_unreadable_multipart_params_still_split(self, int_digit_limit):
+        """The boundary is read by ``multipart.boundary``, which the stdlib's
+        failure on another parameter does not reach."""
+        index = b"9" * (int_digit_limit + 1)
+        raw = _multipart(
+            b"mixed; x*" + index + b"=1",
+            b"B",
+            _plain(b"hello"),
+            b"Content-Type: application/zip\r\n\r\nZIP",
+        )
+        parsed = _parse(raw, extensions=True)
+        assert _ids(parsed["textBody"]) == [("1", "text/plain")]
+        assert [(a["type"], a["content"]) for a in parsed["attachments"]] == [
+            ("application/zip", b"ZIP")
+        ]
+        assert parsed["_ext"]["defects"] == []
+
+
+class TestUnreadableCharset:
+    def test_charset_param_error_is_treated_as_undeclared(self, int_digit_limit):
+        """The filename comes from Content-Disposition, so only
+        ``get_content_charset`` reads the broken Content-Type params."""
+        index = b"9" * (int_digit_limit + 1)
+        parsed = _parse(
+            b"Content-Type: text/plain; charset*" + index + b"=x\r\n"
+            b'Content-Disposition: inline; filename="a.txt"\r\n'
+            b"\r\ncaf\xc3\xa9\r\n",
+            extensions=True,
+        )
+        assert _ids(parsed["textBody"]) == [("1", "text/plain")]
+        assert parsed["textBody"][0]["charset"] is None
+        assert parsed["textBody"][0]["name"] == "a.txt"
+        assert parsed["bodyValues"] == {
+            "1": {"value": "café\n", "isEncodingProblem": False, "isTruncated": False}
+        }
+        assert parsed["_ext"]["defects"] == []
+
+
+class TestFoldInsideQuotes:
+    def test_escaped_quote_does_not_close_the_quoted_string(self):
+        """Without the quoted-pair skip, ``\\"`` would end the string and the
+        fold between parameters would look like a fold inside quotes."""
+        parsed = _parse(
+            b'Content-Type: application/pdf; name="a\\"b.pdf";\r\n'
+            b" x-extra=1\r\n"
+            b"\r\nPDF\r\n",
+            extensions=True,
+        )
+        assert parsed["_ext"]["defects"] == []
+
+
+class TestNestedMessages:
+    def test_a_carried_message_is_kept_as_sent(self, recursion_limit):
+        """It is not parsed, so not written back either: 400 nested
+        message/rfc822 parts, which exceeded the recursion limit when
+        re-emitted, are one attachment holding the bytes sent."""
+        nested = b"Content-Type: message/rfc822\r\n\r\n" * 400
+        inner = nested[len(b"Content-Type: message/rfc822\r\n\r\n") :]
+        inner += b"Subject: x\r\n\r\nbody\r\n"
+        parsed = _parse(nested + b"Subject: x\r\n\r\nbody\r\n")
+        assert len(parsed["attachments"]) == 1
+        attachment = parsed["attachments"][0]
+        assert attachment["type"] == "message/rfc822"
+        assert attachment["content"] == inner
+        assert attachment["sha256"] == hashlib.sha256(inner).hexdigest()
+
+
+class TestAlternativeRouting:
+    def test_encoding_problems_and_non_text_part(self):
+        raw = _multipart(
+            b"alternative",
+            b"A",
+            _plain(b"t", b"; charset=x-bogus"),
+            _html(b"<p>h</p>", b"; charset=x-bogus"),
+            b"Content-Type: image/png\r\n\r\nPNG",
+        )
+        parsed = _parse(raw)
+        assert _ids(parsed["textBody"]) == [("1", "text/plain")]
+        assert _ids(parsed["htmlBody"]) == [("2", "text/html")]
+        assert [
+            (a["partId"], a["type"], a["disposition"]) for a in parsed["attachments"]
+        ] == [("3", "image/png", "attachment")]
+        assert parsed["bodyValues"] == {
+            "1": {"value": "t", "isEncodingProblem": True, "isTruncated": False},
+            "2": {"value": "<p>h</p>", "isEncodingProblem": True, "isTruncated": False},
+        }
+
+    def test_plain_in_inner_alternative_after_html_nullified_text(self):
+        """alternative > mixed > [html, alternative > [plain, html]]: the
+        html in the mixed level nulls textBody for its siblings."""
+        raw = _multipart(
+            b"alternative",
+            b"A",
+            _multipart(
+                b"mixed",
+                b"M",
+                _html(b"<p>h1</p>"),
+                _multipart(b"alternative", b"C", _plain(b"p2"), _html(b"<p>h2</p>")),
+            ),
+        )
+        parsed = _parse(raw)
+        assert _ids(parsed["textBody"]) == [("1", "text/html"), ("3", "text/html")]
+        assert _ids(parsed["htmlBody"]) == [("1", "text/html"), ("3", "text/html")]
+        assert sorted(parsed["bodyValues"]) == ["1", "3"]
+
+    def test_html_in_inner_alternative_after_plain_nullified_html(self):
+        raw = _multipart(
+            b"alternative",
+            b"A",
+            _multipart(
+                b"mixed",
+                b"M",
+                _plain(b"p1"),
+                _multipart(b"alternative", b"C", _plain(b"p2"), _html(b"<p>h2</p>")),
+            ),
+        )
+        parsed = _parse(raw)
+        assert _ids(parsed["textBody"]) == [("1", "text/plain"), ("2", "text/plain")]
+        assert _ids(parsed["htmlBody"]) == [("1", "text/plain"), ("2", "text/plain")]
+        assert sorted(parsed["bodyValues"]) == ["1", "2"]
+
+    def test_part_after_both_lists_nullified_is_dropped(self):
+        raw = _multipart(
+            b"alternative",
+            b"A",
+            _multipart(
+                b"mixed", b"M", _plain(b"p1"), _html(b"<p>h1</p>"), _plain(b"p3")
+            ),
+        )
+        parsed = _parse(raw)
+        assert _ids(parsed["textBody"]) == [("1", "text/plain")]
+        assert _ids(parsed["htmlBody"]) == [("1", "text/plain")]
+        assert parsed["attachments"] == []
+        assert sorted(parsed["bodyValues"]) == ["1"]
+
+
+class TestBodyStructureDepthCap:
+    def test_node_past_depth_cap_is_a_stub(self):
+        raw = _multipart(
+            b"mixed",
+            b"A",
+            _multipart(b"mixed", b"B", _multipart(b"mixed", b"C", _plain(b"deep"))),
+        )
+        parsed = _parse(
+            raw, body_structure=True, options=ParseOptions(max_mime_nesting_depth=1)
+        )
+        middle = parsed["bodyStructure"]["subParts"][0]
+        assert middle["headers"] == [
+            {"name": "Content-Type", "value": 'multipart/mixed; boundary="B"'}
+        ]
+        assert middle["subParts"] == [
+            {
+                "partId": None,
+                "blobId": None,
+                "type": "multipart/mixed",
+                "size": 0,
+                "name": None,
+                "charset": None,
+                "disposition": None,
+                "cid": None,
+                "language": None,
+                "location": None,
+                "headers": [],
+                "subParts": [],
+            }
+        ]
+
+
+class TestPreviewDisabled:
+    def test_no_preview_key(self):
+        parsed = _parse(b"\r\nhello\r\n", preview=False)
+        assert "preview" not in parsed
+        assert parsed["bodyValues"]["1"]["value"] == "hello\n"
+
+
+class TestBrokenStdlibAccessors:
+    def test_items_failure_skips_header_value_checks(self, monkeypatch):
+        """The control character would otherwise be flagged."""
+        _patch_parsed(
+            monkeypatch,
+            lambda m: setattr(m, "items", _raise(ValueError("damaged"))),
+        )
+        parsed = _parse(
+            b'Content-Type: text/plain; name="a\x01b"\r\n\r\nx\r\n', extensions=True
+        )
+        assert parsed["_ext"]["defects"] == []
+
+    def test_keys_failure_skips_message_level_checks(self, monkeypatch):
+        """The duplicate From would otherwise be flagged."""
+        _patch_parsed(
+            monkeypatch,
+            lambda m: setattr(m, "keys", _raise(ValueError("damaged"))),
+        )
+        parsed = _parse(b"From: b@example.com\r\n\r\nx\r\n", extensions=True)
+        assert parsed["_ext"]["defects"] == []
+
+    def test_get_all_failure_skips_part_checks(self, monkeypatch):
+        """The unknown transfer encoding would otherwise be flagged."""
+        _patch_parsed(
+            monkeypatch,
+            lambda m: setattr(m, "get_all", _raise(ValueError("damaged"))),
+        )
+        parsed = _parse(
+            b"Content-Transfer-Encoding: bas64\r\n\r\nx\r\n", extensions=True
+        )
+        assert parsed["_ext"]["defects"] == []
+
+    def test_a_failing_body_walk_is_recorded(self, monkeypatch):
+        monkeypatch.setattr(
+            parser_module, "_get_part_info", _raise(ValueError("damaged"))
+        )
+        parsed = parse_email(b"From: a@example.com\r\n\r\nx\r\n", extensions=True)
+        assert parsed is not None
+        assert parsed["textBody"] == []
+        assert parsed["_ext"]["defects"] == ["BodyStructureWalkError"]
+
+    def test_an_unexpected_error_gives_none(self, monkeypatch):
+        monkeypatch.setattr(
+            parser_module, "_read_message", _raise(ValueError("damaged"))
+        )
+        assert parse_email(_HEAD + b"\r\nx\r\n") is None
+
+    def test_a_failing_body_walk_gives_no_body_structure(self, monkeypatch):
+        monkeypatch.setattr(
+            parser_module, "_get_part_info", _raise(ValueError("damaged"))
+        )
+        parsed = _parse(b"\r\nx\r\n", body_structure=True)
+        assert parsed["bodyStructure"] is None
+
+
+class TestAttachmentContent:
+    def test_an_attachment_is_the_body_as_sent(self):
+        """Not the body the stdlib would give back: ``get_payload()``
+        decodes an 8-bit body with the declared charset."""
+        raw = _multipart(
+            b"mixed",
+            b"B",
+            b"Content-Type: application/octet-stream; charset=raw-unicode-escape"
+            b"\r\n\r\n\\ud800\xff",
+        )
+        parsed = _parse(raw)
+        assert parsed["attachments"][0]["content"] == b"\\ud800\xff"

@@ -1,12 +1,26 @@
-"""Addr-spec shape validation, shared by the parser and the composer.
+"""Addr-spec validation and normalization.
 
-One mailbox, one predicate. The parse side uses it to decide whether
-something the stdlib's lenient splitter surfaced is really an address;
-the compose side uses it to refuse building a header out of one that
-isn't. Keeping a single definition is the point — a value the parser
-calls valid and the composer would mangle (or vice versa) is exactly
-the gap an injection lives in.
+One definition of an address for the parser, the composer and their
+callers. A value the parser calls valid and the composer would mangle (or
+the reverse) is the gap an injection lives in, so this module is the one
+place that decides.
+
+Normalization gives a lookup and comparison key, never a value to send:
+
+- Local part: ASCII-lowercased. RFC 5321 §2.4 makes it case-sensitive,
+  but every large provider folds it.
+- Domain: case-insensitive per DNS. Lowercased, and IDNA-encoded (UTS 46,
+  non-transitional) to its A-label when it carries non-ASCII.
+
+Folding is restricted to ``A-Z``. Unicode ``str.lower()`` maps non-ASCII
+code points onto ASCII (U+212A KELVIN SIGN gives ``k``), so a
+Unicode-lowercased lookup lets ``nicK@example.com`` resolve to
+``nick@example.com``: the Django CVE-2019-19844 account-takeover class.
 """
+
+import string
+
+import idna
 
 # Characters the composer strips from every header value on the way out
 # (``_sanitize_header_value``). Defined here because this predicate has to
@@ -122,3 +136,52 @@ def _is_terminated_quoted_string(local: str) -> bool:
             return False
         index += 1
     return True
+
+
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def ascii_lower(value: str) -> str:
+    """Lowercase ``A-Z``, leaving every other code point untouched."""
+    return value.translate(_ASCII_LOWER)
+
+
+def _idna_encode_domain(domain: str) -> str | None:
+    """Return the A-label form of *domain*, or None when it has none.
+
+    The ``idna`` package (UTS 46, non-transitional), not the stdlib codec:
+    IDNA2003 folds ``faß.de`` into ``fass.de``, a different registrable
+    domain since 2010. None for a label over 63 octets, an empty label, a
+    code point IDNA2008 disallows.
+    """
+    try:
+        return idna.encode(domain, uts46=True).decode("ascii")
+    except idna.IDNAError:
+        return None
+
+
+def normalize_domain(domain: str) -> str:
+    """Return the lookup form of *domain*: lowercase, A-label.
+
+    IDNA is only attempted for a non-ASCII domain, so an ASCII value that
+    ``idna`` would refuse (an underscore label, a bare hostname) is kept.
+    A non-ASCII domain with no A-label is returned as it is and matches
+    nothing.
+    """
+    domain = ascii_lower(domain.strip())
+    if domain.isascii():
+        return domain
+    return _idna_encode_domain(domain) or domain
+
+
+def normalize_address(address: str) -> str:
+    """Return the lookup and comparison form of an address.
+
+    A value with no ``@`` is only ASCII-lowercased: refusing it is the
+    caller's job.
+    """
+    address = address.strip()
+    local_part, separator, domain = address.rpartition("@")
+    if not separator:
+        return ascii_lower(address)
+    return f"{ascii_lower(local_part)}@{normalize_domain(domain)}"

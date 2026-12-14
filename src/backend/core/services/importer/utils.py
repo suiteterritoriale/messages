@@ -13,7 +13,7 @@ from django.conf import settings
 from django.core.files.storage import storages
 
 from celery.utils.log import get_task_logger
-from jmap_email import first_address_email, parse_email
+from jmap_email import parse_email, single_from_address
 
 from core import models
 from core.mda.addresses import normalize_address
@@ -130,9 +130,9 @@ def deliver(
     if is_sender is None:
         # Treat as sent mail when From matches the destination mailbox, so a
         # user's own sent mail skips the inbox.
-        sender_email = first_address_email(parsed_email.get("from")) or ""
-        is_sender = bool(sender_email) and normalize_address(
-            sender_email
+        sender = single_from_address(parsed_email)
+        is_sender = sender is not None and normalize_address(
+            sender["email"]
         ) == normalize_address(recipient_email)
 
     delivered = bool(

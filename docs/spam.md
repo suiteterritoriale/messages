@@ -660,7 +660,7 @@ delivery.
 
 The reading view shows up to four banners, derived from the message's
 `stmsg_headers` (a serializer projection of the internal `Message.postmark`
-JSONField; legacy `X-StMsg-*` MIME headers are also merged for old messages).
+JSONField; Legacy `X-StMsg-*` MIME headers are not read anymore).
 
 > Naming note: "postmark" here is an **internal per-delivery pipeline record**
 > (`Message.postmark`), not the Postmark email SaaS.

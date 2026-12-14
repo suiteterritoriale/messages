@@ -173,16 +173,17 @@ def test_a_line_break_decoded_from_a_header_cannot_be_written_back_as_one():
     """CVE-2024-6923 in the stdlib: an encoded-word that decodes to a line
     break, written back unquoted, became a header of the sender's choosing.
 
-    The parser keeps the decoded value as it is. The composer is what makes
-    it harmless, so the check is on a reply built from it.
+    Both sides stop it: the parser puts the subject on one line, and the
+    composer strips a line break from a subject that never went through
+    the parser.
     """
     parsed = parse_email(PAYLOADS["encoded-word holding a newline"])
     assert parsed is not None
-    assert parsed["subject"] == "foo\nBcc: x@y"
+    assert parsed["subject"] == "foo Bcc: x@y"
 
     reply = compose_email(
         {
-            "subject": "Re: " + parsed["subject"],
+            "subject": "Re: foo\nBcc: x@y",
             "sentAt": "2026-11-11T10:00:00Z",
             "from": [{"email": "a@example.com"}],
             "to": [{"email": "b@example.com"}],

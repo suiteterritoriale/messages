@@ -25,7 +25,7 @@ class TestParseOptionsShape:
         """Literals, not a comparison against the same field: changing a
         default has to be a deliberate act that trips this."""
         defaults = ParseOptions()
-        assert defaults.max_mime_nesting_depth == 100  # Postfix mime_nesting_limit
+        assert defaults.max_mime_nesting_depth == 31  # rspamd's depth
         assert defaults.max_mime_parts == 1000  # Go multipartmaxparts
         assert defaults.max_header_value_bytes == 102_400  # Postfix header_size_limit
         assert defaults.max_address_list_bytes == 100_000
@@ -123,6 +123,35 @@ class TestCustomOptionsOnParseEmail:
         # All 1500 leaves walked when the cap is well above the input
         # size; total is root + 1500.
         assert _count(parsed["bodyStructure"]) >= 1500
+
+    @staticmethod
+    def _nested_multipart(levels: int) -> bytes:
+        """``levels`` nested ``multipart/mixed``, a text leaf at the bottom."""
+        body = b"Content-Type: text/plain\r\n\r\ndeep\r\n"
+        for level in reversed(range(levels)):
+            boundary = b"L%d" % level
+            body = (
+                b"Content-Type: multipart/mixed; boundary=" + boundary + b"\r\n\r\n"
+                b"--" + boundary + b"\r\n" + body + b"\r\n--" + boundary + b"--\r\n"
+            )
+        return b"From: a@b.c\r\n" + body
+
+    @staticmethod
+    def _texts(parsed) -> list[str]:
+        return [v["value"].strip() for v in parsed["bodyValues"].values()]
+
+    def test_depth_past_rspamds_is_the_callers_choice(self):
+        """The default stops where rspamd stops splitting; a caller may go
+        deeper."""
+        raw = self._nested_multipart(40)
+        assert self._texts(parse_email(raw)) == []
+        deep = ParseOptions(max_mime_nesting_depth=50)
+        assert self._texts(parse_email(raw, options=deep)) == ["deep"]
+
+    def test_parts_past_5000_are_the_callers_choice(self):
+        raw = self._flat_multipart(6000)
+        parsed = parse_email(raw, options=ParseOptions(max_mime_parts=7000))
+        assert len(parsed["textBody"]) == 6000
 
     def test_default_cap_rejects_an_over_long_header_value(self):
         """Rejected, not truncated: there is no safe cut point for an

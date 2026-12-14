@@ -4290,10 +4290,16 @@ class TestApplyReplyInboundE2E:
         )
 
         # The DMARC result of a domain without a DMARC record. Without the
-        # check of the From headers, the reply would apply.
-        with mock.patch(
-            "core.mda.spam.call_rspamd",
-            return_value=("no action", None, {"symbols": {"DMARC_NA": {}}}),
+        # check of the From headers, the reply would apply. The MTA endpoint
+        # refuses a second From; let it through to test the check behind it.
+        with (
+            mock.patch(
+                "core.mda.spam.call_rspamd",
+                return_value=("no action", None, {"symbols": {"DMARC_NA": {}}}),
+            ),
+            mock.patch(
+                "core.api.viewsets.inbound.mta.header_refusal", return_value=None
+            ),
         ):
             self._deliver(str(mailbox), uid, eml=eml)
 

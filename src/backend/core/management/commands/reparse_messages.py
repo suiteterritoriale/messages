@@ -1,0 +1,409 @@
+"""Bring what is derived from stored messages up to date with the parser.
+
+Values derived from a message are computed when it is delivered. After a
+parser change, this reparses stored messages and compares. Dry run unless
+``--apply``; then only what differs is written, field by field.
+
+Rewritten:
+
+- ``Correspondent.name``: the characters the parser now removes from names
+  (``jmap_email.UNSAFE_NAME_CHARACTERS``). A correspondent is shared by
+  every message of its mailbox and keeps the first name seen, so it is cleaned
+  as stored, not reparsed. Done first, so the threads pick it up.
+- ``Message.subject`` and ``Message.has_attachments``, for messages we
+  received. A message written here keeps what its draft set.
+- ``Thread.subject``, while it is the old subject of one of its messages:
+  a split or an edited draft sets it on purpose.
+- The fields ``Thread.update_stats`` derives (``snippet``, ``sender_names``,
+  ``has_attachments``, ...), with the thread row locked.
+- ``Message.postmark["widget-referer"]``, copied from the
+  ``X-StMsg-Widget-Referer`` header the widget wrote before it moved there.
+
+Reported only: messages that no longer parse, those SMTP would now refuse,
+and those whose Message-ID, date, sender or recipients now read otherwise.
+Threading, dedup and delivery state hang on these. Also counted: received
+messages repeating a Content-Type, a Content-Transfer-Encoding or a
+boundary, which only ``/submit/`` refuses.
+
+Never recomputed: the verdicts in ``Message.postmark``. It records the
+authentication and spam verdicts made at delivery, against that day's DNS
+and the connecting server. Checked again, a DKIM key since rotated or
+revoked fails a message that passed, and SPF has no connecting server to
+check.
+
+Usage:
+    python manage.py reparse_messages                  # dry run, 10000 threads
+    python manage.py reparse_messages --apply --limit 1000000 --concurrency 8
+    python manage.py reparse_messages --resume-from <thread id>
+    python manage.py reparse_messages --apply --before 2026-07-01 --max-blob-size 20
+"""
+
+import datetime
+import time
+import uuid
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
+
+from jmap_email import (
+    UNSAFE_NAME_CHARACTERS,
+    find_header,
+    first_msgid,
+    parse_email,
+    sent_at_to_datetime,
+    single_from_address,
+)
+
+from core import models
+from core.enums import BlobStorageLocationChoices, ChannelTypes
+from core.mda.addresses import UNKNOWN_SENDER, address_local_part, ascii_lower
+from core.mda.inbound_create import stored_subject
+from core.mda.refusal import header_refusal, mime_header_refusal
+from core.utils import ThreadReindexDeferrer
+
+_NAME_TABLE = str.maketrans("", "", UNSAFE_NAME_CHARACTERS)
+# PostgreSQL text holds no NUL, so the class leaves it out.
+_UNSAFE_NAME_REGEX = "[" + UNSAFE_NAME_CHARACTERS.replace("\x00", "") + "]"
+_RECIPIENT_FIELDS = {
+    models.MessageRecipientTypeChoices.TO: "to",
+    models.MessageRecipientTypeChoices.CC: "cc",
+    models.MessageRecipientTypeChoices.BCC: "bcc",
+}
+
+
+class _Report:
+    """Counts per category, and a few ids of each."""
+
+    def __init__(self, examples):
+        self.counts = Counter()
+        self.ids = defaultdict(list)
+        self.examples = examples
+
+    def add(self, category, item_id):
+        """Count one item."""
+        self.counts[category] += 1
+        if len(self.ids[category]) < self.examples:
+            self.ids[category].append(str(item_id))
+
+    def lines(self):
+        """One line per category."""
+        for category in sorted(self.counts):
+            ids = ", ".join(self.ids[category])
+            yield f"{category}: {self.counts[category]} ({ids})"
+
+
+def _parse(message):
+    """``(parsed, error)`` for one message. Runs on the worker pool, so it
+    must not touch the ORM: ``_load_content`` has fetched what PostgreSQL
+    holds; object storage reads are thread-safe."""
+    try:
+        raw = message.blob.get_content()
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        return None, exc
+    return parse_email(raw, extensions=True, body_values=False), None
+
+
+def _load_content(chunk):
+    """Fetch the PostgreSQL-held bytes of the chunk, on the main thread."""
+    pending = defaultdict(list)
+    for message in chunk:
+        if message.blob.storage_location == BlobStorageLocationChoices.POSTGRES:
+            pending[message.blob_id].append(message.blob)
+    for blob_id, raw_content in models.Blob.objects.filter(id__in=pending).values_list(
+        "id", "raw_content"
+    ):
+        for blob in pending[blob_id]:
+            blob.raw_content = raw_content
+
+
+def _parsed_recipients(parsed):
+    return {
+        (kind, ascii_lower(entry["email"]))
+        for kind, field in _RECIPIENT_FIELDS.items()
+        for entry in parsed.get(field) or []
+    }
+
+
+def _widget_referer(message, parsed):
+    """The Referer a widget message holds as a header and not yet in
+    ``postmark``, else None.
+
+    Only for messages from a widget channel: we wrote their headers. In
+    other mail the header could be the sender's.
+    """
+    if message.channel is None or message.channel.type != ChannelTypes.WIDGET:
+        return None
+    if (message.postmark or {}).get("widget-referer"):
+        return None
+    return find_header(parsed, "X-StMsg-Widget-Referer") or None
+
+
+class Command(BaseCommand):
+    """Reparse stored messages and update what is derived from them."""
+
+    help = "Reparse stored messages; report, and with --apply update, what differs."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--apply", action="store_true", help="Write the changes.")
+        parser.add_argument(
+            "--limit",
+            type=int,
+            default=10000,
+            help="Max threads to process this run (default: 10000).",
+        )
+        parser.add_argument(
+            "--batch-size",
+            type=int,
+            default=100,
+            help="Threads read per page (default: 100).",
+        )
+        parser.add_argument(
+            "--concurrency",
+            type=int,
+            default=1,
+            help=(
+                "Blob reads to overlap (default: 1). Raise to 8-16 when blobs "
+                "live in object storage."
+            ),
+        )
+        parser.add_argument(
+            "--resume-from",
+            type=str,
+            default=None,
+            help="Thread id printed by a previous run; start after it.",
+        )
+        parser.add_argument(
+            "--before",
+            type=str,
+            default=None,
+            help=(
+                "Only threads created before this ISO date or datetime (UTC "
+                "when it has no offset)."
+            ),
+        )
+        parser.add_argument(
+            "--max-blob-size",
+            type=int,
+            default=0,
+            help=(
+                "Skip messages whose blob exceeds this size in MB (default: 0, "
+                "no limit), and the threads whose latest message is one."
+            ),
+        )
+        parser.add_argument(
+            "--sleep",
+            type=float,
+            default=0.0,
+            help="Seconds to pause between batches (default: 0).",
+        )
+        parser.add_argument(
+            "--examples",
+            type=int,
+            default=5,
+            help="Ids listed per category (default: 5).",
+        )
+
+    def handle(self, *args, **options):
+        apply = options["apply"]
+        limit = options["limit"]
+        batch_size = options["batch_size"]
+        concurrency = options["concurrency"]
+        if min(limit, batch_size, concurrency) < 1:
+            raise CommandError("--limit, --batch-size and --concurrency must be >= 1")
+        last_id = None
+        if options["resume_from"]:
+            try:
+                last_id = uuid.UUID(options["resume_from"])
+            except ValueError as exc:
+                raise CommandError("--resume-from is not a thread id") from exc
+        all_threads = models.Thread.objects.order_by("id")
+        if options["before"]:
+            try:
+                before = datetime.datetime.fromisoformat(options["before"])
+            except ValueError as exc:
+                raise CommandError("--before is not an ISO date or datetime") from exc
+            if before.tzinfo is None:
+                before = before.replace(tzinfo=datetime.UTC)
+            all_threads = all_threads.filter(created_at__lt=before)
+        max_blob_size = options["max_blob_size"] * 1024 * 1024
+
+        report = _Report(options["examples"])
+        self._clean_correspondent_names(report, apply)
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            while done < limit:
+                threads = all_threads
+                if last_id is not None:
+                    threads = threads.filter(id__gt=last_id)
+                batch = list(threads[: min(batch_size, limit - done)])
+                if not batch:
+                    break
+                with ThreadReindexDeferrer.defer():
+                    self._process(
+                        batch, pool, concurrency, max_blob_size, report, apply
+                    )
+                done += len(batch)
+                last_id = batch[-1].id
+                # Flushed, so a run killed midway can be resumed.
+                self.stdout.write(f"{done} threads, resume-from: {last_id}")
+                self.stdout.flush()
+                if options["sleep"]:
+                    time.sleep(options["sleep"])
+
+        self.stdout.write(f"{'Applied' if apply else 'Dry run'}: {done} threads")
+        for line in report.lines():
+            self.stdout.write(line)
+        if last_id is not None:
+            self.stdout.write(f"resume-from: {last_id}")
+
+    @staticmethod
+    def _clean_correspondent_names(report, apply):
+        """Remove from stored names what the parser now removes."""
+        correspondents = models.Correspondent.objects.filter(
+            name__regex=_UNSAFE_NAME_REGEX
+        ).only("id", "name", "email")
+        for correspondent in correspondents.iterator(chunk_size=1000):
+            cleaned = correspondent.name.translate(_NAME_TABLE).strip()
+            correspondent.name = cleaned or address_local_part(correspondent.email)
+            report.add("correspondent name", correspondent.id)
+            if apply:
+                correspondent.save(update_fields=["name"])
+
+    def _process(self, batch, pool, concurrency, max_blob_size, report, apply):
+        messages = list(
+            models.Message.objects.filter(
+                thread__in=batch, is_draft=False, blob__isnull=False
+            )
+            .select_related("blob", "sender", "channel")
+            .defer("blob__raw_content")
+            .order_by("thread_id", "created_at", "id")
+        )
+        recipients = defaultdict(set)
+        for message_id, kind, email in models.MessageRecipient.objects.filter(
+            message__in=messages
+        ).values_list("message_id", "type", "correspondent__email"):
+            recipients[message_id].add((kind, ascii_lower(email)))
+
+        # Per thread: the parse of its latest visible message, which the
+        # snippet comes from, and the subjects that changed.
+        latest = {}
+        renamed = defaultdict(dict)
+        oversized = set()
+        if max_blob_size:
+            for message in messages:
+                if message.blob.size > max_blob_size:
+                    oversized.add(message.id)
+                    report.add("skipped: large blob", message.id)
+        to_parse = [message for message in messages if message.id not in oversized]
+        for start in range(0, len(to_parse), concurrency):
+            chunk = to_parse[start : start + concurrency]
+            _load_content(chunk)
+            for message, (parsed, error) in zip(
+                chunk, pool.map(_parse, chunk), strict=True
+            ):
+                if error is not None:
+                    report.add("unreadable blob", message.id)
+                elif parsed is None:
+                    report.add("unparseable", message.id)
+                else:
+                    self._check(message, parsed, recipients, report, apply, renamed)
+                    if not message.is_trashed:
+                        latest[message.thread_id] = (message, parsed)
+                message.blob.__dict__.pop("raw_content", None)
+
+        last_visible = {m.thread_id: m.id for m in messages if not m.is_trashed}
+        for thread in batch:
+            if last_visible.get(thread.id) in oversized:
+                # update_stats would read that blob for the snippet.
+                report.add("thread skipped: large latest blob", thread.id)
+                continue
+            source, parsed = latest.get(thread.id, (None, None))
+            if apply:
+                with transaction.atomic():
+                    locked = models.Thread.objects.select_for_update().get(id=thread.id)
+                    changed = self._refresh(locked, source, parsed, renamed[thread.id])
+                    if changed:
+                        locked.save(update_fields=changed)
+            else:
+                changed = self._refresh(thread, source, parsed, renamed[thread.id])
+            for field in changed:
+                report.add(f"thread {field}", thread.id)
+
+    @staticmethod
+    def _check(message, parsed, recipients, report, apply, renamed):
+        """Compare one message with its new parse; update what is ours to."""
+        refusal = header_refusal(parsed)
+        if refusal is not None:
+            report.add(f"would be refused: {refusal['reason']}", message.id)
+        # Refused by /submit/ even when the repeated values are the same,
+        # which inbound accepts: counted to decide whether inbound should
+        # refuse those too.
+        repeated = mime_header_refusal(parsed)
+        if repeated is not None and not message.is_sender:
+            report.add(f"received, {repeated['detail']}", message.id)
+
+        new = {
+            "subject": stored_subject(parsed),
+            "has_attachments": bool(parsed.get("attachments")),
+        }
+        changed = [
+            field for field, value in new.items() if getattr(message, field) != value
+        ]
+        if changed and message.is_sender:
+            for field in changed:
+                report.add(f"message {field} (sent, kept)", message.id)
+        elif changed:
+            if "subject" in changed:
+                renamed[message.thread_id][message.subject] = new["subject"]
+            for field in changed:
+                report.add(f"message {field}", message.id)
+                setattr(message, field, new[field])
+            if apply:
+                message.save(update_fields=changed)
+
+        referer = _widget_referer(message, parsed)
+        if referer:
+            report.add("message widget-referer", message.id)
+            if apply:
+                message.postmark = {
+                    **(message.postmark or {}),
+                    "widget-referer": referer,
+                }
+                message.save(update_fields=["postmark"])
+
+        if (first_msgid(parsed.get("messageId")) or None) != message.mime_id:
+            report.add("differs, kept: Message-ID", message.id)
+        sent_at = sent_at_to_datetime(parsed.get("sentAt"))
+        if sent_at is not None and sent_at != message.sent_at:
+            report.add("differs, kept: date", message.id)
+        sender = single_from_address(parsed)
+        sender_email = sender["email"] if sender else UNKNOWN_SENDER
+        if ascii_lower(sender_email) != ascii_lower(message.sender.email):
+            report.add("differs, kept: sender", message.id)
+        if (
+            not message.is_sender
+            and _parsed_recipients(parsed) != recipients[message.id]
+        ):
+            report.add("differs, kept: recipients", message.id)
+
+    @staticmethod
+    def _refresh(thread, source, parsed, renamed):
+        """Recompute the thread on the instance; return the fields changed."""
+        before = {
+            field: getattr(thread, field)
+            for field in ("subject", *models.Thread.STATS_FIELDS)
+        }
+        if thread.subject in renamed:
+            thread.subject = renamed[thread.subject]
+        thread.update_stats(
+            source_message=source,
+            source_parsed_email=parsed,
+            force_snippet=True,
+            save=False,
+        )
+        return [
+            field for field, value in before.items() if getattr(thread, field) != value
+        ]

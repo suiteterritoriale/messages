@@ -1632,11 +1632,19 @@ def test_unread_sent_and_drafts_stay_unread(flags):
     assert imported_flags["is_unread"] is True
 
 
-def test_strip_stale_headers_lone_cr_is_a_line_break():
-    """The parser splits header lines on a lone CR too: a header behind one
-    is a header, and must be stripped like any other."""
+def test_strip_stale_headers_lone_cr_is_text():
+    """The parser reads a lone CR as text: what follows one is part of the
+    header's value, which is kept whole."""
     raw = b"Subject: x\rX-Gmail-Labels: Trash, Starred\nFrom: a@example.com\n\nbody\n"
-    assert _strip_stale_headers(raw) == b"Subject: x\rFrom: a@example.com\n\nbody\n"
+    assert _strip_stale_headers(raw) == raw
+    _, (_, imported_flags) = reimport_flags(raw, is_unread=False)
+    assert imported_flags == {"is_unread": False}
+
+
+def test_strip_stale_headers_two_lone_crs_do_not_end_the_headers():
+    """The parser reads the headers after "\\r\\r": they are stripped too."""
+    raw = b"Subject: x\r\rY: z\nX-Gmail-Labels: Trash, Starred\n\nbody\n"
+    assert _strip_stale_headers(raw) == b"Subject: x\r\rY: z\n\nbody\n"
     _, (_, imported_flags) = reimport_flags(raw, is_unread=False)
     assert imported_flags == {"is_unread": False}
 

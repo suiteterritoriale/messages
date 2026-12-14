@@ -10,6 +10,7 @@ from django.test import override_settings
 from django.utils import timezone
 
 import pytest
+from jmap_email import parse_email
 from rest_framework.exceptions import ValidationError
 
 from core import factories, models
@@ -577,7 +578,6 @@ class TestShouldSendAutoreply:
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": str(mailbox)}],
             "subject": "Hello",
-            "headers": [],
         }
         result = should_send_autoreply(mailbox, parsed)
         assert result is not None
@@ -587,7 +587,6 @@ class TestShouldSendAutoreply:
         """Spam messages do not trigger autoreply."""
         parsed = {
             "from": [{"email": "sender@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed, is_spam=True) is None
 
@@ -603,7 +602,6 @@ class TestShouldSendAutoreply:
         """Messages from the mailbox itself do not trigger autoreply."""
         parsed = {
             "from": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -612,7 +610,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -628,7 +625,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -639,7 +635,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is not None
         # Second call is throttled
@@ -649,7 +644,6 @@ class TestShouldSendAutoreply:
         """noreply@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "noreply@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -657,7 +651,6 @@ class TestShouldSendAutoreply:
         """mailer-daemon@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "mailer-daemon@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -665,7 +658,6 @@ class TestShouldSendAutoreply:
         """postmaster@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "postmaster@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -673,7 +665,6 @@ class TestShouldSendAutoreply:
         """bounces-123@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "bounces-123@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -683,7 +674,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "real-looking@example.com"}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert (
             should_send_autoreply(mailbox, parsed, envelope={"mail_from": "<>"}) is None
@@ -693,22 +683,36 @@ class TestShouldSendAutoreply:
         """owner-list@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "owner-list@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
     def test_skip_missing_from(self, mailbox, autoreply_template):
         """Missing 'from' key in parsed headers returns None."""
-        parsed = {
-            "headers": [],
-        }
+        parsed = {"to": [{"email": str(mailbox)}], "headers": []}
         assert should_send_autoreply(mailbox, parsed) is None
+
+    @pytest.mark.parametrize(
+        "from_header",
+        [
+            b"From: sender@example.com, other@example.com\r\n",
+            b"From: sender@example.com; other@example.com\r\n",
+            b"From: sender@example.com\r\nFrom: other@example.com\r\n",
+            b"From: Sender <sender@example.com\r\n",
+        ],
+    )
+    def test_skip_without_a_single_from(self, mailbox, autoreply_template, from_header):
+        """Whom to answer is ambiguous: nobody is answered."""
+        raw = from_header + f"To: {mailbox}\r\nSubject: Hello\r\n\r\nx\r\n".encode()
+        assert should_send_autoreply(mailbox, parse_email(raw)) is None
+
+    def test_parsed_message_with_one_from_triggers(self, mailbox, autoreply_template):
+        raw = f"From: sender@example.com\r\nTo: {mailbox}\r\n\r\nx\r\n".encode()
+        assert should_send_autoreply(mailbox, parse_email(raw)) is not None
 
     def test_skip_empty_sender_email(self, mailbox, autoreply_template):
         """Empty sender email returns None."""
         parsed = {
             "from": [{"email": ""}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -716,7 +720,6 @@ class TestShouldSendAutoreply:
         """Case-insensitive self-reply detection."""
         parsed = {
             "from": [{"email": str(mailbox).upper()}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -725,7 +728,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": "someone-else@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -735,7 +737,6 @@ class TestShouldSendAutoreply:
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": "someone-else@example.com"}],
             "cc": [{"email": str(mailbox)}],
-            "headers": [],
         }
         result = should_send_autoreply(mailbox, parsed)
         assert result is not None
@@ -744,7 +745,6 @@ class TestShouldSendAutoreply:
         """No To/Cc/Bcc fields suppresses autoreply."""
         parsed = {
             "from": [{"email": "sender@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -883,7 +883,6 @@ class TestSendAutoreplyForMessage:
         parsed = {
             "from": [{"email": inbound_message.sender.email}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         # First call succeeds and increments the throttle
         assert should_send_autoreply(mailbox, parsed) is not None

@@ -67,6 +67,7 @@ from core.mda.addresses import (
     address_domain,
     address_local_part,
     ascii_lower,
+    display_name,
     normalize_address,
     normalize_domain,
 )
@@ -1353,19 +1354,35 @@ class Thread(BaseModel):
             )
         return ""
 
-    @staticmethod
-    def _sender_display_name(message_values):
-        """The name a thread lists a sender under: its local part if unnamed.
-
-        Senders are no longer given their local part as a name, so the thread
-        list keeps showing a short name for them rather than nothing.
-        """
-        return message_values["sender__name"] or address_local_part(
-            message_values["sender__email"]
-        )
+    # Written by ``update_stats``.
+    STATS_FIELDS = (
+        "has_trashed",
+        "is_trashed",
+        "has_archived",
+        "has_draft",
+        "has_sender",
+        "has_messages",
+        "has_attachments",
+        "is_spam",
+        "has_active",
+        "has_delivery_pending",
+        "has_delivery_failed",
+        "messaged_at",
+        "active_messaged_at",
+        "trashed_messaged_at",
+        "draft_messaged_at",
+        "sender_messaged_at",
+        "archived_messaged_at",
+        "sender_names",
+        "snippet",
+    )
 
     def update_stats(
-        self, source_message=None, source_parsed_email=None, force_snippet=False
+        self,
+        source_message=None,
+        source_parsed_email=None,
+        force_snippet=False,
+        save=True,
     ):
         """Update the denormalized stats of the thread.
 
@@ -1381,6 +1398,8 @@ class Thread(BaseModel):
         set in a way the timestamp cannot reflect — removing a message that
         may leave a same-``created_at`` sibling (bulk imports) as the new
         latest, i.e. a hard delete or a thread split.
+
+        With ``save=False`` the fields are only set on the instance.
         """
         # Fetch all message metadata in a single query to avoid multiple DB hits
         message_data = list(
@@ -1399,7 +1418,7 @@ class Thread(BaseModel):
             )
             # ``id`` tie-break so messages sharing a ``created_at`` (bulk
             # imports) are ordered deterministically — the snippet derivation
-            # picks the same message ``backfill_thread_snippets`` would.
+            # picks the same message ``reparse_messages`` does.
             .order_by("created_at", "id")
         )
 
@@ -1572,47 +1591,22 @@ class Thread(BaseModel):
                 else None
             )
 
-            # Set sender names (first and last sender names)
-            sender_names = None
-            listed_messages = active_messages or message_data
-            if listed_messages:
-                sender_names = [
-                    self._sender_display_name(listed_messages[0]),
-                    self._sender_display_name(listed_messages[-1]),
-                ]
+            # First and last sender, of the active messages when there are any.
+            # Clients show these strings as they are: a sender whose name is
+            # not to be shown (see ``display_name``) gets its address here.
+            pool = active_messages or message_data
+            first_sender, last_sender = (
+                display_name(msg["sender__name"]) or msg["sender__email"]
+                for msg in (pool[0], pool[-1])
+            )
+            self.sender_names = (
+                [first_sender]
+                if first_sender == last_sender
+                else [first_sender, last_sender]
+            )
 
-            if sender_names:
-                # Get unique sender names from first and last messages
-                first_sender = sender_names[0]
-                last_sender = sender_names[-1]
-                if last_sender is not None and first_sender != last_sender:
-                    self.sender_names = [first_sender, last_sender]
-                else:
-                    self.sender_names = [first_sender]
-
-        self.save(
-            update_fields=[
-                "has_trashed",
-                "is_trashed",
-                "has_archived",
-                "has_draft",
-                "has_sender",
-                "has_messages",
-                "has_attachments",
-                "is_spam",
-                "has_active",
-                "has_delivery_pending",
-                "has_delivery_failed",
-                "messaged_at",
-                "active_messaged_at",
-                "trashed_messaged_at",
-                "draft_messaged_at",
-                "sender_messaged_at",
-                "archived_messaged_at",
-                "sender_names",
-                "snippet",
-            ]
-        )
+        if save:
+            self.save(update_fields=list(self.STATS_FIELDS))
 
     def get_abilities(self, user, mailbox_id=None):
         """
@@ -2442,8 +2436,10 @@ class Message(BaseModel):
     )
     # Sparse structured record of what our inbound pipeline determined about
     # this delivery — NULL in the happy path. Holds only data that is either
-    # computed AFTER the bytes are committed (so baking it would fork the blob)
-    # or per-recipient (so baking it would break blob dedup). Flat, short keys:
+    # computed AFTER the bytes are committed (so baking it would fork the blob),
+    # per-recipient (so baking it would break blob dedup), or shown to the
+    # user as ours (a header in the bytes could be the sender's). Flat, short
+    # keys:
     #   "auth":       "none" | "fail" | "weak"
     #                                   sender-auth verdict (verified ⇒ absent)
     #   "processing": "fail"            force-delivered past the deferral window
@@ -2457,8 +2453,9 @@ class Message(BaseModel):
     #                                   an inbound iTIP REPLY that passed the
     #                                   checks; it does not tell that a task
     #                                   applies the reply
-    # Immutable ingest-time facts (ip/helo/hostname, MAIL FROM, widget referer)
-    # live in headers in the blob instead — see the ingest paths. Keep values
+    #   "widget-referer": "<url>"       page a widget form was sent from
+    # Immutable ingest-time facts (ip/helo/hostname, MAIL FROM) live in
+    # headers in the blob instead — see the ingest paths. Keep values
     # small and bounded; large/regenerated data (e.g. AI summaries) belongs in
     # its own field, never here. Surfaced via ``get_stmsg_headers``.
     postmark = models.JSONField(
@@ -2618,38 +2615,19 @@ class Message(BaseModel):
         return self.get_parsed_data().get("headers", [])
 
     def get_stmsg_headers(self) -> Dict[str, str]:
-        """Return the pipeline hint headers as ``{suffix_lower: value}``.
+        """Return the pipeline verdicts of ``postmark`` as ``{key: value}``,
+        for the API's ``stmsg_headers``.
 
-        Two sources, unioned, during the transition away from MIME-baked
-        verdicts:
-
-        * **Legacy (bytes):** ``X-StMsg-*`` headers parsed from the stored
-          MIME. Serves every message written before ``postmark`` existed
-          (never backfilled in bulk), plus ``widget-referer``, which stays a
-          header permanently. Sender-supplied copies are stripped at ingest,
-          so this namespace is ours; first occurrence wins on duplicates.
-        * **Structured (``postmark``):** verdicts computed after the bytes are
-          committed now live here. Projected onto the same suffix shape and
-          overlaid LAST so the authoritative structured value wins over any
-          residual/legacy header.
-
-        A future release drops the legacy branch once ``postmark`` is fully
-        backfilled (see the ``backfill_postmark`` management command).
+        ``X-StMsg-*`` headers in the stored bytes are not read: a sender can
+        write them.
         """
         result: Dict[str, str] = {}
-        for h in self.get_parsed_data().get("headers", []):
-            name = h.get("name", "")
-            if name.lower().startswith("x-stmsg-"):
-                result.setdefault(name[len("x-stmsg-") :].lower(), h.get("value", ""))
-
         postmark = self.postmark or {}
         if postmark.get("auth"):
-            # ``sender-auth`` carries the verdict value verbatim ("none",
-            # "fail", "weak"), matching the legacy header.
+            # The verdict value verbatim ("none", "fail", "weak").
             result["sender-auth"] = postmark["auth"]
         if postmark.get("processing"):
-            # ``processing-failed`` is a boolean flag; normalise to the legacy
-            # header value ("true") regardless of the structured reason.
+            # A boolean flag: "true" whatever the structured reason.
             result["processing-failed"] = "true"
         if postmark.get("spam"):
             # rspamd flagged probable spam but below the Junk threshold — the
@@ -2665,15 +2643,17 @@ class Message(BaseModel):
             # (the MTA did not say). Absent for a message received over modern
             # TLS, or not over SMTP. Nothing in the frontend reads it yet.
             result["tls"] = postmark["tls"]
-        if self._parse_failed:
-            # Set by the ``get_parsed_data`` call above. Not a pipeline verdict
-            # like the rest, but it rides the same channel because it needs the
-            # same banner: every field the UI would render is empty.
+        if self.has_unreadable_content():
+            # Not a pipeline verdict like the rest, but it rides the same
+            # channel because it needs the same banner: every field the UI
+            # would render is empty.
             result["unreadable"] = "true"
         if postmark.get("itip-reply"):
             # Trust result of the sender of an inbound iTIP REPLY. It does not
             # tell that a task applies the reply.
             result["itip-reply"] = postmark["itip-reply"]
+        if postmark.get("widget-referer"):
+            result["widget-referer"] = postmark["widget-referer"]
         return result
 
     def generate_mime_id(self) -> str:

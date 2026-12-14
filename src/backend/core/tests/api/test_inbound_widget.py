@@ -258,10 +258,20 @@ class TestInboundWidgetDeliver:
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert response.json() == {"detail": "Missing email"}
 
-    def test_inbound_widget_deliver_invalid_email(self, api_client, channel):
-        """Test deliver with invalid email format."""
+    @pytest.mark.parametrize(
+        "email",
+        [
+            "invalid-email",
+            "Bank <victim@bank.example>",
+            "victim@bank.example, other@example.org",
+            "victim@bank.example (Bank)",
+        ],
+    )
+    def test_inbound_widget_deliver_invalid_email(self, api_client, channel, email):
+        """The field holds one bare address, nothing a parser could read
+        another way."""
         data = {
-            "email": "invalid-email",
+            "email": email,
             "textBody": "This is a test message.",
         }
 
@@ -482,6 +492,8 @@ class TestInboundWidgetDeliver:
             "sender-auth": "none",
             "widget-referer": "https://example.com/contact",
         }
+        assert message.postmark["widget-referer"] == "https://example.com/contact"
+        assert b"X-StMsg" not in message.blob.get_content()
         # Strip trailing CRLF added by stdlib's set_content body normalization.
         assert (
             apimsg.json()["htmlBody"][0]["content"].rstrip("\r\n")

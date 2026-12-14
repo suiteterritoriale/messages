@@ -16,15 +16,19 @@ needed to *read* a parsed Email object — the wire-format pair stays
 strict-JMAP, and the accessors stay null-safe.
 """
 
+from collections import Counter
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, cast
 
 from .addresses import STRIPPED_HEADER_CHARS
+from .parser import _RFC5322_SINGLETON_HEADERS, parse_address
+from .types import EmailAddress
 
 __all__ = [
     "first_address",
     "first_address_email",
     "first_address_name",
+    "single_from_address",
     "first_msgid",
     "msgid_chain",
     "now_sent_at",
@@ -32,6 +36,7 @@ __all__ = [
     "find_header",
     "find_headers",
     "has_header",
+    "repeated_once_only_headers",
     "body_part_text",
     "body_text_joined",
 ]
@@ -78,6 +83,47 @@ def first_address_name(addrs: Any) -> str:
     """Return the ``name`` of the first ``EmailAddress`` or ``""``."""
     entry = first_address(addrs)
     return (entry.get("name") if entry else "") or ""
+
+
+def single_from_address(email: Any) -> EmailAddress | None:
+    """Return the author of *email* when it names exactly one, else None.
+
+    Use this, not the first entry of ``email["from"]``, wherever the
+    sender is an identity: authentication, trust, display as the sender,
+    auto-replies. ``a@x.com, b@y.com`` or ``a@x.com; b@y.com`` names two
+    authors, and readers disagree on which one counts (OpenDMARC checks
+    only the first; RFC 9989 §11.5 describes the bypass). A From field
+    with an entry that is not a mailbox, or a second From field, is
+    refused for the same reason.
+
+    For a parsed message (it has ``headers``), the raw From field is
+    parsed again with :func:`jmap_email.parse_address`, which accepts
+    exactly one mailbox. Otherwise ``email["from"]`` must hold exactly
+    one entry.
+    """
+    if not isinstance(email, dict):
+        return None
+    if isinstance(email.get("headers"), list):
+        values = [
+            entry.get("value")
+            for entry in _header_entries(email)
+            if _entry_name_matches(entry, "from")
+        ]
+        if len(values) != 1 or not isinstance(values[0], str):
+            return None
+        name, address = parse_address(values[0])
+        return {"name": name or None, "email": address} if address else None
+    addrs = email.get("from")
+    if not isinstance(addrs, list) or len(addrs) != 1:
+        return None
+    entry = addrs[0]
+    if (
+        isinstance(entry, dict)
+        and isinstance(entry.get("email"), str)
+        and entry["email"].strip()
+    ):
+        return cast(EmailAddress, entry)
+    return None
 
 
 def first_msgid(ids: Any) -> str:
@@ -214,6 +260,25 @@ def find_headers(parsed_email: dict[str, Any], name: str) -> list[str]:
         for entry in _header_entries(parsed_email)
         if _entry_name_matches(entry, target)
     ]
+
+
+# RFC 5322 §3.6: the fields a message may carry at most once. Gmail refuses
+# a message that repeats any of them.
+_ONCE_ONLY_HEADERS = _RFC5322_SINGLETON_HEADERS | {"from"}
+
+
+def repeated_once_only_headers(parsed_email: dict[str, Any]) -> list[str]:
+    """Return, lowercased and sorted, the names of the top-level headers
+    that RFC 5322 §3.6 allows once and that occur more than once.
+
+    Readers disagree on which occurrence counts: a filter can check one
+    ``From`` while the reader is shown the other (RFC 6376 §8.15)."""
+    counts = Counter(
+        entry["name"].lower()
+        for entry in _header_entries(parsed_email)
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    )
+    return sorted(name for name in _ONCE_ONLY_HEADERS if counts[name] > 1)
 
 
 def has_header(parsed_email: dict[str, Any], name: str) -> bool:

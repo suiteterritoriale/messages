@@ -16,14 +16,19 @@ Versioning: semantic. Public API is everything exported below; anything
 prefixed with ``_`` is internal.
 """
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 # The RFC 8621 ``TypedDict`` shapes are annotation-only and live in their
 # own namespace — ``from jmap_email.types import JmapEmail`` — rather than
 # cluttering the top-level (runtime) API. Re-export the submodule itself so
 # ``jmap_email.types`` is always reachable and recognised as public.
 from . import types as types
-from .addresses import is_valid_addr_spec
+from .addresses import (
+    ascii_lower,
+    is_valid_addr_spec,
+    normalize_address,
+    normalize_domain,
+)
 from .composer import (
     AttachmentError,
     ComposeError,
@@ -49,7 +54,9 @@ from .helpers import (
     has_header,
     msgid_chain,
     now_sent_at,
+    repeated_once_only_headers,
     sent_at_to_datetime,
+    single_from_address,
 )
 from .options import (
     DEFAULT_COMPOSE_OPTIONS,
@@ -58,6 +65,7 @@ from .options import (
     ParseOptions,
 )
 from .parser import (
+    UNSAFE_NAME_CHARACTERS,
     decode_rfc2047_header,
     parse_address,
     parse_addresses,
@@ -75,12 +83,18 @@ __all__ = [
     "parse_addresses",
     "parse_date",
     "decode_rfc2047_header",
+    # What the parser removes from display names, for names stored before
+    "UNSAFE_NAME_CHARACTERS",
     # Formatters
     "format_address",
     "format_address_list",
     # Validators
     "is_valid_msg_id",
     "is_valid_addr_spec",
+    # Address lookup keys
+    "ascii_lower",
+    "normalize_domain",
+    "normalize_address",
     # Attachment filename hygiene (applied by the parser to every part
     # name it reports; public for names that never went through it)
     "sanitize_filename",
@@ -88,6 +102,7 @@ __all__ = [
     "first_address",
     "first_address_email",
     "first_address_name",
+    "single_from_address",
     "first_msgid",
     "msgid_chain",
     "now_sent_at",
@@ -95,6 +110,7 @@ __all__ = [
     "find_header",
     "find_headers",
     "has_header",
+    "repeated_once_only_headers",
     "body_part_text",
     "body_text_joined",
     "preview_text",

@@ -455,6 +455,52 @@ class TestSubmitValidation:
         )
         assert response.status_code == 202, response.content
 
+    @pytest.mark.parametrize(
+        "from_lines",
+        [
+            b"From: contact@company.com, ceo@bank.example\r\n",
+            b"From: ceo@bank.example, contact@company.com\r\n",
+            b"From: contact@company.com; ceo@bank.example\r\n",
+            b"From: contact@company.com\r\nFrom: ceo@bank.example\r\n",
+            b"From: CEO <contact@company.com> <ceo@bank.example>\r\n",
+        ],
+    )
+    def test_second_from_address_returns_403(
+        self, client, auth_header, mailbox, from_lines
+    ):
+        """The authorised address next to another identity, which some
+        readers would show as the sender of a message signed by us."""
+        response = client.post(
+            SUBMIT_URL,
+            data=from_lines + MINIMAL_MIME.split(b"\r\n", 1)[1],
+            content_type="message/rfc822",
+            HTTP_X_MAIL_FROM=str(mailbox.id),
+            HTTP_X_RCPT_TO="attendee@example.com",
+            **auth_header,
+        )
+        assert response.status_code == 403, response.content
+
+    @pytest.mark.parametrize(
+        "rcpt_to",
+        [
+            "Attendee <attendee@example.com>",
+            "attendee@example.com, not-an-address",
+            "attendee@example.com; other@example.com",
+            "attendee@",
+        ],
+    )
+    def test_invalid_rcpt_to_returns_400(self, client, auth_header, mailbox, rcpt_to):
+        response = client.post(
+            SUBMIT_URL,
+            data=MINIMAL_MIME,
+            content_type="message/rfc822",
+            HTTP_X_MAIL_FROM=str(mailbox.id),
+            HTTP_X_RCPT_TO=rcpt_to,
+            **auth_header,
+        )
+        assert response.status_code == 400
+        assert response.json() == {"detail": "X-Rcpt-To holds an invalid address."}
+
     def test_empty_rcpt_to_returns_400(self, client, auth_header, mailbox):
         response = client.post(
             SUBMIT_URL,
@@ -492,6 +538,101 @@ class TestSubmitValidation:
         )
         assert response.status_code == 400
         assert "Bcc" in response.json()["detail"]
+
+    @pytest.mark.parametrize(
+        "extra,detail",
+        [
+            (
+                b"Subject: Shown to the reader\r\n",
+                "Headers allowed once are repeated: subject",
+            ),
+            (
+                b"Return-Path: <a@example.com>\r\nReturn-Path: <b@example.com>\r\n",
+                "Headers allowed once are repeated: return-path",
+            ),
+            # We end the headers there; rspamd skips it and reads the Bcc.
+            (
+                b"Not a field\r\nBcc: hidden@example.com\r\n",
+                "A header line is not a header field",
+            ),
+            # rspamd ends the line at the CR and reads the Bcc; we do not.
+            (
+                b"X-A: b\rBcc: hidden@example.com\r\n",
+                "A header line holds a lone CR",
+            ),
+            (
+                b"Content-Type: text/plain\r\nContent-Type: text/html\r\n",
+                "Content-Type headers differ",
+            ),
+            # Refused even with the same value, as inbound mail is not.
+            (
+                b"Content-Type: text/plain\r\nContent-Type: text/plain\r\n",
+                "A Content-Type header is repeated",
+            ),
+            (
+                b"Content-Transfer-Encoding: 7bit\r\n"
+                b"Content-Transfer-Encoding: 7bit\r\n",
+                "A Content-Transfer-Encoding header is repeated",
+            ),
+            (
+                b"Content-Type: multipart/mixed; boundary=a; boundary=a\r\n",
+                "A boundary parameter is repeated",
+            ),
+            (
+                b'Content-Type: text/plain; name="a\x00b"\r\n',
+                "A MIME header holds a NUL",
+            ),
+            (
+                b"Content-Type: multipart/mixed\r\n",
+                "A multipart has no boundary",
+            ),
+            (
+                b'Content-Type: multipart/mixed; boundary="=?utf-8?q?a?="\r\n',
+                "A boundary holds an encoded word",
+            ),
+            (
+                b"Content-Type: multipart/mixed; boundary*0=a\r\n",
+                "A boundary is split into RFC 2231 pieces",
+            ),
+        ],
+    )
+    def test_message_read_differently_returns_400(
+        self, client, auth_header, mailbox, extra, detail
+    ):
+        """We do not sign a message that its readers each take differently."""
+        mime = (
+            b"From: contact@company.com\r\n"
+            b"To: attendee@example.com\r\n"
+            b"Subject: Shown to the filter\r\n"
+            b"Message-ID: <dup-subject@company.com>\r\n"
+            b"Date: Mon, 30 Mar 2026 10:00:00 +0000\r\n" + extra + b"\r\n"
+            b"Hello world\r\n"
+        )
+        response = client.post(
+            SUBMIT_URL,
+            data=mime,
+            content_type="message/rfc822",
+            HTTP_X_MAIL_FROM=str(mailbox.id),
+            HTTP_X_RCPT_TO="attendee@example.com",
+            **auth_header,
+        )
+        assert response.status_code == 400
+        assert response.json() == {"detail": detail}
+
+    def test_message_starting_with_a_folded_line_returns_400(
+        self, client, auth_header, mailbox
+    ):
+        """rspamd reads the first line as a field; dkimpy and we skip it."""
+        response = client.post(
+            SUBMIT_URL,
+            data=b" Bcc: hidden@example.com\r\n" + MINIMAL_MIME,
+            content_type="message/rfc822",
+            HTTP_X_MAIL_FROM=str(mailbox.id),
+            HTTP_X_RCPT_TO="attendee@example.com",
+            **auth_header,
+        )
+        assert response.status_code == 400
+        assert response.json() == {"detail": "The message starts with a folded line"}
 
 
 # =============================================================================

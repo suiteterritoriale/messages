@@ -8,6 +8,7 @@ Each field extraction must be individually guarded to maximise data recovery.
 # pylint: disable=broad-exception-caught,too-many-lines
 
 import base64
+import codecs
 import hashlib
 import re
 import struct
@@ -25,14 +26,13 @@ from jmap_email import (
     compose_email,
     is_valid_addr_spec,
     is_valid_msg_id,
-    parse_address,
     parse_addresses,
     parse_date,
     sent_at_to_datetime,
 )
 from jmap_email.types import EmailAddress
 
-from core.mda.addresses import address_domain
+from core.mda.addresses import UNKNOWN_SENDER, address_domain, ascii_lower
 from core.mda.utils import ARCHIVE_COMPOSE_OPTIONS
 from core.services.s3_seekable import BUFFER_NONE, S3SeekableReader
 
@@ -60,42 +60,49 @@ PR_IPM_SENTMAIL_ENTRYID = 0x35E4
 PR_IPM_WASTEBASKET_ENTRYID = 0x35E3
 PR_IPM_OUTBOX_ENTRYID = 0x35E2
 
-# MAPI property tags — sender
+# MAPI property tags — sender: who sent the message (MS-OXCMAIL Sender).
+PR_SENDER_ENTRYID = 0x0C19
 PR_SENDER_EMAIL_ADDRESS = 0x0C1F
 PR_SENDER_SMTP_ADDRESS = 0x5D01
 PR_SENDER_ADDRTYPE = 0x0C1E
 
-# MAPI property tags — sent-representing (delegation / shared mailboxes).
-# For internal Exchange messages, PR_SENDER_* may hold the X.500 DN while
-# PR_SENT_REPRESENTING_SMTP_ADDRESS carries the resolvable SMTP.
+# MAPI property tags — sent-representing: on whose behalf (MS-OXCMAIL From).
+PR_SENT_REPRESENTING_ENTRYID = 0x0041
 PR_SENT_REPRESENTING_NAME = 0x0042
 PR_SENT_REPRESENTING_ADDRTYPE = 0x0064
 PR_SENT_REPRESENTING_EMAIL_ADDRESS = 0x0065
 PR_SENT_REPRESENTING_SMTP_ADDRESS = 0x5D02
 
-# MAPI property tags — creator / last modifier.
-# Last-resort SMTP fallback for messages where every PR_SENDER_* and
-# PR_SENT_REPRESENTING_* slot only holds an X.500 DN. For sent items
-# composed by a delegate of a shared mailbox, these typically carry the
-# delegate's real SMTP — semantically imperfect (the human-facing sender
-# is the shared mailbox) but at least a resolvable correspondent.
-PR_CREATOR_SMTP_ADDRESS = 0x5D0A
-PR_LAST_MODIFIER_SMTP_ADDRESS = 0x5D0B
+# MAPI property tags — the mailbox that received the message. Read only to
+# pair X.500 DNs with SMTP addresses.
+PR_RECEIVED_BY_EMAIL_ADDRESS = 0x0076
+PR_RECEIVED_BY_SMTP_ADDRESS = 0x5D07
+PR_RCVD_REPRESENTING_EMAIL_ADDRESS = 0x0078
+PR_RCVD_REPRESENTING_SMTP_ADDRESS = 0x5D08
+
+# Codepage of the PT_STRING8 values of a message in an ANSI PST.
+PR_MESSAGE_CODEPAGE = 0x3FFD
 
 # MAPI property tags — recipients
+PR_ENTRYID = 0x0FFF
 PR_DISPLAY_NAME = 0x3001
 PR_ADDRTYPE = 0x3002
 PR_EMAIL_ADDRESS = 0x3003
 PR_RECIPIENT_TYPE = 0x0C15
 PR_SMTP_ADDRESS = 0x39FE
 
-# MAPI property tags — pre-formatted "display" recipient strings.
-# Outlook keeps a header-style copy of the To/Cc/Bcc fields as
-# semicolon-separated strings, used as a fallback when pypff exposes an
-# empty recipient table.
-PR_DISPLAY_BCC = 0x0E02
-PR_DISPLAY_CC = 0x0E03
-PR_DISPLAY_TO = 0x0E04
+# MAPI value type of an 8-bit string, in the codepage of the message.
+PT_STRING8 = 0x001E
+
+# ProviderUID of a one-off EntryID (MS-OXCDATA 2.2.5.1), and its flag for
+# UTF-16 strings (MAPI_UNICODE).
+ONE_OFF_PROVIDER_UID = bytes.fromhex("812b1fa4bea310199d6e00dd010f5402")
+ONE_OFF_UNICODE = 0x8000
+
+# PR_RECIPIENT_TYPE values (MS-OXOMSG 2.2.3.1), under the mask that drops the
+# 0x10000000 and 0x80000000 flags of a resend. 0 is the originator.
+_RECIPIENT_KEYS = {1: "to", 2: "cc", 3: "bcc"}
+RECIPIENT_TYPE_MASK = 0x0FFFFFFF
 
 # MAPI property tags — attachments
 PR_ATTACH_LONG_FILENAME = 0x3707
@@ -112,6 +119,9 @@ PR_FLAG_STATUS = 0x1090
 # and often for drafts; reading it lets us dedupe messages whose
 # transport_headers were lost or never existed.
 PR_INTERNET_MESSAGE_ID = 0x1035
+
+# Name of the attachment holding a body Outlook stored only as RTF.
+RTF_BODY_FILENAME = "message.rtf"
 
 # Attachment method values
 ATTACH_BY_VALUE = 1
@@ -192,9 +202,15 @@ def assert_pst_readable(pst_file) -> None:
 
 
 def get_mapi_property(item, property_tag):
-    """Get a MAPI property entry from an item's record sets by tag."""
-    for record_set_idx in range(item.number_of_record_sets):
-        record_set = item.get_record_set(record_set_idx)
+    """Get a MAPI property entry by tag from an item's record sets, or from a
+    single record set (a row of the recipient table)."""
+    if isinstance(item, pypff.record_set):
+        record_sets = [item]
+    else:
+        record_sets = (
+            item.get_record_set(i) for i in range(item.number_of_record_sets)
+        )
+    for record_set in record_sets:
         for entry_idx in range(record_set.get_number_of_entries()):
             entry = record_set.get_entry(entry_idx)
             if entry.entry_type == property_tag:
@@ -224,10 +240,22 @@ def get_mapi_property_integer(item, property_tag) -> int | None:
     return None
 
 
-def get_mapi_property_string(item, property_tag) -> str | None:
-    """Get a string value for a MAPI property."""
+def get_mapi_property_string(item, property_tag, codepage=None) -> str | None:
+    """Get a string value for a MAPI property.
+
+    libpff reads a PT_STRING8 value in the codepage set for the whole file
+    (Windows-1252); ``codepage``, the message's PR_MESSAGE_CODEPAGE, is used
+    instead when Python knows it.
+    """
     entry = get_mapi_property(item, property_tag)
     if entry is not None:
+        codec = _codec(codepage)
+        if codec:
+            try:
+                if entry.value_type == PT_STRING8:
+                    return entry.data.decode(codec, errors="replace").rstrip("\x00")
+            except Exception:
+                logger.debug("Failed to decode MAPI property 0x%04X", property_tag)
         try:
             return entry.data_as_string
         except Exception:
@@ -239,6 +267,41 @@ def get_mapi_property_string(item, property_tag) -> str | None:
             except Exception:
                 logger.debug("Failed to decode MAPI property 0x%04X", property_tag)
     return None
+
+
+# Windows codepages Python does not know as "cp<number>".
+_CODEPAGE_CODECS = {
+    10000: "mac_roman",
+    20127: "ascii",
+    20866: "koi8_r",
+    21866: "koi8_u",
+    **{28590 + n: f"iso8859_{n}" for n in range(1, 10)},
+    28603: "iso8859_13",
+    28605: "iso8859_15",
+    50220: "iso2022_jp",
+    50221: "iso2022_jp",
+    50222: "iso2022_jp",
+    51932: "euc_jp",
+    51936: "gb2312",
+    51949: "euc_kr",
+    52936: "hz",
+    54936: "gb18030",
+}
+
+
+def _codec(codepage) -> str | None:
+    """The Python codec of a Windows codepage number, or ``None``."""
+    if not codepage:
+        return None
+    try:
+        return codecs.lookup(_CODEPAGE_CODECS.get(codepage, f"cp{codepage}")).name
+    except LookupError:
+        return None
+
+
+def _message_codepage(message) -> int | None:
+    """PR_MESSAGE_CODEPAGE of a message, or ``None``."""
+    return get_mapi_property_integer(message, PR_MESSAGE_CODEPAGE)
 
 
 def _folder_id_from_entry_id(entry_id: bytes | None) -> int | None:
@@ -274,18 +337,6 @@ def build_special_folder_map(pst_file) -> dict:
     except Exception:
         logger.debug("Could not read message store properties for special folder map")
     return special_map
-
-
-def get_store_owner_email(pst_file) -> str | None:
-    """Get the mailbox owner's email from the message store PR_DISPLAY_NAME."""
-    try:
-        store = pst_file.get_message_store()
-    except Exception:
-        return None
-    display_name = get_mapi_property_string(store, PR_DISPLAY_NAME)
-    if display_name and "@" in display_name:
-        return display_name
-    return None
 
 
 # SourceWellKnownFolderType — named property from Microsoft's migration tools.
@@ -606,10 +657,15 @@ def _get_flag_status(message) -> int | None:
     return get_mapi_property_integer(message, PR_FLAG_STATUS)
 
 
-# Outlook renders a one-off SMTP recipient as ``Display Name (addr@domain)``,
-# sometimes wrapped in single quotes. RFC 5322 reads a parenthesised part as a
-# comment, so ``parse_address`` hands the whole string back as the address,
-# which the composer then rejects — losing the message.
+# Addresses come from MAPI address properties and from the address fields of
+# the transport headers, never from a display name (PR_DISPLAY_NAME,
+# sender_name, PR_DISPLAY_TO/CC/BCC): a display name is chosen by whoever sent
+# the message, and ``"ceo@corp.example" <x@evil.example>`` would otherwise
+# import as a message from the CEO.
+#
+# Outlook stores some one-off SMTP values as ``Display Name (addr@domain)``,
+# sometimes wrapped in single quotes; that is repaired on address properties
+# only, and the suffix is dropped from names.
 # The name ends on a non-space so that only ``\s*`` takes the spaces before
 # ``(``: with a bare ``.*?`` both could, and a long run of spaces would be
 # rescanned from every position (quadratic on a crafted display name).
@@ -652,63 +708,200 @@ def _split_outlook_display(value: str) -> tuple[str, str] | None:
     return None
 
 
-def _addr_tuple_to_dict(name: str, addr: str) -> EmailAddress:
-    """Bridge the ``(name, email)`` shape returned by
-    :func:`jmap_email.parse_address` to a JMAP ``EmailAddress`` dict, undoing
-    Outlook's display artefacts.
+# An address Exchange encapsulated in SMTP (MS-OXCMAIL 2.1.3.1.8): "IMCEA",
+# the original address type, "-", the encoded address, "@", a domain.
+_IMCEA_RE = re.compile(r"(?i:imcea)(?P<type>[A-Za-z0-9]+)-(?P<encoded>[^@]*)@[^@]+")
+_IMCEA_ESCAPE_RE = re.compile(rb"\+([0-9A-Fa-f]{2})")
 
-    ``addr`` is repaired when Outlook wrapped it in quotes (see
-    :func:`_unquote_address`) or wrote it as ``Name (addr)``; ``name`` drops
-    surrounding quotes and the ``(addr)`` suffix.
-    When ``name`` is empty or is the raw string the address was repaired from,
-    it takes the name salvaged from it instead. Anything else is passed through
-    untouched: an address that is still invalid fails the whole message at
-    compose time rather than being dropped or rewritten.
+
+def _decapsulate(address: str) -> tuple[str, str] | None:
+    """``(address type, original address)`` of an IMCEA address, or ``None``.
+
+    "_" stands for "/", and "+" with two hex digits for a byte (MS-OXCMAIL
+    2.2.3.1.2); Exchange 2007 and later encode UTF-8.
     """
-    raw_addr = addr
-    salvaged_name = ""
-    unquoted = _unquote_address(addr)
-    if unquoted:
-        addr = unquoted
-    elif not is_valid_addr_spec(addr):
-        split = _split_outlook_display(addr)
-        if split:
-            salvaged_name, addr = split
-    if (not name or name == raw_addr) and addr != raw_addr:
-        name = salvaged_name
+    match = _IMCEA_RE.fullmatch(address)
+    if not match:
+        return None
+    raw = match["encoded"].replace("_", "/").encode("ascii", errors="replace")
+    raw = _IMCEA_ESCAPE_RE.sub(lambda m: bytes([int(m[1], 16)]), raw)
+    try:
+        original = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        original = raw.decode("latin-1")
+    return ascii_lower(match["type"]), original
+
+
+class X500Map:
+    """The SMTP address of each X.500 DN the PST pairs with exactly one.
+
+    Exchange stores an internal mailbox by its DN (``/o=Org/ou=.../cn=...``),
+    and the SMTP address only in some properties of some messages: on the
+    received-by properties, on a recipient row, on the sender. A DN seen
+    with two different SMTP addresses is not mapped.
+    """
+
+    PAIRS = (
+        (PR_SENDER_EMAIL_ADDRESS, PR_SENDER_SMTP_ADDRESS),
+        (PR_SENT_REPRESENTING_EMAIL_ADDRESS, PR_SENT_REPRESENTING_SMTP_ADDRESS),
+        (PR_RECEIVED_BY_EMAIL_ADDRESS, PR_RECEIVED_BY_SMTP_ADDRESS),
+        (PR_RCVD_REPRESENTING_EMAIL_ADDRESS, PR_RCVD_REPRESENTING_SMTP_ADDRESS),
+    )
+
+    def __init__(self):
+        self._smtp: dict[str, str | None] = {}
+
+    def add(self, dn: str | None, smtp: str | None) -> None:
+        """Record that ``dn`` has the address ``smtp``."""
+        if not dn or not smtp:
+            return
+        key = ascii_lower(dn.strip())
+        smtp = smtp.strip()
+        if not key.startswith("/") or not _is_plain_address(smtp):
+            return
+        known = self._smtp.setdefault(key, smtp)
+        if known is not None and ascii_lower(known) != ascii_lower(smtp):
+            self._smtp[key] = None
+
+    def get(self, dn: str) -> str | None:
+        """The SMTP address of ``dn``, or ``None``."""
+        return self._smtp.get(ascii_lower(dn.strip()))
+
+    def add_message(self, message) -> None:
+        """Record the pairs a message and its recipient table hold."""
+        for dn_tag, smtp_tag in self.PAIRS:
+            self.add(
+                get_mapi_property_string(message, dn_tag),
+                get_mapi_property_string(message, smtp_tag),
+            )
+        for row in _recipient_rows(message):
+            self.add(
+                get_mapi_property_string(row, PR_EMAIL_ADDRESS),
+                get_mapi_property_string(row, PR_SMTP_ADDRESS),
+            )
+
+
+def _is_plain_address(value: str) -> bool:
+    """A valid addr-spec that is not IMCEA-encapsulated."""
+    return is_valid_addr_spec(value) and not _IMCEA_RE.fullmatch(value)
+
+
+# The Notes domain Notes appends to an internet address it routes: never
+# dotted, so a plain internet address is left as it is.
+_NOTES_DOMAIN_RE = re.compile(r"@[A-Za-z0-9_-]+$")
+
+
+def _notes_internet_address(address: str) -> str | None:
+    """The internet address in a Lotus Notes address, or ``None``.
+
+    For mail to or from the internet, Notes writes the internet address,
+    with or without a display name, then "@" and its own domain:
+    ``Jim <jim@example.com>@ENRON``. A Notes name
+    (``Jim Smith/Corp/Enron@ENRON``) holds none.
+    """
+    mailboxes = parse_addresses(_NOTES_DOMAIN_RE.sub("", address.strip()))
+    if len(mailboxes) == 1 and "." in address_domain(mailboxes[0][1]):
+        return mailboxes[0][1]
+    return None
+
+
+def _resolve_address(value: str, x500: X500Map | None = None) -> str | None:
+    """The SMTP address ``value`` stands for, or ``None``.
+
+    An X.500 DN, alone or IMCEA-encapsulated (``IMCEAEX-``), is looked up in
+    ``x500``. An encapsulated SMTP address (``IMCEASMTP-``) is unwrapped, and
+    so is the internet address of a Lotus Notes one (``IMCEANOTES-``). Any
+    other encapsulated type (fax, X.400) has no SMTP address.
+    """
+    value = _unquote_address(value) or value
+    decapsulated = _decapsulate(value)
+    if decapsulated:
+        address_type, value = decapsulated
+        if address_type == "notes":
+            value = _notes_internet_address(value) or ""
+        elif address_type not in ("ex", "smtp"):
+            return None
+    if value.startswith("/"):
+        return x500.get(value) if x500 else None
+    return value if _is_plain_address(value) else None
+
+
+def _mapi_address(
+    value: str | None, x500: X500Map | None = None
+) -> tuple[str, str] | None:
+    """Return ``(name, address)`` for the value of a MAPI address property, or
+    ``None`` when it holds no address (an unknown X.500 DN, garbage).
+
+    The value is an address, possibly with Outlook's artefacts: quotes around
+    it, or the ``Name (addr)`` form, whose name is returned.
+    """
+    if not value:
+        return None
+    value = value.strip()
+    split = None if is_valid_addr_spec(value) else _split_outlook_display(value)
+    name, address = split or ("", value)
+    resolved = _resolve_address(address, x500)
+    return (name, resolved) if resolved else None
+
+
+def _one_off_address(entry_id: bytes | None, x500: X500Map | None = None):
+    """``(name, address)`` from a one-off EntryID (MS-OXCDATA 2.2.5.1), which
+    carries a display name, an address type and an address, or ``None``."""
+    if not entry_id or len(entry_id) < 24 or entry_id[4:20] != ONE_OFF_PROVIDER_UID:
+        return None
+    flags = struct.unpack_from("<H", entry_id, 22)[0]
+    encoding = "utf-16-le" if flags & ONE_OFF_UNICODE else "latin-1"
+    fields = entry_id[24:].decode(encoding, errors="replace").split("\x00")
+    if len(fields) < 3 or ascii_lower(fields[1]) not in ("smtp", "ex"):
+        return None
+    found = _mapi_address(fields[2], x500)
+    return (fields[0], found[1]) if found else None
+
+
+def _clean_name(name: str | None, address: str) -> str:
+    """A display name without Outlook's quotes and ``(addr)`` suffix, or
+    ``""`` when it only repeats the address."""
+    name = name or ""
     split = _split_outlook_display(name)
     if split:
         name = split[0]
-    return {"name": _unquote(name), "email": addr}
+    name = _unquote(name)
+    return "" if ascii_lower(name) == ascii_lower(address) else name
 
 
-def _resolve_smtp_address(item) -> str | None:
-    """Resolve an SMTP email address from a MAPI item (recipient or message).
+def _mailbox(name: str | None, address: str) -> EmailAddress:
+    """The JMAP mailbox for an address read from MAPI or the transport
+    headers, without the quotes Outlook puts around some."""
+    address = _unquote_address(address) or address
+    return {"name": _clean_name(name, address), "email": address}
+
+
+UNKNOWN_SENDER_MAILBOX: EmailAddress = {
+    "name": "Unknown Sender",
+    "email": UNKNOWN_SENDER,
+}
+
+
+def _resolve_smtp_address(
+    item, x500: X500Map | None = None, codepage=None
+) -> tuple[str, str] | None:
+    """Resolve ``(name, address)`` from the address properties of a recipient
+    row, then from its one-off EntryID, or ``None``.
 
     Handles Exchange "EX" address types by checking PR_SMTP_ADDRESS first.
     """
-    addr_type = get_mapi_property_string(item, PR_ADDRTYPE)
+    addr_type = get_mapi_property_string(item, PR_ADDRTYPE, codepage)
     # PR_ADDRTYPE is a MAPI address *kind* ("EX", "SMTP"), not an address.
     if addr_type and addr_type.upper() == "EX":  # pylint: disable=address-unicode-case
-        # Exchange address — try PR_SMTP_ADDRESS first
-        smtp = get_mapi_property_string(item, PR_SMTP_ADDRESS)
-        if smtp and "@" in smtp:
-            return smtp
-        # Fall back to PR_EMAIL_ADDRESS (may be X.500 DN, but try anyway)
-        email_addr = get_mapi_property_string(item, PR_EMAIL_ADDRESS)
-        if email_addr and "@" in email_addr:
-            return email_addr
-        return None
-
-    # SMTP or unknown — use PR_EMAIL_ADDRESS directly
-    email_addr = get_mapi_property_string(item, PR_EMAIL_ADDRESS)
-    if email_addr and "@" in email_addr:
-        return email_addr
-    # Also try PR_SMTP_ADDRESS as fallback
-    smtp = get_mapi_property_string(item, PR_SMTP_ADDRESS)
-    if smtp and "@" in smtp:
-        return smtp
-    return None
+        # Exchange address: PR_EMAIL_ADDRESS is usually an X.500 DN.
+        tags = (PR_SMTP_ADDRESS, PR_EMAIL_ADDRESS)
+    else:
+        tags = (PR_EMAIL_ADDRESS, PR_SMTP_ADDRESS)
+    for tag in tags:
+        found = _mapi_address(get_mapi_property_string(item, tag, codepage), x500)
+        if found:
+            return found
+    return _one_off_address(get_mapi_property_data(item, PR_ENTRYID), x500)
 
 
 def _safe_sender_name(message) -> str:
@@ -719,205 +912,103 @@ def _safe_sender_name(message) -> str:
         return ""
 
 
+def _mapi_mailbox(message, tags, name, x500, codepage) -> EmailAddress | None:
+    """The mailbox of the first address found in ``tags`` (two address
+    properties, then an EntryID), named ``name`` or the name stored with the
+    address."""
+    *address_tags, entry_id_tag = tags
+    for tag in address_tags:
+        found = _mapi_address(get_mapi_property_string(message, tag, codepage), x500)
+        if found:
+            break
+    else:
+        found = _one_off_address(get_mapi_property_data(message, entry_id_tag), x500)
+    if found is None:
+        return None
+    salvaged_name, address = found
+    return _mailbox(name or salvaged_name, address)
+
+
 def _extract_sender_from_mapi(
-    message,
-    store_email: str | None = None,
-    preferred_name: str | None = None,
-) -> EmailAddress | None:
-    """Extract sender address from MAPI properties on the message itself.
+    message, x500: X500Map | None = None, codepage=None
+) -> tuple[EmailAddress | None, EmailAddress | None]:
+    """``(from, sender)`` from the MAPI properties of the message.
 
-    Order of attempts (first hit wins):
-        1. PR_SENDER_SMTP_ADDRESS (direct, Exchange-resolved)
-        2. PR_SENDER_EMAIL_ADDRESS if it looks like SMTP
-        3. PR_SENT_REPRESENTING_SMTP_ADDRESS (shared mailboxes / delegation)
-        4. PR_SENT_REPRESENTING_EMAIL_ADDRESS if SMTP
-        5. PR_CREATOR_SMTP_ADDRESS / PR_LAST_MODIFIER_SMTP_ADDRESS — usually
-           the actual delegate's SMTP for shared-mailbox sent items
-        6. Parse sender_name as an email address
-        7. store_email (common for EX sent items where only the store owner
-           identifies the sender)
-
-    ``preferred_name`` overrides any name resolved here — used when an upstream
-    header (e.g. transport_headers' From) carried a valid display name but an
-    X.500 DN as the address, so the human-readable name is preserved while the
-    SMTP comes from MAPI.
+    From is the mailbox the message was sent on behalf of (PR_SENT_
+    REPRESENTING_*), Sender the one that sent it (PR_SENDER_*), kept only when
+    it differs (MS-OXCMAIL 2.1.3.1.3, 2.1.3.1.4). Each is read from its SMTP address,
+    then its address, then its one-off EntryID. ``sender_name`` and
+    PR_SENT_REPRESENTING_NAME are names only.
     """
-
-    def _build(
-        fallback_name: str | None,
-        smtp: str,
-        *,
-        sender_name_fallback: bool = True,
-    ) -> EmailAddress:
-        # ``sender_name`` is only a valid display-name fallback when the SMTP
-        # came from a *different* source (PR_SENDER_*, store_email…). When the
-        # SMTP was itself extracted from ``sender_name``, reusing it as a name
-        # produces a redundant ``"addr" <addr>``.
-        name = preferred_name or fallback_name
-        if not name and sender_name_fallback:
-            name = _safe_sender_name(message)
-        return _addr_tuple_to_dict(name or "", smtp)
-
-    # 1. Direct sender SMTP (most reliable when present)
-    smtp = get_mapi_property_string(message, PR_SENDER_SMTP_ADDRESS)
-    if smtp and "@" in smtp:
-        return _build(None, smtp)
-
-    # 2. Direct sender email — only trusted if it looks like SMTP (excludes
-    # Exchange X.500 DNs that lack '@')
-    email_addr = get_mapi_property_string(message, PR_SENDER_EMAIL_ADDRESS)
-    if email_addr and "@" in email_addr:
-        return _build(None, email_addr)
-
-    # 3. Sent-representing SMTP — shared mailboxes ("au nom de") often carry
-    # the resolvable SMTP only here while PR_SENDER_* holds the X.500 DN
-    sr_smtp = get_mapi_property_string(message, PR_SENT_REPRESENTING_SMTP_ADDRESS)
-    if sr_smtp and "@" in sr_smtp:
-        sr_name = get_mapi_property_string(message, PR_SENT_REPRESENTING_NAME)
-        return _build(sr_name, sr_smtp)
-
-    # 4. Sent-representing email as SMTP
-    sr_email = get_mapi_property_string(message, PR_SENT_REPRESENTING_EMAIL_ADDRESS)
-    if sr_email and "@" in sr_email:
-        sr_name = get_mapi_property_string(message, PR_SENT_REPRESENTING_NAME)
-        return _build(sr_name, sr_email)
-
-    # 5. Creator / last-modifier SMTP — last resort before heuristics. For
-    # delegate sends from shared mailboxes this is typically the only
-    # resolvable SMTP available (the shared mailbox's own SMTP lives only
-    # in the GAL, which a PST does not export).
-    for tag in (PR_CREATOR_SMTP_ADDRESS, PR_LAST_MODIFIER_SMTP_ADDRESS):
-        creator_smtp = get_mapi_property_string(message, tag)
-        if creator_smtp and "@" in creator_smtp:
-            return _build(None, creator_smtp)
-
-    # 6. Try to parse sender_name as an email address.
-    try:
-        if message.sender_name:
-            parsed_name, addr = parse_address(message.sender_name, lenient=True)
-            if addr and "@" in addr:
-                return _build(parsed_name, addr, sender_name_fallback=False)
-    except Exception:
-        logger.debug("Failed to parse sender_name as email address")
-
-    # 7. Fall back to message store owner email (common for EX sent items)
-    if store_email:
-        return _build(None, store_email)
-
-    return None
+    represented = _mapi_mailbox(
+        message,
+        (
+            PR_SENT_REPRESENTING_SMTP_ADDRESS,
+            PR_SENT_REPRESENTING_EMAIL_ADDRESS,
+            PR_SENT_REPRESENTING_ENTRYID,
+        ),
+        get_mapi_property_string(message, PR_SENT_REPRESENTING_NAME, codepage),
+        x500,
+        codepage,
+    )
+    sender = _mapi_mailbox(
+        message,
+        (PR_SENDER_SMTP_ADDRESS, PR_SENDER_EMAIL_ADDRESS, PR_SENDER_ENTRYID),
+        _safe_sender_name(message),
+        x500,
+        codepage,
+    )
+    if represented is None or sender is None:
+        return represented or sender, None
+    if ascii_lower(sender["email"]) != ascii_lower(represented["email"]):
+        return represented, sender
+    return {**represented, "name": represented["name"] or sender["name"]}, None
 
 
-def _extract_recipients_from_mapi(message) -> dict[str, list[EmailAddress]]:
+def _extract_recipients_from_mapi(
+    message, x500: X500Map | None = None, codepage=None
+) -> dict[str, list[EmailAddress]]:
     """Extract To/Cc/Bcc recipients from MAPI recipient table.
 
     Returns dict with ``to`` / ``cc`` / ``bcc`` keys mapping to lists of
     JMAP ``EmailAddress`` entries.
     """
     result = {"to": [], "cc": [], "bcc": []}
-
-    # MAPI recipient types
-    MAPI_TO = 1  # pylint: disable=invalid-name
-    MAPI_CC = 2  # pylint: disable=invalid-name
-    MAPI_BCC = 3  # pylint: disable=invalid-name
-
-    try:
-        num_recipients = int(message.number_of_recipients)
-    except (AttributeError, TypeError, ValueError, Exception):
-        return result
-
-    for i in range(num_recipients):
-        try:
-            recipient = message.get_recipient(i)
-        except Exception:
-            logger.debug("Failed to get recipient %d", i)
-            continue
-
-        # Get recipient type
+    for recipient in _recipient_rows(message):
         recip_type = get_mapi_property_integer(recipient, PR_RECIPIENT_TYPE)
         if recip_type is None:
-            recip_type = MAPI_TO  # Default to To
-
-        # Get display name
-        display_name = get_mapi_property_string(recipient, PR_DISPLAY_NAME) or ""
-
-        # Resolve email address (handles EX vs SMTP)
-        email_addr = _resolve_smtp_address(recipient)
-
-        if not email_addr:
-            # Try display name as email
-            if "@" in display_name:
-                email_addr = display_name
-            else:
-                continue  # Skip recipients without resolvable email
-
-        addr_dict = _addr_tuple_to_dict(display_name, email_addr)
-
-        if recip_type == MAPI_TO:
-            result["to"].append(addr_dict)
-        elif recip_type == MAPI_CC:
-            result["cc"].append(addr_dict)
-        elif recip_type == MAPI_BCC:
-            result["bcc"].append(addr_dict)
+            key = "to"
         else:
-            result["to"].append(addr_dict)
+            key = _RECIPIENT_KEYS.get(recip_type & RECIPIENT_TYPE_MASK)
+            if key is None:
+                continue
 
+        # Resolve email address (handles EX vs SMTP). A recipient without
+        # one is skipped: its display name is not an address.
+        found = _resolve_smtp_address(recipient, x500, codepage)
+        if found is None:
+            continue
+        salvaged_name, email_addr = found
+        display_name = get_mapi_property_string(recipient, PR_DISPLAY_NAME, codepage)
+        result[key].append(_mailbox(display_name or salvaged_name, email_addr))
     return result
 
 
-def _parse_display_recipients(
-    display_string: str | None,
-) -> list[EmailAddress]:
-    """Parse Outlook's semicolon-separated To/Cc/Bcc display string.
-
-    Returns a list of JMAP ``EmailAddress`` entries for tokens that
-    contain a usable email address. Name-only entries (no ``@``) are
-    dropped on purpose — a Correspondent without an email cannot be created
-    downstream, and silently inventing one would corrupt the address
-    book.
-    """
-    if not display_string:
+def _recipient_rows(message) -> list:
+    """The rows of a message's recipient table, one record set each."""
+    try:
+        table = message.recipients
+        count = table.number_of_recipients if table is not None else 0
+    except OSError:
+        logger.warning("Failed to read a PST recipient table")
         return []
-
-    addresses: list[EmailAddress] = []
-    for raw in display_string.split(";"):
-        token = raw.strip()
-        if not token:
-            continue
+    rows = []
+    for i in range(count):
         try:
-            name, addr = parse_address(token, lenient=True)
-        except Exception:
-            logger.debug("Failed to parse display recipient token")
-            continue
-        if addr and "@" in addr:
-            addresses.append(_addr_tuple_to_dict(name or "", addr))
-        elif "@" in token:
-            addresses.append(_addr_tuple_to_dict("", token))
-        else:
-            logger.debug("Dropping display recipient with no email")
-    return addresses
-
-
-def _extract_display_recipients_from_mapi(
-    message,
-) -> dict[str, list[EmailAddress]]:
-    """Fall back to PR_DISPLAY_TO/CC/BCC when the recipient table is empty.
-
-    Some PSTs exported from Exchange Online expose ``number_of_recipients=0``
-    even for messages that clearly went to recipients. The header-style
-    strings still carry whichever addresses Exchange formatted at compose
-    time, so they're our last source of truth before giving up.
-    """
-    return {
-        "to": _parse_display_recipients(
-            get_mapi_property_string(message, PR_DISPLAY_TO)
-        ),
-        "cc": _parse_display_recipients(
-            get_mapi_property_string(message, PR_DISPLAY_CC)
-        ),
-        "bcc": _parse_display_recipients(
-            get_mapi_property_string(message, PR_DISPLAY_BCC)
-        ),
-    }
+            rows.append(table.get_recipient(i))
+        except OSError:
+            logger.warning("Failed to read PST recipient %d", i)
+    return rows
 
 
 def sanitize_folder_name(name: str, max_length: int = 255) -> str:
@@ -958,30 +1049,22 @@ def _decode_html_bytes(raw_html: bytes) -> str:
     return raw_html.decode("utf-8", errors="replace")
 
 
-def _apply_recipient_fallback_chain(message, jmap_data: dict) -> None:
-    """Fill missing To/Cc/Bcc via MAPI recipient table, then PR_DISPLAY_TO/CC/BCC.
+def _apply_recipient_fallback_chain(
+    message, jmap_data: dict, x500: X500Map | None = None, codepage=None
+) -> None:
+    """Fill missing To/Cc/Bcc from the MAPI recipient table.
 
-    The recipient table is authoritative. Exchange Online exports often leave
-    it empty even on real messages — PR_DISPLAY_* carries the addresses that
-    Exchange formatted at compose time and is the last source of truth before
-    giving up. Common to both transport-headers and MAPI-only branches.
+    Common to both transport-headers and MAPI-only branches. PR_DISPLAY_TO,
+    CC and BCC are not read: they hold display names (MS-OXOMSG), and a
+    message with no recipient table imports without recipients.
     """
     if all(jmap_data.get(key) for key in ("to", "cc", "bcc")):
         return
 
-    recipients = _extract_recipients_from_mapi(message)
-    display_recipients = None
-
+    recipients = _extract_recipients_from_mapi(message, x500, codepage)
     for key in ("to", "cc", "bcc"):
-        if jmap_data.get(key):
-            continue
-        if recipients[key]:
+        if not jmap_data.get(key) and recipients[key]:
             jmap_data[key] = recipients[key]
-            continue
-        if display_recipients is None:
-            display_recipients = _extract_display_recipients_from_mapi(message)
-        if display_recipients[key]:
-            jmap_data[key] = display_recipients[key]
 
 
 def _sanitize_message_id(raw: str | None) -> str | None:
@@ -1106,10 +1189,44 @@ def _archive_date(value: datetime | None) -> datetime | None:
     return value if value.utcoffset().total_seconds() % 60 == 0 else utc
 
 
+def _rtf_body(message) -> bytes | None:
+    """The RTF body of a message, decompressed, or ``None``."""
+    try:
+        rtf = message.rtf_body
+    except OSError:
+        logger.warning("Failed to read the RTF body of a PST message")
+        return None
+    if not isinstance(rtf, bytes):
+        return None
+    return rtf.rstrip(b"\x00") or None
+
+
+def _header_mailboxes(values: list[str] | None, x500: X500Map | None) -> list:
+    """The mailboxes of an address header's values, each with an SMTP
+    address: one standing for an X.500 DN without a known SMTP address, a
+    Notes name, or a fax or X.400 address, is dropped."""
+    mailboxes = []
+    for value in values or []:
+        for name, address in parse_addresses(value):
+            resolved = _resolve_address(address, x500)
+            if resolved:
+                mailboxes.append(_mailbox(name, resolved))
+    return mailboxes
+
+
+def _set_senders_from_mapi(message, jmap_data: dict, x500, codepage) -> None:
+    """Set From, and Sender when it differs, from the MAPI properties."""
+    from_mailbox, sender = _extract_sender_from_mapi(message, x500, codepage)
+    if from_mailbox:
+        jmap_data["from"] = [from_mailbox]
+    if sender:
+        jmap_data["sender"] = [sender]
+
+
 def reconstruct_eml(
     message,
-    store_email: str | None = None,
     recipient_email: str | None = None,
+    x500: X500Map | None = None,
 ) -> bytes:  # pylint: disable=too-many-branches
     """Convert a pypff message to RFC 5322 bytes.
 
@@ -1117,13 +1234,15 @@ def reconstruct_eml(
     Otherwise, constructs headers from MAPI properties.
     Uses the ``jmap-email`` library's ``compose_email`` for MIME construction.
 
-    ``recipient_email`` is the import target mailbox; its domain is used to
-    synthesize ``unknown-sender@<domain>`` when no sender can be extracted,
-    so the message still composes (``compose_email`` rejects empty ``from``).
+    ``recipient_email`` is the import target mailbox; its domain goes into a
+    synthesized Message-ID. A message without a resolvable sender gets
+    :data:`UNKNOWN_SENDER` (``compose_email`` rejects an empty ``from``).
+    ``x500`` gives the SMTP address of the X.500 DNs of the PST.
     """
     # pylint: disable=too-many-locals,too-many-branches,too-many-statements
     jmap_data = {}
     extra_headers: list[dict[str, str]] = []
+    codepage = _message_codepage(message)
 
     # Try to get original transport headers for threading-critical fields
     transport_headers = None
@@ -1135,46 +1254,35 @@ def reconstruct_eml(
     if transport_headers:
         parsed_headers = message_from_string(transport_headers)
 
-        # From — Exchange rewrites internal/shared-mailbox senders as X.500
-        # DNs ("/O=EXCHANGELABS/.../CN=..."). Trust the header only if it
-        # parses to a real SMTP address; otherwise fall back to MAPI below,
-        # preserving the human-readable name from the header.
-        from_str = parsed_headers.get("From", "")
-        from_name_hint: str | None = None
-        if from_str:
-            name, addr = parse_address(from_str, lenient=True)
-            if addr and "@" in addr:
-                jmap_data["from"] = [_addr_tuple_to_dict(name, addr)]
-            else:
-                from_name_hint = name or None
+        # From: Exchange rewrites internal/shared-mailbox senders as X.500
+        # DNs ("/O=EXCHANGELABS/.../CN=..."), alone or IMCEA-encapsulated;
+        # without an SMTP address for it, MAPI is read. A field naming
+        # several mailboxes, or several From fields, has no single sender,
+        # and MAPI must not pick one.
+        from_values = parsed_headers.get_all("From") or []
+        from_mailboxes = [m for value in from_values for m in parse_addresses(value)]
+        if len(from_values) > 1 or len(from_mailboxes) > 1:
+            logger.warning("PST message has no single From address")
+            jmap_data["from"] = [UNKNOWN_SENDER_MAILBOX]
+        elif header_from := _header_mailboxes(from_values, x500):
+            jmap_data["from"] = header_from
+            sender_values = parsed_headers.get_all("Sender") or []
+            header_sender = _header_mailboxes(sender_values, x500)
+            if (
+                len(sender_values) == 1
+                and len(header_sender) == 1
+                and ascii_lower(header_sender[0]["email"])
+                != ascii_lower(header_from[0]["email"])
+            ):
+                jmap_data["sender"] = header_sender
+        else:
+            _set_senders_from_mapi(message, jmap_data, x500, codepage)
 
-        if "from" not in jmap_data:
-            sender_dict = _extract_sender_from_mapi(
-                message,
-                store_email=store_email,
-                preferred_name=from_name_hint,
-            )
-            if sender_dict:
-                jmap_data["from"] = [sender_dict]
-
-        # To / Cc / Bcc — header values are authoritative when present.
-        to_str = parsed_headers.get("To", "")
-        if to_str:
-            jmap_data["to"] = [
-                _addr_tuple_to_dict(n, a) for n, a in parse_addresses(to_str)
-            ]
-
-        cc_str = parsed_headers.get("Cc", "")
-        if cc_str:
-            jmap_data["cc"] = [
-                _addr_tuple_to_dict(n, a) for n, a in parse_addresses(cc_str)
-            ]
-
-        bcc_str = parsed_headers.get("Bcc", "")
-        if bcc_str:
-            jmap_data["bcc"] = [
-                _addr_tuple_to_dict(n, a) for n, a in parse_addresses(bcc_str)
-            ]
+        # To / Cc / Bcc: header values are authoritative when present.
+        for header, key in (("To", "to"), ("Cc", "cc"), ("Bcc", "bcc")):
+            mailboxes = _header_mailboxes(parsed_headers.get_all(header), x500)
+            if mailboxes:
+                jmap_data[key] = mailboxes
 
         # Subject
         subject = parsed_headers.get("Subject")
@@ -1208,16 +1316,10 @@ def reconstruct_eml(
             extra_headers.append({"name": "References", "value": references})
 
     else:
-        # Build from MAPI properties — sender
-        sender_dict = _extract_sender_from_mapi(message, store_email=store_email)
-        if sender_dict:
-            jmap_data["from"] = [sender_dict]
+        _set_senders_from_mapi(message, jmap_data, x500, codepage)
 
-    # Recipients fallback chain (MAPI recipient table → PR_DISPLAY_*).
-    # Exchange Online sometimes emits transport headers without To/Cc/Bcc
-    # lines, and PST exports often leave the recipient table empty even on
-    # real messages — this guarantees we capture every available source.
-    _apply_recipient_fallback_chain(message, jmap_data)
+    # Recipients the transport headers lack come from the MAPI recipient table.
+    _apply_recipient_fallback_chain(message, jmap_data, x500, codepage)
 
     # Subject — ensure set even if transport_headers didn't include it
     if "subject" not in jmap_data:
@@ -1267,20 +1369,11 @@ def reconstruct_eml(
             logger.warning("PST message has no resolvable Date; falling back to epoch")
             jmap_data["sentAt"] = "1970-01-01T00:00:00+00:00"
 
-    # No sender resolvable: synthesize one using the recipient's domain so
-    # compose_email accepts the message. inbound_create.py keeps this value
-    # as-is (it only substitutes when the email is empty).
+    # No sender resolvable: compose_email needs a From, and an address in a
+    # real domain would make up a sender.
     if "from" not in jmap_data:
-        fallback_domain = recipient_email and address_domain(recipient_email)
-        fallback_email = (
-            f"unknown-sender@{fallback_domain}"
-            if fallback_domain
-            else "unknown-sender@localhost"
-        )
-        logger.warning(
-            "PST message has no resolvable sender; using synthesized sender address"
-        )
-        jmap_data["from"] = [{"name": "Unknown Sender", "email": fallback_email}]
+        logger.warning("PST message has no resolvable sender")
+        jmap_data["from"] = [UNKNOWN_SENDER_MAILBOX]
 
     # Body parts
     try:
@@ -1290,7 +1383,7 @@ def reconstruct_eml(
                 raw_text = raw_text.decode("utf-8", errors="replace")
             jmap_data["textBody"] = [{"content": raw_text}]
     except Exception:
-        logger.debug("Failed to read plain_text_body")
+        logger.warning("Failed to read the text body of a PST message")
     try:
         raw_html = message.html_body
         if raw_html:
@@ -1300,7 +1393,12 @@ def reconstruct_eml(
                 html_str = _decode_html_bytes(raw_html)
             jmap_data["htmlBody"] = [{"content": html_str}]
     except Exception:
-        logger.debug("Failed to read html_body")
+        logger.warning("Failed to read the HTML body of a PST message")
+
+    # A body stored only as RTF is kept as an attachment: the app shows no RTF.
+    rtf_body = None
+    if "textBody" not in jmap_data and "htmlBody" not in jmap_data:
+        rtf_body = _rtf_body(message)
 
     # Ensure at least an empty text body
     if "textBody" not in jmap_data and "htmlBody" not in jmap_data:
@@ -1313,6 +1411,21 @@ def reconstruct_eml(
     # hold a multi-GB attachment that OOMs the worker before ``deliver`` — which
     # would reject the oversized message anyway — ever gets to check the size.
     attachment_budget = settings.MAX_INCOMING_EMAIL_SIZE
+    if rtf_body:
+        if len(rtf_body) > attachment_budget:
+            raise OversizedAttachmentError(
+                f"RTF body of {len(rtf_body)} bytes exceeds the per-message "
+                f"budget ({attachment_budget} bytes)"
+            )
+        attachment_budget -= len(rtf_body)
+        attachments.append(
+            {
+                "content": base64.b64encode(rtf_body).decode("ascii"),
+                "type": "application/rtf",
+                "name": RTF_BODY_FILENAME,
+                "disposition": "attachment",
+            }
+        )
     try:
         num_attachments = message.number_of_attachments
         for i in range(num_attachments):
@@ -1342,9 +1455,13 @@ def reconstruct_eml(
 
                 # Filename from MAPI properties
                 filename = (
-                    get_mapi_property_string(attachment, PR_ATTACH_LONG_FILENAME)
-                    or get_mapi_property_string(attachment, PR_ATTACH_FILENAME)
-                    or get_mapi_property_string(attachment, PR_DISPLAY_NAME)
+                    get_mapi_property_string(
+                        attachment, PR_ATTACH_LONG_FILENAME, codepage
+                    )
+                    or get_mapi_property_string(
+                        attachment, PR_ATTACH_FILENAME, codepage
+                    )
+                    or get_mapi_property_string(attachment, PR_DISPLAY_NAME, codepage)
                     or f"attachment_{i}"
                 )
 
@@ -1386,11 +1503,11 @@ def reconstruct_eml(
             except OversizedAttachmentError:
                 raise
             except Exception:
-                logger.debug("Failed to process attachment %d", i)
+                logger.warning("Failed to read attachment %d of a PST message", i)
     except OversizedAttachmentError:
         raise
     except Exception:
-        logger.debug("Failed to read attachments")
+        logger.warning("Failed to read the attachment list of a PST message")
 
     if attachments:
         jmap_data["attachments"] = attachments
@@ -1454,6 +1571,10 @@ def count_pst_messages(pst_file, special_folder_map: dict | None = None) -> int:
             logger.debug("Failed to iterate sub_folders for counting")
 
     try:
+        count += start_folder.number_of_sub_messages
+    except Exception:
+        logger.debug("Failed to count sub_messages in folder")
+    try:
         for i in range(start_folder.number_of_sub_folders):
             _count_folder(start_folder.get_sub_folder(i))
     except Exception:
@@ -1466,6 +1587,7 @@ def _collect_pst_plan(
     pst_file,
     special_folder_map: dict,
     on_progress: Callable[[], None] | None = None,
+    x500: X500Map | None = None,
 ) -> list[tuple]:
     """Collect + chronologically sort every email message's locator in a PST.
 
@@ -1475,7 +1597,8 @@ def _collect_pst_plan(
     :func:`_reconstruct_plan_item` so only one message is ever held in memory.
     ``len()`` of the result is the authoritative message total. ``on_progress``
     is invoked periodically so the runner can beat its heartbeat through this
-    (potentially long) traversal.
+    (potentially long) traversal. ``x500``, when given, gets the X.500 DN and
+    SMTP pairs of every message.
     """
     start_folder = _find_ipm_subtree(pst_file)
 
@@ -1490,27 +1613,30 @@ def _collect_pst_plan(
     # Keep folder references alive to prevent GC from releasing pypff resources
     _folder_refs = []
 
-    def _collect_folder(folder, folder_type, folder_path, depth=0):
-        if depth > MAX_FOLDER_DEPTH:
-            logger.warning("Maximum folder depth exceeded in PST file")
-            return
-        if not _is_email_folder(folder):
-            return
+    def _collect_messages(folder, folder_type, folder_path):
         _folder_refs.append(folder)
-
-        ft = _get_folder_type(folder, merged_map)
-        if ft != FOLDER_TYPE_NORMAL:
-            folder_type = ft
-
         try:
             for i in range(folder.number_of_sub_messages):
                 if on_progress:
                     on_progress()
                 try:
                     message = folder.get_sub_message(i)
+                    # libpff gives a bare item for a type it does not know.
+                    if isinstance(message, pypff.item) and not isinstance(
+                        message, pypff.message
+                    ):
+                        logger.warning("Skipping a PST item that is not a message")
+                        continue
                     flags = _get_message_flags(message)
                     flag_status = _get_flag_status(message)
                     timestamp = _get_message_timestamp(message)
+                    if x500 is not None:
+                        try:
+                            x500.add_message(message)
+                        except Exception:
+                            logger.warning(
+                                "Failed to read the addresses of a PST message"
+                            )
                     collected.append(
                         (
                             timestamp,
@@ -1523,9 +1649,7 @@ def _collect_pst_plan(
                         )
                     )
                 except Exception:
-                    logger.debug(
-                        "Failed to read message %d in folder %s", i, folder_path
-                    )
+                    logger.warning("Failed to read PST message %d of a folder", i)
         except ImportCancelled:
             # ``on_progress`` is the runner's beat(): a cancel raised there
             # must unwind the whole pre-scan, not be swallowed as a corrupt
@@ -1533,7 +1657,20 @@ def _collect_pst_plan(
             # the run lock) for the rest of the archive.
             raise
         except Exception:
-            logger.debug("Failed to iterate sub_messages in folder %s", folder_path)
+            logger.warning("Failed to read the message list of a PST folder")
+
+    def _collect_folder(folder, folder_type, folder_path, depth=0):
+        if depth > MAX_FOLDER_DEPTH:
+            logger.warning("Maximum folder depth exceeded in PST file")
+            return
+        if not _is_email_folder(folder):
+            return
+
+        ft = _get_folder_type(folder, merged_map)
+        if ft != FOLDER_TYPE_NORMAL:
+            folder_type = ft
+
+        _collect_messages(folder, folder_type, folder_path)
 
         # Children inherit the parent's folder_type (so they keep the special
         # treatment, e.g. is_import_sender for Sent subfolders) and build
@@ -1556,8 +1693,10 @@ def _collect_pst_plan(
         except ImportCancelled:
             raise
         except Exception:
-            logger.debug("Failed to iterate sub_folders in folder %s", folder_path)
+            logger.warning("Failed to read the subfolders of a PST folder")
 
+    # Messages at the top of the store, outside any folder of it.
+    _collect_messages(start_folder, FOLDER_TYPE_NORMAL, "")
     try:
         for i in range(start_folder.number_of_sub_folders):
             subfolder = start_folder.get_sub_folder(i)
@@ -1580,7 +1719,7 @@ def _collect_pst_plan(
     except ImportCancelled:
         raise
     except Exception:
-        logger.debug("Failed to iterate root sub_folders")
+        logger.warning("Failed to read the top folders of a PST")
 
     # Sort by timestamp (oldest first), None timestamps go last, then drop the
     # sort key — the caller only needs the locator + metadata.
@@ -1590,16 +1729,17 @@ def _collect_pst_plan(
 
 def _reconstruct_plan_item(
     item,
-    store_email: str | None = None,
     recipient_email: str | None = None,
     *,
     reasons: dict[str, int] | None = None,
+    x500: X500Map | None = None,
 ) -> tuple[str, str, int, int | None, bytes | None]:
     """Reconstruct one plan item into ``(folder_type, folder_path, flags,
     flag_status, eml_bytes)``. ``eml_bytes`` is ``None`` when the message cannot
     be read from libpff or reconstruction raised — the caller counts those as
     failures rather than silently dropping them. When ``reasons`` is passed,
-    each failure bumps its category (same out-param contract as ``deliver``)."""
+    each failure bumps its category (same out-param contract as ``deliver``).
+    ``x500`` is passed to :func:`reconstruct_eml`."""
     folder_ref, msg_idx, folder_type, folder_path, flags, flag_status = item
     try:
         message = folder_ref.get_sub_message(msg_idx)
@@ -1608,9 +1748,7 @@ def _reconstruct_plan_item(
         bump_reason(reasons, FAILURE_UNPARSEABLE)
         return folder_type, folder_path, flags, flag_status, None
     try:
-        eml_bytes = reconstruct_eml(
-            message, store_email=store_email, recipient_email=recipient_email
-        )
+        eml_bytes = reconstruct_eml(message, recipient_email=recipient_email, x500=x500)
     except OversizedAttachmentError as exc:
         # An expected import outcome (the archive holds a message we refuse to
         # deliver), not a bug: count it as a failure without the Sentry-visible
@@ -1646,14 +1784,14 @@ def _reconstruct_plan_item(
 def walk_pst_messages(
     pst_file,
     special_folder_map: dict,
-    store_email: str | None = None,
     recipient_email: str | None = None,
 ) -> Generator[tuple[str, str, int, int | None, bytes | None], None, None]:
     """Walk all email messages in a PST, chronologically, yielding reconstructed
     EML one at a time. Thin composition of :func:`_collect_pst_plan` (metadata +
     sort) and :func:`_reconstruct_plan_item` (per-message reconstruction)."""
-    for item in _collect_pst_plan(pst_file, special_folder_map):
-        yield _reconstruct_plan_item(item, store_email, recipient_email)
+    x500 = X500Map()
+    for item in _collect_pst_plan(pst_file, special_folder_map, x500=x500):
+        yield _reconstruct_plan_item(item, recipient_email, x500=x500)
 
 
 def _pst_labels_flags(folder_type, folder_path, message_flags, flag_status):
@@ -1711,22 +1849,22 @@ def run_pst(channel, state) -> tuple[int, int, int]:
         try:
             assert_pst_readable(pst)
             special_folder_map = build_special_folder_map(pst)
-            store_email = get_store_owner_email(pst)
             # Building the plan is the long pre-scan: beat through it so a live
             # run keeps renewing its lock. len(plan) is the authoritative total,
             # so the progress bar reaches 100% (unlike a separate count that
             # over-counted unreadable messages).
+            x500 = X500Map()
             plan = _collect_pst_plan(
-                pst, special_folder_map, on_progress=lambda: beat(channel)
+                pst, special_folder_map, on_progress=lambda: beat(channel), x500=x500
             )
 
             def deliver_item(item, reasons):
                 folder_type, folder_path, message_flags, flag_status, eml_bytes = (
                     _reconstruct_plan_item(
                         item,
-                        store_email=store_email,
                         recipient_email=str(recipient),
                         reasons=reasons,
+                        x500=x500,
                     )
                 )
                 if eml_bytes is None:

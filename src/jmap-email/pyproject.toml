@@ -1,11 +1,11 @@
 [project]
 name = "jmap-email"
-version = "0.3.1"
-description = "A strict-JMAP RFC 8621 Email object library for Python 3.14+ with lenient RFC 5322 / MIME parsing and strict-by-design composition. One runtime dependency: idna (UTS 46 domain encoding)."
+version = "0.4.0"
+description = "A strict-JMAP RFC 8621 Email object library for Python 3.14+ with tolerant MIME parsing, strict address parsing and strict-by-design composition. One runtime dependency: idna (UTS 46 domain encoding)."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "ANCT", email = "contact@suite.anct.gouv.fr" }]
-requires-python = ">=3.14.6,<4.0"
+requires-python = ">=3.14.10,<4.0"
 keywords = ["jmap", "rfc5322", "rfc8621", "email", "mime", "parser", "composer"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -86,6 +86,16 @@ addopts = [
 markers = [
     "fuzz: marks tests as fuzz tests (run with: pytest -m fuzz)",
 ]
+
+# 100% line and branch coverage, enforced by ``make test-jmap-email``
+# (``--cov-fail-under=100``). No pragmas: unreachable code is removed.
+[tool.coverage.run]
+source = ["jmap_email"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
 
 [tool.ruff]
 # Pin py313 even though the runtime floor is higher. Targeting py313
