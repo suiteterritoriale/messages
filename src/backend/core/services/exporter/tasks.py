@@ -535,7 +535,8 @@ def _strip_stale_headers(raw_content: bytes) -> bytes:
     # it), and would otherwise become a fold of the headers we prepend.
     dropping = True
     for line in LINE_PATTERN.findall(raw_content[:header_end]):
-        if line[:1] in (b" ", b"\t"):
+        # The parser reads a lone CR as a space (``read_header_section``).
+        if line[:1] in (b" ", b"\t", b"\r"):
             # Folded continuation line: belongs to the header above it.
             if dropping:
                 continue

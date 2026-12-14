@@ -27,7 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `parse_address(value, lenient=True)` is removed. It
   handed back input it could not parse as an address.
 - **Breaking:** `parse_address` accepts exactly one mailbox. A list, or
-  a group, gives `("", "")`.
+  a group, gives `("", "")`. It takes `options=`, for
+  `max_address_list_bytes`.
+- **Breaking:** `is_valid_addr_spec` refuses an address holding `=?` or
+  `?=`, which the parser already left out of every address field (RFC
+  2047 §5). `compose_email` wrote a sender its own reader then dropped.
+- `max_address_list_bytes` counts bytes, as `max_header_value_bytes` does.
+  It counted characters, up to four times as many bytes.
 - `;` separates entries outside a group, the way most readers and
   filters split broken `a@x.com; b@y.com` lists. A group whose name is
   not a phrase gives no mailbox.
@@ -80,7 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     with no header section is text, even when its first line reads like a
     field.
   - `max_mime_nesting_depth` defaults to 31 (was 100), the deepest rspamd
-    splits.
+    splits. The parts of a multipart at that depth are kept.
+  - `max_mime_parts` counts the message itself when splitting, as the
+    walks that report the parts count it.
   - The delimiter lines are found once for the whole body, so the 0.3.0
     workaround for the stdlib's cost per nesting level (`_FastSubFile`) is
     gone.
@@ -129,9 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `single_from_address(email)`: the author when the message has exactly
-  one `From` field holding one mailbox, else `None`. Use it, not the
-  first `from` entry, wherever the author is an identity (RFC 9989
+- `single_from_address(email, options=)`: the author when the message has
+  exactly one `From` field holding one mailbox, else `None`. Use it, not
+  the first `from` entry, wherever the author is an identity (RFC 9989
   §11.5).
 - `repeated_once_only_headers(email)`: the RFC 5322 §3.6 fields
   (From, Sender, Reply-To, To, Cc, Bcc, Message-ID, In-Reply-To,
@@ -145,13 +153,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not a field. It is skipped, as rspamd skips it, and the defect is for
   information only.
 - `ConflictingAttachmentExtensionDefect`: a part's names (`filename`,
-  `filename*`, `name`) end in different extensions.
+  `filename*`, `name`) end in different extensions. Every one is read,
+  from each `Content-Disposition` field, and compared decoded:
+  Thunderbird's `name="=?UTF-8?…?="` with the same name in `filename*`
+  agree.
 - `InvalidBoundaryDefect`: a `boundary` that is not 1 to 70 RFC 2046
   characters, the last not a space.
 - `ConflictingContentTypeDefect`, `ConflictingTransferEncodingDefect` and
   `ConflictingBoundaryParameterDefect`: a repeated `Content-Type`,
   `Content-Transfer-Encoding` or `boundary` whose values differ, next to
-  the `Duplicate...` defect that a repeat of one value also gives.
+  the `Duplicate...` defect that a repeat of one value also gives. A
+  charset is compared without case; the values of a repeated parameter
+  keep their order. `boundary=a boundary=b` is two boundaries, as rspamd
+  reads it.
 - `NulInHeaderDefect`: a NUL in a MIME header, or in a part header line
   skipped as not a field.
 - `InvalidMultipartContentTransferEncodingDefect`, the stdlib's name: a

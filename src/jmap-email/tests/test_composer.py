@@ -3271,6 +3271,24 @@ class TestHistoricalCVERegressions:
         inner ``@`` data, and the domain is unambiguous."""
         assert is_valid_addr_spec('"a@b.co"@evil.co') is True
 
+    @pytest.mark.parametrize(
+        "addr", ["person?=@example.com", "a=?b@example.com", '"=?x?="@example.com']
+    )
+    def test_encoded_word_residue_is_not_an_addr_spec(self, addr):
+        """The parser drops these (RFC 2047 §5), so composing one would
+        send a message whose sender its own reader cannot see."""
+        assert is_valid_addr_spec(addr) is False
+        with pytest.raises(InvalidAddressError):
+            compose_email(
+                {
+                    "from": [{"name": None, "email": addr}],
+                    "to": [{"name": None, "email": "c@d.co"}],
+                    "subject": "s",
+                    "sentAt": "2026-06-08T12:00:00+00:00",
+                    "textBody": [{"partId": "1", "type": "text/plain", "content": "x"}],
+                }
+            )
+
     def test_cve_2023_36632_nested_comments_do_not_recurse(self):
         """A crafted argument drove parseaddr into RecursionError; we
         catch and degrade rather than let it escape."""
@@ -3920,7 +3938,8 @@ class TestAddrSpecRejectsRfc5322Specials:
         [
             pytest.param("plain@example.com", id="plain"),
             pytest.param("a.b+tag@sub.example.co.uk", id="dots-and-plus"),
-            pytest.param("!#$%&'*+-/=?^_`{|}~@example.com", id="all-atext"),
+            # "=?" and "?=" are left out: an encoded-word is refused.
+            pytest.param("!#$%&'*+-/=^?_`{|}~@example.com", id="all-atext"),
             pytest.param("a@localhost", id="no-dot-domain"),
             pytest.param("a@b-c.example", id="hyphen-domain"),
             pytest.param("josé@exemplé.fr", id="rfc6531"),

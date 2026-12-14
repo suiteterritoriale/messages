@@ -142,7 +142,8 @@ and this project adheres to
 - The PST import keeps a body stored only as RTF as a `message.rtf`
   attachment, imports the messages stored at the top of the archive, skips
   the items libpff does not read as messages, and logs a warning for each
-  folder, message or attachment it cannot read
+  folder, message or attachment it cannot read. A PST import the upgrade
+  interrupts starts again from its first message: the plan changed
 - Use the container IP as Host in the backend healthcheck
 - The published `mta-in-py` image is now the distroless build
   (`runtime-distroless-prod`): no shell, and no `EXEC_CMD` / `EXEC_CMD_ONLY`
@@ -248,7 +249,12 @@ and this project adheres to
   Outlook's display strings: a name holding an "@" became an address, and
   one that was not a valid address, such as `Houston Outage Report@ENRON`,
   failed the message. The sender no longer falls back to its display name
-  or to the archive's name
+  or to the archive's name. A From header naming a mailbox next to other
+  entries (`victim@bank.example, <attacker@x`) gives the unknown sender, as
+  in the MBOX and EML imports
+- The PST import decompresses RTF bodies itself: libpff allocated the size
+  the archive claims before reading it, and could return memory it never
+  wrote. A body larger than `MAX_INCOMING_EMAIL_SIZE` fails the message
 - Never show a contact name holding an "@", in the app or in push
   notifications: the address is shown instead. Threads updated from now on
   store that address in `sender_names` in place of the name
@@ -281,8 +287,12 @@ and this project adheres to
 - Refuse inbound and submitted mail with a NUL in a MIME header, or an
   attachment named with two different extensions (`filename="a.pdf"` and
   `filename*=''a.exe`): readers end a value at a NUL or drop it, and rspamd
-  may check one name while the user saves the other.
+  may check one name while the user saves the other. The names are compared
+  decoded, so Thunderbird's RFC 2047 `name` and RFC 2231 `filename*` agree.
   pymta answers `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
+- Refuse a submitted message with white space before a header's colon
+  (`From : x`): dkimpy, which signs it, refuses the field, or skips
+  `From : x` as an mbox line and signs the message without its From
 - Refuse inbound and submitted mail whose multipart boundary holds an
   encoded word, which RFC 2047 §5 forbids and rspamd decodes otherwise than
   the app when damaged, or is split into RFC 2231 pieces (`boundary*0`,
@@ -293,7 +303,8 @@ and this project adheres to
   come from `postmark` only. Inbound mail keeps a sender's `X-StMsg-*`
   headers, which now have no effect. The widget's Referer moves to
   `postmark`: `reparse_messages --apply` moves it there for messages
-  received from the widget before the upgrade
+  received from the widget before the upgrade. Run it once the inbound
+  queue holds no message queued before the upgrade, or run it again
 - Read headers written with white space before the colon (`Subject : x`,
   RFC 822 syntax). The app ended the headers there, and dropped `From :x`;
   a forged `Return-Path :` is now stripped like a `Return-Path:`

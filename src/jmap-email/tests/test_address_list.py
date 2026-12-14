@@ -795,7 +795,10 @@ class TestEmailAddressParsing:
     def test_parse_address_has_no_lenient_mode(self):
         """No mode hands the input back as an address: the caller already
         has it, and an address it did not parse is a guess."""
-        assert list(inspect.signature(parse_address).parameters) == ["address_str"]
+        assert list(inspect.signature(parse_address).parameters) == [
+            "address_str",
+            "options",
+        ]
 
     def test_parse_multiple_addresses(self):
         """Test parsing multiple email addresses."""
@@ -924,16 +927,17 @@ class TestEmailAddressParsing:
     def test_group_syntax_detection_is_linear_not_quadratic(self):
         """Regression (ReDoS): the group-syntax detection used an unanchored
         greedy ``[^@:,]*:`` prefix that ``.search()`` re-scanned from every
-        offset — O(n^2) — on a long run with a trailing ``;`` but no matching
-        ``:``. Reachable from the public inbound widget via ``parse_address``
-        (no length cap): 100 KB took ~30 s before the anchor fix. Assert both
-        entry points stay well under a second, and a colon-in-the-middle
-        variant (which defeats a naive ``":" in s`` guard) too.
+        offset, O(n^2), on a long run with a trailing ``;`` but no matching
+        ``:``: 100 KB took ~30 s before the anchor fix. Assert both entry
+        points stay well under a second, and a colon-in-the-middle variant
+        (which defeats a naive ``":" in s`` guard) too. The inputs fit
+        under ``max_address_list_bytes``, so the final ``;`` is read.
         """
-        for hostile in ("a" * 100_000 + ";", "a" * 50_000 + ":" + "b" * 50_000 + ";"):
+        for hostile in ("a" * 99_998 + ";", "a" * 49_997 + ":" + "b" * 50_000 + ";"):
+            assert len(hostile) < 100_000
             start = time.perf_counter()
-            parse_address(hostile)  # widget path (uncapped)
-            parse_addresses(hostile)  # header path
+            parse_address(hostile)
+            parse_addresses(hostile)
             elapsed = time.perf_counter() - start
             assert elapsed < 1.0, f"group-syntax parse took {elapsed:.1f}s (ReDoS?)"
 

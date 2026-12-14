@@ -161,7 +161,12 @@ Each pypff message is converted to RFC 5322 format by `reconstruct_eml()`:
    `delivery_time` / `client_submit_time`
 3. **Body**: Plain text and/or HTML body. A message whose body Outlook stored
    only as RTF gets an empty text body and the RTF as a `message.rtf`
-   attachment (`application/rtf`).
+   attachment (`application/rtf`). The importer decompresses
+   `PR_RTF_COMPRESSED` itself (MS-OXRTFCP), not with libpff's `rtf_body`,
+   which allocates the size the header claims before reading. A claimed size
+   over `MAX_INCOMING_EMAIL_SIZE` fails the message; a corrupt body (CRC,
+   sizes, end marker) is logged and left out, as libpff refuses it.
+   Uncompressed bodies, which libpff refuses, are kept.
 4. **Attachments**: Filenames from `PR_ATTACH_LONG_FILENAME` / `PR_ATTACH_FILENAME`
    MAPI properties, with MIME type from `PR_ATTACH_MIME_TAG`
 
@@ -182,7 +187,10 @@ MS-OXCMAIL 2.1.3.1.3 and 2.1.3.1.4:
   sent-representing address.
 
 With a From in the transport headers, a single `Sender` header naming another
-mailbox is kept.
+mailbox is kept. A From header repeated, or naming a mailbox next to other
+entries (a list, a group, `victim@bank.example, <attacker@x`), gives
+`unknown@sender.invalid`, as the MBOX and EML imports read it; such a Sender
+header is left out.
 
 `PR_CREATOR_SMTP_ADDRESS` and `PR_LAST_MODIFIER_SMTP_ADDRESS` are not read:
 the last modifier can be the mailbox owner. A message with no From gets
@@ -200,7 +208,10 @@ IMCEA address (`IMCEAEX-_o=Org_ou=..._cn=jdoe@domain`, MS-OXCMAIL 2.1.3.1.8):
   an SMTP address: `PR_SENDER_*`, `PR_SENT_REPRESENTING_*`, `PR_RECEIVED_BY_*`
   and `PR_RCVD_REPRESENTING_*` pairs, and EX rows of the recipient tables. A DN
   paired with two different addresses is not recorded.
-- A DN, alone or in an `IMCEAEX` address, takes its recorded SMTP address.
+- A DN, alone in a MAPI property or in an `IMCEAEX` address, takes its
+  recorded SMTP address. In a transport header a bare DN is no address and is
+  dropped. A value starting with `/` and holding an `@` that is no recorded DN
+  is an SMTP address (RFC 2156 X.400, `/G=Jean/S=Dupont/@gw.example`).
 - An `IMCEASMTP` address is unwrapped. An `IMCEANOTES` address gives the
   internet address Lotus Notes wrote with its own domain appended
   (`Jim <jim@example.com>@ENRON`); a Notes name (`Jim Smith/Corp/Enron@ENRON`)
@@ -209,9 +220,16 @@ IMCEA address (`IMCEAEX-_o=Org_ou=..._cn=jdoe@domain`, MS-OXCMAIL 2.1.3.1.8):
   one falls back to MAPI.
 
 **ANSI PSTs.** libpff reads 8-bit MAPI strings in the codepage of the whole
-file (Windows-1252). Display names, address properties and attachment
-filenames are read in the message's `PR_MESSAGE_CODEPAGE` instead, as libpff
-does for the subject and bodies.
+file (Windows-1252). Display names, address properties (the DN and SMTP pairs
+recorded while building the plan too) and attachment filenames are read in the
+message's `PR_MESSAGE_CODEPAGE` instead, as libpff does for the subject and
+bodies.
+
+**Resume.** A run resumes at a position in the plan, saved with
+`PST_PLAN_VERSION`. A position saved under another version, by a run the
+deploy of a new plan interrupted, is dropped: the import starts again from
+the first message, and those delivered already are found by their
+Message-ID.
 
 ### Flag and Label Mapping
 

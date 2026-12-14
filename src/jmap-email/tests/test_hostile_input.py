@@ -155,6 +155,35 @@ def test_parsing_ends_with_a_message_or_none(name):
     assert parsed is None or isinstance(parsed, dict), type(parsed)
 
 
+def test_a_subject_of_spaces_is_read_in_linear_time():
+    """A run of spaces with no line break was rescanned from each space:
+    about 30 s for one just under ``max_header_value_bytes``."""
+    raw = b"From: a@example.com\r\nSubject: a" + b" " * 100_000 + b"b\r\n\r\nx\r\n"
+    start = time.perf_counter()
+    parsed = parse_email(raw)
+    assert time.perf_counter() - start < 1.0
+    assert parsed is not None
+    assert parsed["subject"] == "a" + " " * 100_000 + "b"
+
+
+@pytest.mark.parametrize(
+    ("value", "subject"),
+    [
+        ("a  b", "a  b"),
+        ("a \t b", "a b"),
+        ("a\r\n b", "a b"),
+        ("a     b", "a b"),
+        ("a \u0085\x0b\x0c c", "a c"),
+    ],
+)
+def test_a_run_of_white_space_with_a_break_is_one_space(value, subject):
+    parsed = parse_email(
+        f"From: a@example.com\r\nSubject: {value}\r\n\r\nx\r\n".encode()
+    )
+    assert parsed is not None
+    assert parsed["subject"] == subject
+
+
 def test_the_deadline_interrupts_a_parse_that_does_not_end(monkeypatch):
     """The guard above, checked against a loop in place of the parser."""
     monkeypatch.setitem(PAYLOADS, "endless", b"x")

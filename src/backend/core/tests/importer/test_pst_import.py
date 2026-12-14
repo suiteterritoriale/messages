@@ -7,7 +7,10 @@ import email
 import email.policy
 import email.utils
 import logging
+import struct
+import zlib
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pypff
@@ -42,6 +45,7 @@ from core.services.importer.pst import (
     PR_RECEIVED_BY_EMAIL_ADDRESS,
     PR_RECEIVED_BY_SMTP_ADDRESS,
     PR_RECIPIENT_TYPE,
+    PR_RTF_COMPRESSED,
     PR_SENDER_ADDRTYPE,
     PR_SENDER_EMAIL_ADDRESS,
     PR_SENDER_ENTRYID,
@@ -60,6 +64,7 @@ from core.services.importer.pst import (
     _collect_pst_plan,
     _decapsulate,
     _decode_html_bytes,
+    _decompress_rtf,
     _extract_recipients_from_mapi,
     _extract_sender_from_mapi,
     _get_message_timestamp,
@@ -69,6 +74,7 @@ from core.services.importer.pst import (
     assert_pst_readable,
     count_pst_messages,
     get_mapi_property,
+    get_mapi_property_data,
     reconstruct_eml,
     sanitize_folder_name,
     walk_pst_messages,
@@ -136,6 +142,48 @@ def _make_mapi_entry(entry_type, data=None, data_as_string=None, data_as_integer
     else:
         entry.data_as_integer = Mock(side_effect=Exception("no integer"))
     return entry
+
+
+def _lzfu(tokens, raw_size=None, crc=None, end=True, cut=0):
+    """A compressed RTF body (MS-OXRTFCP). ``tokens`` are literal bytes and
+    ``(offset, length)`` references into the dictionary; ``cut`` bytes are
+    dropped from the end of the stream before its CRC is taken."""
+    flat = []
+    for token in tokens:
+        if isinstance(token, bytes):
+            flat.extend(token[i : i + 1] for i in range(len(token)))
+        else:
+            flat.append(token)
+    size = sum(len(t) if isinstance(t, bytes) else t[1] for t in flat)
+    if end:
+        flat.append(((207 + size) % 4096, 2))
+    stream = b""
+    for i in range(0, len(flat), 8):
+        chunk = flat[i : i + 8]
+        control = sum(1 << j for j, t in enumerate(chunk) if isinstance(t, tuple))
+        stream += bytes([control])
+        for token in chunk:
+            if isinstance(token, bytes):
+                stream += token
+            else:
+                stream += struct.pack(">H", token[0] << 4 | (token[1] - 2))
+    stream = stream[: len(stream) - cut]
+    if crc is None:
+        crc = zlib.crc32(stream, 0xFFFFFFFF) ^ 0xFFFFFFFF
+    header = struct.pack(
+        "<4I",
+        len(stream) + 12,
+        size if raw_size is None else raw_size,
+        0x75465A4C,
+        crc,
+    )
+    return header + stream
+
+
+def _mela(rtf):
+    """An uncompressed RTF body, with RAWSIZE as the writer of sample.pst
+    sets it."""
+    return struct.pack("<4I", len(rtf) + 12, len(rtf) + 12, 0x414C454D, 0) + rtf
 
 
 def _one_off(name, address_type, address, unicode=True):
@@ -1022,6 +1070,11 @@ class TestReconstructEml:
             "From: a@example.org, b@example.net\r\n",
             "From: a@example.org; b@example.net\r\n",
             "From: a@example.org\r\nFrom: b@example.net\r\n",
+            # One mailbox among entries that are none: the list left looks
+            # like one author, but the field named more.
+            "From: a@example.org, <b@example.net\r\n",
+            "From: Team: a@example.org;\r\n",
+            "From: a@example.org, (x\r\n",
         ],
     )
     def test_reconstruct_transport_headers_without_a_single_from(self, from_lines):
@@ -1144,6 +1197,10 @@ class TestReconstructEml:
             ("Sender: C@acme.org\r\n", None),
             ("Sender: a@acme.org, b@acme.org\r\n", None),
             ("Sender: a@acme.org\r\nSender: b@acme.org\r\n", None),
+            # The fax address has no SMTP one: the field still names two.
+            ("Sender: a@acme.org, IMCEAFAX-123@acme.org\r\n", None),
+            ("Sender: a@acme.org, /O=ORG/CN=X\r\n", None),
+            ("Sender: a@acme.org, <junk\r\n", None),
         ],
     )
     def test_reconstruct_header_sender(self, sender, expected):
@@ -1154,37 +1211,92 @@ class TestReconstructEml:
 
         assert parsed["Sender"] == expected
 
-    def test_reconstruct_rtf_only_body_becomes_an_attachment(self):
-        msg = _make_message(plain_text_body=None, html_body=None)
-        msg.rtf_body = b"{\\rtf1\\ansi hey man}\x00"
+    @pytest.mark.parametrize(
+        ("compressed", "rtf"),
+        [
+            (_lzfu([b"{\\rtf1\\ansi hey man}"]), b"{\\rtf1\\ansi hey man}"),
+            # "{\rtf1" and "\par " come from the dictionary.
+            (_lzfu([(0, 6), b" a", (170, 5), b"b}"]), b"{\\rtf1 a\\par b}"),
+            # A reference may copy what it writes: "a" is at 207 + 7.
+            (_lzfu([b"{\\rtf1 a", (214, 4), b"}"]), b"{\\rtf1 aaaaa}"),
+            (_lzfu([b"{\\rtf1 x}\x00\x00"]), b"{\\rtf1 x}"),
+            (_mela(b"{\\rtf1 plain}"), b"{\\rtf1 plain}"),
+        ],
+        ids=["literals", "dictionary", "self-copy", "trailing-nul", "uncompressed"],
+    )
+    def test_reconstruct_rtf_only_body_becomes_an_attachment(self, compressed, rtf):
+        msg = _make_message(
+            plain_text_body=None,
+            html_body=None,
+            sender_mapi_entries=[_make_mapi_entry(PR_RTF_COMPRESSED, data=compressed)],
+        )
+        # libpff allocates the size the header claims: never read.
+        type(msg).rtf_body = property(Mock(side_effect=AssertionError))
 
         parsed = email.message_from_bytes(reconstruct_eml(msg))
 
         parts = [p for p in parsed.walk() if p.get_filename() == RTF_BODY_FILENAME]
         assert len(parts) == 1
         assert parts[0].get_content_type() == "application/rtf"
-        assert parts[0].get_payload(decode=True) == b"{\\rtf1\\ansi hey man}"
+        assert parts[0].get_payload(decode=True) == rtf
 
     @pytest.mark.parametrize(
-        ("text", "html", "rtf"),
+        ("text", "html", "compressed"),
         [
-            ("Body", None, b"{\\rtf1 Body}"),
-            (None, b"<p>Body</p>", b"{\\rtf1 Body}"),
+            ("Body", None, _lzfu([b"{\\rtf1 Body}"])),
+            (None, b"<p>Body</p>", _lzfu([b"{\\rtf1 Body}"])),
+            (None, None, _lzfu([b"\x00"])),
             (None, None, b""),
             (None, None, None),
         ],
+        ids=["text", "html", "nul-only", "empty", "absent"],
     )
-    def test_reconstruct_no_rtf_attachment(self, text, html, rtf):
-        msg = _make_message(plain_text_body=text, html_body=html)
-        msg.rtf_body = rtf
+    def test_reconstruct_no_rtf_attachment(self, text, html, compressed):
+        entries = []
+        if compressed is not None:
+            entries.append(_make_mapi_entry(PR_RTF_COMPRESSED, data=compressed))
+        msg = _make_message(
+            plain_text_body=text, html_body=html, sender_mapi_entries=entries
+        )
 
         eml = reconstruct_eml(msg)
 
         assert RTF_BODY_FILENAME.encode() not in eml
 
-    def test_reconstruct_unreadable_rtf_body_is_logged(self, caplog):
-        msg = _make_message(plain_text_body=None, html_body=None)
-        type(msg).rtf_body = property(Mock(side_effect=OSError("corrupt")))
+    @pytest.mark.parametrize(
+        "compressed",
+        [
+            b"LZFu",
+            _lzfu([b"{\\rtf1}"], crc=0),
+            _lzfu([b"{\\rtf1}"], raw_size=6),
+            _lzfu([b"{\\rtf1}"], raw_size=8),
+            _lzfu([b"{\\rtf1}"], end=False),
+            _lzfu([b"{\\rtf1}"], cut=1),
+            _lzfu([b"{\\rtf1}"])[:-1],
+            _lzfu([b"{\\rtf1}"]) + b"\x00",
+            _lzfu([b"{\\rtf1}"])[:8] + b"ABCD" + _lzfu([b"{\\rtf1}"])[12:],
+            # Runs past RAWSIZE, then never ends.
+            _lzfu([b"{\\rtf1}"] + [(0, 17)] * 10_000, raw_size=7, end=False),
+        ],
+        ids=[
+            "truncated-header",
+            "crc",
+            "longer-than-rawsize",
+            "shorter-than-rawsize",
+            "no-end-marker",
+            "truncated-reference",
+            "compsize-short",
+            "compsize-long",
+            "unknown-type",
+            "runs-past-rawsize",
+        ],
+    )
+    def test_reconstruct_corrupt_rtf_body_is_logged(self, compressed, caplog):
+        msg = _make_message(
+            plain_text_body=None,
+            html_body=None,
+            sender_mapi_entries=[_make_mapi_entry(PR_RTF_COMPRESSED, data=compressed)],
+        )
 
         with caplog.at_level(logging.WARNING):
             eml = reconstruct_eml(msg)
@@ -1192,13 +1304,48 @@ class TestReconstructEml:
         assert RTF_BODY_FILENAME.encode() not in eml
         assert "Failed to read the RTF body of a PST message" in caplog.text
 
-    def test_reconstruct_oversized_rtf_body(self, settings):
+    @pytest.mark.parametrize("raw_size", [11, 0xFFFFFFFF])
+    def test_reconstruct_oversized_rtf_body(self, settings, raw_size):
+        """The size the header claims is checked before anything is read."""
         settings.MAX_INCOMING_EMAIL_SIZE = 10
-        msg = _make_message(plain_text_body=None, html_body=None)
-        msg.rtf_body = b"{\\rtf1 " + b"x" * 20 + b"}"
+        msg = _make_message(
+            plain_text_body=None,
+            html_body=None,
+            sender_mapi_entries=[
+                _make_mapi_entry(
+                    PR_RTF_COMPRESSED, data=_lzfu([b"{}"], raw_size=raw_size)
+                )
+            ],
+        )
 
         with pytest.raises(OversizedAttachmentError):
             reconstruct_eml(msg)
+
+    def test_rtf_bodies_read_as_libpff_reads_them(self):
+        """The LZFu bodies of a PST Outlook wrote, decompressed as libpff
+        does, which adds a zero: its end marker writes two, pypff drops
+        one."""
+
+        def messages(folder):
+            for i in range(folder.number_of_sub_messages):
+                yield folder.get_sub_message(i)
+            for i in range(folder.number_of_sub_folders):
+                yield from messages(folder.get_sub_folder(i))
+
+        pst = pypff.file()
+        pst.open(str(Path(__file__).parents[1] / "resources" / "Outlook.pst"))
+        try:
+            bodies = []
+            for message in messages(pst.get_root_folder()):
+                compressed = get_mapi_property_data(message, PR_RTF_COMPRESSED)
+                if compressed and compressed[8:12] == b"LZFu":
+                    bodies.append((compressed, message.rtf_body))
+        finally:
+            pst.close()
+
+        assert len(bodies) == 2
+        for compressed, rtf in bodies:
+            assert _decompress_rtf(compressed, 10**9) + b"\x00" == rtf
 
     def test_reconstruct_attachment_names_in_the_message_codepage(self):
         name = _make_mapi_entry(
@@ -1604,6 +1751,8 @@ class TestRecipientExtraction:
             ("Jean (jean@example.org)", ("Jean", "jean@example.org")),
             ("'Jean (jean@example.org)'", ("Jean", "jean@example.org")),
             ("/O=EXCHANGELABS/OU=GRP/CN=RECIPIENTS/CN=ABC", None),
+            # RFC 2156: an X.400 address mapped into an SMTP one.
+            ("/G=Jean/S=Dupont/@gw.example", ("", "/G=Jean/S=Dupont/@gw.example")),
             ("Jean (jean@)", None),
             ("Jean <jean@example.org>", None),
             ("", None),
@@ -1799,6 +1948,27 @@ class TestX500Map:
 
         assert x500.get("/o=org/cn=a") == "a@x.org"
         assert x500.get("/o=org/cn=b") == "b@x.org"
+
+    def test_add_message_reads_the_message_codepage(self):
+        """The DN is looked up as ``reconstruct_eml`` reads it, in the
+        message's codepage: libpff gives 0xC6 as "Æ", CP1251 as "Ж"."""
+        dn = _make_mapi_entry(
+            PR_RECEIVED_BY_EMAIL_ADDRESS,
+            data="/o=org/cn=Ж".encode("cp1251"),
+            data_as_string="/o=org/cn=Ж".encode("cp1251").decode("cp1252"),
+        )
+        dn.value_type = PT_STRING8
+        msg = _make_message(
+            sender_mapi_entries=[
+                dn,
+                _make_mapi_entry(PR_RECEIVED_BY_SMTP_ADDRESS, data_as_string="j@x.org"),
+                _make_mapi_entry(PR_MESSAGE_CODEPAGE, data_as_integer=1251),
+            ],
+        )
+        x500 = X500Map()
+        x500.add_message(msg)
+
+        assert x500.get("/o=org/cn=Ж") == "j@x.org"
 
     def test_walk_maps_a_dn_seen_in_another_message(self):
         """The Inbox pairs the DN with an address; the sent item, which has
@@ -2504,8 +2674,12 @@ class TestPlanCollection:
 
     def test_messages_at_the_top_of_the_store_are_collected(self):
         """Some PSTs keep messages in the IPM subtree itself."""
-        top = _make_message(transport_headers="From: a@b.com\r\n")
-        inner = _make_message(transport_headers="From: a@b.com\r\n")
+        top = _make_message(
+            transport_headers="From: a@b.com\r\nMessage-ID: <top@b.com>\r\n"
+        )
+        inner = _make_message(
+            transport_headers="From: a@b.com\r\nMessage-ID: <inner@b.com>\r\n"
+        )
         root = _make_folder(
             name="Root",
             messages=[top],
@@ -2515,7 +2689,9 @@ class TestPlanCollection:
 
         results = list(walk_pst_messages(pst, {}))
 
-        assert sorted(r[1] for r in results) == ["", "Folder"]
+        assert sorted(
+            (r[1], email.message_from_bytes(r[4])["Message-ID"]) for r in results
+        ) == [("", "<top@b.com>"), ("Folder", "<inner@b.com>")]
         assert count_pst_messages(pst, {}) == 2
 
     def test_generic_items_are_skipped_and_logged(self, caplog):

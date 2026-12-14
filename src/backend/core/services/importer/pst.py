@@ -13,6 +13,7 @@ import hashlib
 import re
 import struct
 import uuid
+import zlib
 from collections.abc import Callable, Generator
 from datetime import datetime, timezone
 from email import message_from_string
@@ -26,6 +27,7 @@ from jmap_email import (
     compose_email,
     is_valid_addr_spec,
     is_valid_msg_id,
+    parse_address,
     parse_addresses,
     parse_date,
     sent_at_to_datetime,
@@ -36,7 +38,7 @@ from core.mda.addresses import UNKNOWN_SENDER, address_domain, ascii_lower
 from core.mda.utils import ARCHIVE_COMPOSE_OPTIONS
 from core.services.s3_seekable import BUFFER_NONE, S3SeekableReader
 
-from .channel import ImportCancelled
+from .channel import ImportCancelled, write_state
 from .utils import (
     FAILURE_OVERSIZED,
     FAILURE_UNPARSEABLE,
@@ -122,6 +124,24 @@ PR_INTERNET_MESSAGE_ID = 0x1035
 
 # Name of the attachment holding a body Outlook stored only as RTF.
 RTF_BODY_FILENAME = "message.rtf"
+
+# The compressed RTF body (MS-OXRTFCP): a header, then the RTF, compressed or
+# not. A compressed stream starts with the dictionary filled with this text.
+PR_RTF_COMPRESSED = 0x1009
+_LZFU_HEADER = struct.Struct("<4I")
+_RTF_COMPRESSED = 0x75465A4C  # "LZFu"
+_RTF_UNCOMPRESSED = 0x414C454D  # "MELA"
+_LZFU_DICTIONARY = (
+    b"{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman "
+    b"\\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New "
+    b"RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par "
+    b"\\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx"
+)
+
+# Bumped whenever ``_collect_pst_plan`` orders or selects messages otherwise:
+# a run resumed under another plan starts again from the first message.
+# 2: messages at the top of the store are collected, bare items skipped.
+PST_PLAN_VERSION = 2
 
 # Attachment method values
 ATTACH_BY_VALUE = 1
@@ -620,8 +640,9 @@ def _detect_folder_type_by_name(folder_name: str) -> str:
 _SENT_TIME_ATTRS = ("delivery_time", "client_submit_time")
 # The record's own times, a last resort for a ``Date``: they may only date the
 # copy into the archive, but still beat having no date at all. Kept out of the
-# plan ordering — a resumed import restarts at a positional cursor, so the
-# order must not change between versions — and a message lacking a sent time
+# plan ordering — a resumed import restarts at a positional cursor, so an
+# order changed between versions needs a new ``PST_PLAN_VERSION`` — and a
+# message lacking a sent time
 # (mostly a draft) is best imported last anyway: its parents already exist.
 _RECORD_TIME_ATTRS = ("creation_time", "modification_time")
 
@@ -768,16 +789,18 @@ class X500Map:
         return self._smtp.get(ascii_lower(dn.strip()))
 
     def add_message(self, message) -> None:
-        """Record the pairs a message and its recipient table hold."""
+        """Record the pairs a message and its recipient table hold, read in
+        the message's codepage, as ``reconstruct_eml`` looks them up."""
+        codepage = _message_codepage(message)
         for dn_tag, smtp_tag in self.PAIRS:
             self.add(
-                get_mapi_property_string(message, dn_tag),
-                get_mapi_property_string(message, smtp_tag),
+                get_mapi_property_string(message, dn_tag, codepage),
+                get_mapi_property_string(message, smtp_tag, codepage),
             )
         for row in _recipient_rows(message):
             self.add(
-                get_mapi_property_string(row, PR_EMAIL_ADDRESS),
-                get_mapi_property_string(row, PR_SMTP_ADDRESS),
+                get_mapi_property_string(row, PR_EMAIL_ADDRESS, codepage),
+                get_mapi_property_string(row, PR_SMTP_ADDRESS, codepage),
             )
 
 
@@ -822,7 +845,12 @@ def _resolve_address(value: str, x500: X500Map | None = None) -> str | None:
         elif address_type not in ("ex", "smtp"):
             return None
     if value.startswith("/"):
-        return x500.get(value) if x500 else None
+        # An X.500 DN holds no "@": a value that does and is no DN the PST
+        # knows is an SMTP address, an RFC 2156 X.400 one for instance
+        # (``/G=Jean/S=Dupont/@gw.example``).
+        smtp = x500.get(value) if x500 else None
+        if smtp or "@" not in value:
+            return smtp
     return value if _is_plain_address(value) else None
 
 
@@ -1189,14 +1217,85 @@ def _archive_date(value: datetime | None) -> datetime | None:
     return value if value.utcoffset().total_seconds() % 60 == 0 else utc
 
 
-def _rtf_body(message) -> bytes | None:
-    """The RTF body of a message, decompressed, or ``None``."""
-    try:
-        rtf = message.rtf_body
-    except OSError:
-        logger.warning("Failed to read the RTF body of a PST message")
+class _CorruptRtfError(ValueError):
+    """A PR_RTF_COMPRESSED value that does not decompress."""
+
+
+def _decompress_rtf(data: bytes, budget: int) -> bytes:
+    """The RTF a PR_RTF_COMPRESSED value holds (MS-OXRTFCP).
+
+    Not ``message.rtf_body``: libpff allocates the size the header claims
+    before reading anything. Raises :class:`OversizedAttachmentError` when
+    that size exceeds ``budget``, and :class:`_CorruptRtfError` when the value
+    is corrupt, as libpff does: a size, the CRC, or the end marker is wrong.
+    """
+    if len(data) < _LZFU_HEADER.size:
+        raise _CorruptRtfError("truncated header")
+    comp_size, raw_size, comp_type, crc = _LZFU_HEADER.unpack_from(data)
+    if raw_size > budget:
+        raise OversizedAttachmentError(
+            f"RTF body of {raw_size} bytes exceeds the per-message "
+            f"budget ({budget} bytes)"
+        )
+    if comp_size != len(data) - 4:
+        raise _CorruptRtfError("compressed size mismatch")
+    body = memoryview(data)[_LZFU_HEADER.size :]
+    if comp_type == _RTF_UNCOMPRESSED:
+        # Some writers give RAWSIZE the value of COMPSIZE, 12 bytes too many.
+        return bytes(body[:raw_size])
+    if comp_type != _RTF_COMPRESSED:
+        raise _CorruptRtfError("unknown compression type")
+    # The CRC-32 of zlib, without its initial and final inversions.
+    if zlib.crc32(body, 0xFFFFFFFF) ^ 0xFFFFFFFF != crc:
+        raise _CorruptRtfError("CRC mismatch")
+    dictionary = bytearray(4096)
+    dictionary[: len(_LZFU_DICTIONARY)] = _LZFU_DICTIONARY
+    write = len(_LZFU_DICTIONARY)
+    out = bytearray()
+    pos = 0
+    while pos < len(body):
+        control = body[pos]
+        pos += 1
+        for bit in range(8):
+            if pos >= len(body):
+                break
+            if not control & (1 << bit):
+                out.append(body[pos])
+                dictionary[write] = body[pos]
+                write = (write + 1) % 4096
+                pos += 1
+                continue
+            if pos + 2 > len(body):
+                raise _CorruptRtfError("truncated reference")
+            reference = body[pos] << 8 | body[pos + 1]
+            pos += 2
+            offset = reference >> 4
+            if offset == write:
+                if len(out) != raw_size:
+                    raise _CorruptRtfError("size mismatch")
+                return bytes(out)
+            for _ in range((reference & 0xF) + 2):
+                out.append(dictionary[offset])
+                dictionary[write] = dictionary[offset]
+                offset = (offset + 1) % 4096
+                write = (write + 1) % 4096
+        if len(out) > raw_size:
+            raise _CorruptRtfError("longer than its size")
+    raise _CorruptRtfError("no end marker")
+
+
+def _rtf_body(message, budget: int) -> bytes | None:
+    """The RTF body of a message, decompressed, or ``None``.
+
+    Raises :class:`OversizedAttachmentError` when it exceeds ``budget``.
+    """
+    data = get_mapi_property_data(message, PR_RTF_COMPRESSED)
+    if not isinstance(data, bytes) or not data:
         return None
-    if not isinstance(rtf, bytes):
+    try:
+        rtf = _decompress_rtf(data, budget)
+    except _CorruptRtfError as exc:
+        logger.warning("Failed to read the RTF body of a PST message: %s", exc)
         return None
     return rtf.rstrip(b"\x00") or None
 
@@ -1212,6 +1311,28 @@ def _header_mailboxes(values: list[str] | None, x500: X500Map | None) -> list:
             if resolved:
                 mailboxes.append(_mailbox(name, resolved))
     return mailboxes
+
+
+def _single_header_mailbox(
+    values: list[str], x500: X500Map | None
+) -> tuple[EmailAddress | None, bool]:
+    """``(mailbox, ambiguous)`` for a field allowed once (From, Sender).
+
+    The mailbox when the field is there once, holds exactly one mailbox, and
+    its address resolves to an SMTP one. ``ambiguous`` when the field is
+    repeated, or names a mailbox among other entries: a list, a group, or
+    an entry that is no mailbox, as in ``victim@bank.example, <attacker@x``.
+    A field that names no mailbox at all (an X.500 DN) is neither.
+    """
+    if len(values) > 1:
+        return None, True
+    if not values:
+        return None, False
+    name, address = parse_address(values[0])
+    if not address:
+        return None, bool(parse_addresses(values[0]))
+    resolved = _resolve_address(address, x500)
+    return (_mailbox(name, resolved) if resolved else None), False
 
 
 def _set_senders_from_mapi(message, jmap_data: dict, x500, codepage) -> None:
@@ -1257,24 +1378,24 @@ def reconstruct_eml(
         # From: Exchange rewrites internal/shared-mailbox senders as X.500
         # DNs ("/O=EXCHANGELABS/.../CN=..."), alone or IMCEA-encapsulated;
         # without an SMTP address for it, MAPI is read. A field naming
-        # several mailboxes, or several From fields, has no single sender,
-        # and MAPI must not pick one.
-        from_values = parsed_headers.get_all("From") or []
-        from_mailboxes = [m for value in from_values for m in parse_addresses(value)]
-        if len(from_values) > 1 or len(from_mailboxes) > 1:
+        # several mailboxes, or a mailbox among entries that are none, or
+        # several From fields, has no single sender, and MAPI must not pick
+        # one: the MBOX and EML imports read such a From the same way.
+        header_from, ambiguous = _single_header_mailbox(
+            parsed_headers.get_all("From") or [], x500
+        )
+        if ambiguous:
             logger.warning("PST message has no single From address")
             jmap_data["from"] = [UNKNOWN_SENDER_MAILBOX]
-        elif header_from := _header_mailboxes(from_values, x500):
-            jmap_data["from"] = header_from
-            sender_values = parsed_headers.get_all("Sender") or []
-            header_sender = _header_mailboxes(sender_values, x500)
-            if (
-                len(sender_values) == 1
-                and len(header_sender) == 1
-                and ascii_lower(header_sender[0]["email"])
-                != ascii_lower(header_from[0]["email"])
+        elif header_from:
+            jmap_data["from"] = [header_from]
+            header_sender, _ambiguous = _single_header_mailbox(
+                parsed_headers.get_all("Sender") or [], x500
+            )
+            if header_sender and ascii_lower(header_sender["email"]) != ascii_lower(
+                header_from["email"]
             ):
-                jmap_data["sender"] = header_sender
+                jmap_data["sender"] = [header_sender]
         else:
             _set_senders_from_mapi(message, jmap_data, x500, codepage)
 
@@ -1395,10 +1516,16 @@ def reconstruct_eml(
     except Exception:
         logger.warning("Failed to read the HTML body of a PST message")
 
+    # Bound peak memory: never materialize an attachment (or the running total
+    # of them) beyond the per-message size limit. A crafted PST could otherwise
+    # hold a multi-GB attachment that OOMs the worker before ``deliver`` — which
+    # would reject the oversized message anyway — ever gets to check the size.
+    attachment_budget = settings.MAX_INCOMING_EMAIL_SIZE
+
     # A body stored only as RTF is kept as an attachment: the app shows no RTF.
     rtf_body = None
     if "textBody" not in jmap_data and "htmlBody" not in jmap_data:
-        rtf_body = _rtf_body(message)
+        rtf_body = _rtf_body(message, attachment_budget)
 
     # Ensure at least an empty text body
     if "textBody" not in jmap_data and "htmlBody" not in jmap_data:
@@ -1406,17 +1533,7 @@ def reconstruct_eml(
 
     # Attachments
     attachments = []
-    # Bound peak memory: never materialize an attachment (or the running total
-    # of them) beyond the per-message size limit. A crafted PST could otherwise
-    # hold a multi-GB attachment that OOMs the worker before ``deliver`` — which
-    # would reject the oversized message anyway — ever gets to check the size.
-    attachment_budget = settings.MAX_INCOMING_EMAIL_SIZE
     if rtf_body:
-        if len(rtf_body) > attachment_budget:
-            raise OversizedAttachmentError(
-                f"RTF body of {len(rtf_body)} bytes exceeds the per-message "
-                f"budget ({attachment_budget} bytes)"
-            )
         attachment_budget -= len(rtf_body)
         attachments.append(
             {
@@ -1857,6 +1974,18 @@ def run_pst(channel, state) -> tuple[int, int, int]:
             plan = _collect_pst_plan(
                 pst, special_folder_map, on_progress=lambda: beat(channel), x500=x500
             )
+            if state.get("pst_plan") != PST_PLAN_VERSION:
+                # A cursor saved under another plan would skip messages that
+                # plan placed after it. Start again: a message delivered
+                # already is found by its Message-ID, and counted again.
+                state = write_state(
+                    channel.id,
+                    pst_plan=PST_PLAN_VERSION,
+                    cursor=0,
+                    success=0,
+                    failure=0,
+                    failure_reasons={},
+                )
 
             def deliver_item(item, reasons):
                 folder_type, folder_path, message_flags, flag_status, eml_bytes = (

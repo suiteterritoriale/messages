@@ -5,6 +5,8 @@ Expected values follow rspamd 4.3.3 (``content_type.c``, ``mime_parser.c``,
 returns.
 """
 
+import tracemalloc
+
 import pytest
 
 from jmap_email.multipart import (
@@ -227,6 +229,18 @@ class TestDelimiters:
     def test_limit(self):
         delimiters = Delimiters(b"--a\n--b\n--c", limit=2)
         assert [line.key for line in delimiters.lines] == [b"a", b"b"]
+
+    @pytest.mark.parametrize("line", [b"\n--x", b"\n--\n"])
+    def test_lines_past_the_limit_take_no_memory(self, line):
+        """A list of every ``--`` line start took over 100 MB for 10 MiB."""
+        body = line * (10 * 1024 * 1024 // len(line))
+        tracemalloc.start()
+        try:
+            Delimiters(body)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 50_000_000
 
 
 def _split(body, key, start=0, end=None):

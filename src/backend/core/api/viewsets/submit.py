@@ -32,7 +32,7 @@ from core.mda.addresses import normalize_address
 from core.mda.inbound_create import _create_message_from_inbound
 from core.mda.outbound import prepare_outbound_message
 from core.mda.outbound_tasks import send_message_task
-from core.mda.refusal import header_refusal, mime_header_refusal
+from core.mda.refusal import header_refusal, mime_header_refusal, signing_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +143,11 @@ class SubmitRawEmailView(APIView):
 
         # We would sign a message that its readers each take differently. A
         # second From is refused above.
-        refusal = header_refusal(parsed) or mime_header_refusal(parsed)
+        refusal = (
+            header_refusal(parsed)
+            or mime_header_refusal(parsed)
+            or signing_refusal(parsed)
+        )
         if refusal is not None:
             return Response(
                 {"detail": refusal["detail"]}, status=status.HTTP_400_BAD_REQUEST

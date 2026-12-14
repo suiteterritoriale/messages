@@ -265,6 +265,8 @@ class TestInboundWidgetDeliver:
             "Bank <victim@bank.example>",
             "victim@bank.example, other@example.org",
             "victim@bank.example (Bank)",
+            # The inbound reader drops it: stored as Unknown Sender.
+            "person?=@example.com",
         ],
     )
     def test_inbound_widget_deliver_invalid_email(self, api_client, channel, email):

@@ -594,6 +594,11 @@ class TestSubmitValidation:
                 b"Content-Type: multipart/mixed; boundary*0=a\r\n",
                 "A boundary is split into RFC 2231 pieces",
             ),
+            # dkimpy refuses the field: the message would go out unsigned.
+            (
+                b"Content-Language\t: en\r\n",
+                "A header has white space before its colon",
+            ),
         ],
     )
     def test_message_read_differently_returns_400(
@@ -618,6 +623,27 @@ class TestSubmitValidation:
         )
         assert response.status_code == 400
         assert response.json() == {"detail": detail}
+
+    @pytest.mark.parametrize("separator", [b"\t:", b" :"])
+    def test_from_with_white_space_before_its_colon_returns_400(
+        self, client, auth_header, mailbox, separator
+    ):
+        """We read it as the From. dkimpy refuses ``From\\t:``, and skips
+        ``From :`` as an mbox line, so it would sign without the From."""
+        mime = MINIMAL_MIME.replace(b"From:", b"From" + separator, 1)
+        assert mime != MINIMAL_MIME
+        response = client.post(
+            SUBMIT_URL,
+            data=mime,
+            content_type="message/rfc822",
+            HTTP_X_MAIL_FROM=str(mailbox.id),
+            HTTP_X_RCPT_TO="attendee@example.com",
+            **auth_header,
+        )
+        assert response.status_code == 400
+        assert response.json() == {
+            "detail": "A header has white space before its colon"
+        }
 
     def test_message_starting_with_a_folded_line_returns_400(
         self, client, auth_header, mailbox

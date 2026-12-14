@@ -94,9 +94,10 @@ class TestDisplayNameFuzzing:
     def test_name_has_no_bidi_control_or_line_break(self, text):
         raw = f"From: a@x.example\r\nTo: {_b_word(text)} <b@x.example>\r\n\r\nb\r\n"
         parsed = parse_email(raw.encode())
-        for entry in parsed["to"] or []:
-            name = entry["name"] or ""
-            assert not set(name) & (BIDI | (CONTROLS - {"\t"}) | BREAKS - {"\t"})
+        [entry] = parsed["to"]
+        assert entry["email"] == "b@x.example"
+        name = entry["name"] or ""
+        assert not set(name) & (BIDI | (CONTROLS - {"\t"}) | BREAKS - {"\t"})
 
 
 TYPE_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")
