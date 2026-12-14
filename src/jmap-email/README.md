@@ -137,17 +137,17 @@ choice was made, so each construct also lands in `_ext.defects`:
 | `DuplicateFromDefect` | more than one `From` | one identity for the filter that authenticated the message, another for the human who reads it (CERT VU#517845) |
 | `DuplicateScalarHeaderDefect` | any other RFC 5322 §3.6 max=1 header twice | `Subject`, `Date`, `Message-ID`, … — first wins here, last may win elsewhere |
 | `DuplicateContentTypeDefect` | more than one `Content-Type` | we take the first that reads, or a later multipart one; a client honouring the last sees another tree |
-| `ConflictingContentTypeDefect` | with it, when the `Content-Type` values differ (case, parameter order and quoting aside) | two readers, two trees |
+| `ConflictingContentTypeDefect` | with it, when the `Content-Type` values differ (the case of the type and the charset, the order of different parameters and quoting aside) | two readers, two trees |
 | `DuplicateTransferEncodingDefect` | more than one `Content-Transfer-Encoding` | filter and client can disagree on whether the body is encoded at all |
 | `ConflictingTransferEncodingDefect` | with it, when the values differ (case and white space aside) | one reader decodes the body, the other shows it as it is |
 | `UnrecognizedTransferEncodingDefect` | an unknown value (`bas64`, `ba(c)se64`, …) | we show the body undecoded; lenient clients guess and reveal it |
-| `DuplicateBoundaryParameterDefect` | two `boundary=` parameters | whichever we honour, the other delimits parts we never see |
+| `DuplicateBoundaryParameterDefect` | two `boundary=` parameters, as we or the stdlib read them (`boundary=a boundary=b` is two to us) | whichever we honour, the other delimits parts we never see |
 | `ConflictingBoundaryParameterDefect` | with it, when the boundaries differ | the same, a repeat of one value being harmless |
 | `MissingMimeVersionDefect` | MIME syntax with no `MIME-Version` | a strict receiver reads the body as flat text and never sees the parts |
 | `NonEmptyPreambleDefect` | text before the first boundary | RFC 2046 §5.1 says ignore it, and we do — Thunderbird and Evolution show it as the first line |
 | `NonEmptyEpilogueDefect` | text after the closing boundary | the same gap at the other end of the body |
 | `ConflictingAttachmentNameDefect` | part names itself twice, differently | `Content-Type: name=` vs `Content-Disposition: filename=` vs `filename*` — the recipient saves it under a name you never saw |
-| `ConflictingAttachmentExtensionDefect` | a part's names end in different extensions | the one checked may be `.pdf` and the one saved `.exe` |
+| `ConflictingAttachmentExtensionDefect` | a part's names, decoded, end in different extensions | the one checked may be `.pdf` and the one saved `.exe` |
 | `ControlCharInHeaderDefect` | NUL or control character in a MIME header | read three ways: stripped (us), truncated at it, or kept — one part, three filenames |
 | `NulInHeaderDefect` | NUL in a MIME header, or in a part header line skipped as not a field | C readers end the value or the line there; `Content-Transfer-Encoding\0: base64` is a field to a reader that drops the NUL |
 | `NoBoundaryInMultipartDefect` | multipart with an absent or empty `boundary=` | no agreed way to split the body; we split at the first `--` line |
@@ -180,7 +180,11 @@ field (`MissingHeaderBodySeparatorDefect`), a lone CR
 (`FirstHeaderLineIsContinuationDefect`). RFC 5322 allows neither the
 first nor the last. A lone CR is obsolete syntax in an unstructured field
 (RFC 5322 §4.1), but no SMTP client may send one (RFC 5321 §2.3.8). A
-receiver should refuse all three. A line that is not a field in a part's
+receiver should refuse all three. White space before a field's colon
+(`Subject : x`) is read, as RFC 5322 §4.5.8 asks of receivers, and gives
+`WhiteSpaceBeforeColonDefect`: dkimpy refuses such a field, and skips
+`From : x` as an mbox line, so a signer should refuse it. A line that is
+not a field in a part's
 header section is skipped, as the reference parser skips it, and gives
 `SkippedHeaderLineDefect`.
 
@@ -742,8 +746,9 @@ if is_valid_msg_id(parent_header):
 
 `is_valid_addr_spec` is its counterpart for addresses: `True` means one
 well-formed mailbox — `local@domain`, no embedded whitespace, no comma
-or semicolon splitting it in two, both halves non-empty — safe to put in
-a header as it stands. A quoted-string local-part
+or semicolon splitting it in two, both halves non-empty, no `=?` or `?=`
+(RFC 2047 §5 forbids an encoded word there) — safe to put in a header as
+it stands. A quoted-string local-part
 (`"john doe"@example.com`) is accepted, since the quoting is what keeps
 it a single mailbox. The parser and the composer share this predicate,
 so a value one side calls an address is never one the other would mangle.
@@ -833,9 +838,10 @@ first entry of `email["from"]`. It returns the author when the message
 has exactly one `From` field holding exactly one mailbox, else `None`.
 With `a@x.com, b@y.com`, readers disagree on whose domain was checked
 (OpenDMARC reads only the first address; RFC 9989 §11.5 describes the
-bypass). For a parsed message it reads the raw header again; for a
-dict you built, `email["from"]` must hold exactly one entry, with an
-address that is not blank. `compose_email` refuses any other `from`.
+bypass). For a parsed message it reads the raw header again, under the
+`options=` you parsed it with; for a dict you built, `email["from"]`
+must hold exactly one entry, whose address passes `is_valid_addr_spec`.
+`compose_email` refuses any other `from`.
 
 ### Address lookup keys
 
@@ -866,6 +872,13 @@ format_address_list(parsed["to"])                 # "Alice <a@x.co>, b@x.co"
 A display name is quoted only when it needs to be, and an entry with no
 name reduces to the bare addr-spec, so the output reads the way a mail
 client shows it.
+
+A display name holding an encoded word (`=?utf-8?B?…?=`) is always quoted:
+a reader that decodes it there still reads one mailbox, never the decoded
+text as an address. `compose_email` decodes such a word, as the stdlib
+header code does, and writes the decoded text encoded again: the name
+`=?utf-8?q?H=C3=A9l=C3=A8ne?=` is sent as `Hélène`, not as the literal
+text, and `=?utf-8?B?ZXZpbEB4LmNv?=` as `evil@x.co`, a name.
 
 `compose_email` already formats addresses for the messages it builds, so
 these are not needed on the send path. They exist for text you write

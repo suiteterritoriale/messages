@@ -87,10 +87,18 @@ _NAME_INJECTION_TABLE = str.maketrans("", "", UNSAFE_NAME_CHARACTERS)
 
 # A subject is shown on one line: each run of line breaks and tabs, with the
 # spaces around it, becomes one space. A line break left in would give a push
-# notification a second line of the sender's choosing.
-_SUBJECT_BREAKS_RE = re.compile(
-    "[ ]*[\t\n\x0b\x0c\r\x85\u2028\u2029][\t\n\x0b\x0c\r\x85\u2028\u2029 ]*"
-)
+# notification a second line of the sender's choosing. Each run of white space
+# is read once: a leading ``[ ]*`` would rescan a run of spaces from each of
+# them (seconds for a 100 KB subject).
+_SUBJECT_SPACE_RUN_RE = re.compile("[ \t\n\x0b\x0c\r\x85\u2028\u2029]+")
+
+
+def _one_line(text: str) -> str:
+    return _SUBJECT_SPACE_RUN_RE.sub(
+        lambda run: " " if run.group().strip(" ") else run.group(), text
+    )
+
+
 # The other C0 and C1 controls and DEL, which no subject needs and which
 # act on a terminal that prints a log line holding them.
 _SUBJECT_STRIPPED_TABLE = str.maketrans(
@@ -196,7 +204,8 @@ class _Tree:
     def __init__(self, body: bytes, options: ParseOptions):
         self.body = body
         self.options = options
-        self.parts = 0
+        # The message is one, as the walks over the parts count it.
+        self.parts = 1
         self.delimiters: multipart.Delimiters | None = None
 
 
@@ -518,17 +527,6 @@ def _clean_display_name(name: str) -> str:
     return name_decoded.translate(_NAME_INJECTION_TABLE).strip()
 
 
-def _is_mailbox_addr(addr: str) -> bool:
-    """True when *addr* can be reported as the address of a mailbox.
-
-    :func:`is_valid_addr_spec` decides, so the parser and the composer
-    agree on what one address is. An encoded-word is refused on top: RFC
-    2047 §5 forbids one in an addr-spec, and a broken one folded across a
-    line (gh-114906) leaves residue such as ``_leak@evil.com?=``.
-    """
-    return "=?" not in addr and "?=" not in addr and is_valid_addr_spec(addr)
-
-
 # ---------------------------------------------------------------------------
 # Address lists (RFC 5322 §3.4)
 # ---------------------------------------------------------------------------
@@ -778,7 +776,7 @@ def _bare_addr_spec(text: str) -> str:
     RFC 5322 §3.2.2 and §4.4 allow CFWS around the words of an addr-spec,
     so white space next to ``.`` or ``@``, or at either end, goes away:
     ``user (c) @ example.com`` gives ``user@example.com``. White space
-    between two words stays, and :func:`_is_mailbox_addr` refuses it.
+    between two words stays, and :func:`is_valid_addr_spec` refuses it.
     """
     bare = _split_comments(text)[0]
     out: list[str] = []
@@ -814,7 +812,7 @@ def _addr_spec(text: str) -> str | None:
     """Return the address *text* holds, or None when it is not exactly one
     addr-spec."""
     bare = _bare_addr_spec(text)
-    return bare if _is_mailbox_addr(bare) else None
+    return bare if is_valid_addr_spec(bare) else None
 
 
 def _angle_addr_spec(inner: str) -> str | None:
@@ -893,11 +891,19 @@ def _parse_address_list(
     # ``…, ceo@corp.example-junk@attacker.test`` a cut after ``.example``
     # gives exactly ``ceo@corp.example``, which nobody sent. Same idea as
     # Postfix's ``header_address_token_limit``.
+    # Measured in octets, as ``max_header_value_bytes`` is: a raw 8-bit byte
+    # (surrogate-escaped) is one.
     cap = options.max_address_list_bytes
-    truncated = len(value) > cap
+    try:
+        encoded = value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        # A lone surrogate that is no escaped byte, from a caller's string.
+        encoded = value.encode("utf-8", "surrogatepass")
+    truncated = len(encoded) > cap
     if truncated:
         logger.warning("Address-list header exceeds %d bytes; truncating", cap)
-        value = value[:cap]
+        # A character cut in two is in the last entry, which is dropped.
+        value = encoded[:cap].decode("utf-8", "surrogateescape")
 
     # Raw 8-bit (surrogate-escaped) bytes become real characters. RFC 2047
     # encoded-words are decoded in display names only, once the entry is
@@ -946,12 +952,15 @@ def parse_addresses(
     return _parse_address_list(addresses_str, options)[0]
 
 
-def parse_address(address_str: str) -> tuple[str, str]:
+def parse_address(
+    address_str: str, *, options: ParseOptions = DEFAULT_PARSE_OPTIONS
+) -> tuple[str, str]:
     """Parse a value that must be exactly one mailbox.
 
     Returns ``(display_name, address)``, or ``("", "")`` when the value is
     anything else: empty, more than one entry, group syntax, or an entry
-    :func:`parse_addresses` leaves out.
+    :func:`parse_addresses` leaves out. ``options`` gives
+    ``max_address_list_bytes``.
 
     Examples:
         >>> parse_address('user@example.com')
@@ -961,9 +970,7 @@ def parse_address(address_str: str) -> tuple[str, str]:
         >>> parse_address('no-at-sign')
         ('', '')
     """
-    mailboxes, refused, truncated, has_group = _parse_address_list(
-        address_str, DEFAULT_PARSE_OPTIONS
-    )
+    mailboxes, refused, truncated, has_group = _parse_address_list(address_str, options)
     if len(mailboxes) != 1 or refused or truncated or has_group:
         return "", ""
     return mailboxes[0]
@@ -1189,11 +1196,22 @@ def _collect_message_ambiguity_defects(message: Message, defects: list[str]) -> 
 
 def _media_key(value: str) -> tuple[Any, ...] | None:
     """A ``Content-Type`` value as compared with another: its type,
-    subtype and parameters as rspamd reads them, in any order."""
+    subtype and parameters as rspamd reads them, the parameters of
+    different names in any order. Readers take the first or the last of a
+    repeated one, so its values keep their order. A charset is compared
+    without case (RFC 2046 §4.1.2)."""
     media = multipart.media_type(_unfold(value))
     if media is None:
         return None
-    params = sorted((param.name, param.value) for param in media.params)
+    params = sorted(
+        (
+            (param.name, param.value.lower())
+            if param.name == "charset"
+            else (param.name, param.value)
+            for param in media.params
+        ),
+        key=lambda param: param[0],
+    )
     return (media.type, media.subtype, tuple(params))
 
 
@@ -1220,21 +1238,31 @@ _BASE64_RE = re.compile(
 )
 
 
+def _disposition_filenames(field) -> list:
+    """The ``filename`` parameters of one Content-Disposition field, or none
+    when the stdlib cannot read them (a damaged header, as for
+    ``ct_params``)."""
+    holder = Message()
+    try:
+        holder["Content-Disposition"] = str(field)
+        params = holder.get_params(header="content-disposition") or []
+    except Exception:  # pylint: disable=broad-exception-caught
+        return []
+    return [value for key, value in params if key == "filename"]
+
+
 def _collect_ambiguity_defects(part: Message, defects: list[str]) -> None:
     """Record MIME constructs that different parsers resolve differently.
 
-    None of these stop us producing output — we resolve each the way the
-    stdlib does — but each is a point where a spam filter, a virus
-    scanner and a mail client can legitimately disagree about what the
-    message *contains*. Research on MIME parser differentials ("Email
-    Smuggling with Differential Fuzzing of MIME Parsers", Andarzian,
-    Meyers & Poll, 2025) demonstrates payloads smuggled past filters on
-    exactly these constructs, so a consumer running a scanning or
-    quarantine policy needs to see them rather than receive a confident
-    parse of one of the possible readings.
+    None of these stop us producing output: we resolve each the way the
+    reference parser does. But each is a point where a spam filter, a
+    virus scanner and a mail client can disagree about what the message
+    contains ("Email Smuggling with Differential Fuzzing of MIME Parsers",
+    Andarzian, Meyers & Poll, 2025), so a consumer running a scanning or
+    quarantine policy needs to see them.
 
     They are surfaced as ``_ext.defects`` entries alongside the stdlib
-    ones — a signal, not a verdict.
+    ones: a signal, not a verdict.
     """
     try:
         content_types = part.get_all("content-type") or []
@@ -1314,11 +1342,18 @@ def _collect_ambiguity_defects(part: Message, defects: list[str]) -> None:
         # other sources, and abandoning them would mean the most damaged
         # messages — the ones most worth flagging — get the fewest markers.
         ct_params, cd_params = [], []
-    boundaries = [_flatten_param(v) for k, v in ct_params if k == "boundary"]
-    if len(boundaries) > 1:
-        defects.append("DuplicateBoundaryParameterDefect")
-        if len(set(boundaries)) > 1:
-            defects.append("ConflictingBoundaryParameterDefect")
+    # Ours and the stdlib's: ``boundary=a boundary=b`` is two boundaries to
+    # us and rspamd, one (``a boundary=b``) to the stdlib.
+    media = cast(_Part, part).media
+    for boundaries in (
+        [_flatten_param(v) for k, v in ct_params if k == "boundary"],
+        multipart.boundary_values(media) if media is not None else [],
+    ):
+        if len(boundaries) > 1:
+            defects.append("DuplicateBoundaryParameterDefect")
+            if len(set(boundaries)) > 1:
+                defects.append("ConflictingBoundaryParameterDefect")
+            break
 
     # A multipart whose boundary is absent or empty
     # (``NoBoundaryInMultipartDefect``) is recorded by ``_fill``: rspamd
@@ -1364,15 +1399,20 @@ def _collect_ambiguity_defects(part: Message, defects: list[str]) -> None:
     # The part names itself twice and differently. A recipient picking
     # ``Content-Type: name=`` — or honouring RFC 6266 §4.3's preference
     # for ``filename*`` — saves the file under a name the other never
-    # saw, which is the whole point of a double extension.
+    # saw, which is the whole point of a double extension. Every name is
+    # compared decoded, as we serve it (``_get_part_info``): Thunderbird
+    # sends ``name="=?UTF-8?…?="`` with the same name in ``filename*``.
+    raw_names = [v for k, v in ct_params if k == "name"]
+    if media is not None:
+        raw_names += [param.value for param in media.params if param.name == "name"]
+    for field in part.get_all("content-disposition") or []:
+        raw_names += _disposition_filenames(field)
     names = {
-        flat
-        for flat in (_flatten_param(v) for k, v in cd_params if k == "filename")
+        decode_rfc2047_header(flat)
+        for flat in (_flatten_param(v) for v in raw_names)
         if flat
     }
-    ct_name = _flatten_param(dict(ct_params).get("name"))
-    if ct_name:
-        names.add(ct_name)
+    names.discard("")
     if len(names) > 1:
         defects.append("ConflictingAttachmentNameDefect")
         # RFC 6266 §4.3 has an ASCII ``filename`` stand in for ``filename*``
@@ -1705,8 +1745,10 @@ def _build_body_structure_node(
     else:
         leaf_part_id = None
 
+    # A multipart at the deepest level allowed is split (``_fill``): its
+    # parts, one level below, are kept.
     if (
-        depth > options.max_mime_nesting_depth
+        depth > options.max_mime_nesting_depth + 1
         or counter["parts"] >= options.max_mime_parts
     ):
         # Truncated stub: still spec-shaped (null partId/blobId for
@@ -1825,8 +1867,10 @@ def _parse_body_structure(
 
     # Hard depth cap to defeat MIME-bomb style inputs (deeply nested
     # multiparts crafted to exhaust CPython's recursion limit). Below
-    # the cap, real-world legitimate messages are unaffected.
-    if depth > options.max_mime_nesting_depth:
+    # the cap, real-world legitimate messages are unaffected. A multipart
+    # at the deepest level allowed is split (``_fill``): its parts, one
+    # level below, are kept.
+    if depth > options.max_mime_nesting_depth + 1:
         logger.warning(
             "MIME nesting depth %d exceeds limit %d; truncating walk",
             depth,
@@ -2123,13 +2167,12 @@ def _nfc(text: str) -> str:
 
 def _jmap_subject(raw_value: str | None) -> str | None:
     """Return the JMAP ``subject`` field: one line of NFC-normalized text,
-    with no control or bidi control character (see ``_SUBJECT_BREAKS_RE``
-    and ``_SUBJECT_STRIPPED_TABLE``). ``None`` when the Subject header was
+    with no control or bidi control character (see ``_one_line`` and
+    ``_SUBJECT_STRIPPED_TABLE``). ``None`` when the Subject header was
     absent (preserves the spec's null-vs-empty distinction)."""
     if raw_value is None:
         return None
-    one_line = _SUBJECT_BREAKS_RE.sub(" ", raw_value)
-    return _nfc(one_line.translate(_SUBJECT_STRIPPED_TABLE))
+    return _nfc(_one_line(raw_value).translate(_SUBJECT_STRIPPED_TABLE))
 
 
 def _jmap_headers(raw_headers: list[tuple[str, str, str]]) -> list[dict[str, str]]:

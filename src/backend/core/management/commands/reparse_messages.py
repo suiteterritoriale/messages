@@ -2,7 +2,11 @@
 
 Values derived from a message are computed when it is delivered. After a
 parser change, this reparses stored messages and compares. Dry run unless
-``--apply``; then only what differs is written, field by field.
+``--apply``; then only what differs is written, field by field, a thread
+and its messages in one transaction. A dry run derives the thread fields
+from the stored messages and correspondents: the thread changes that follow
+from a message or correspondent change (``has_attachments``, ``sender_names``) are
+only reported with ``--apply``.
 
 Rewritten:
 
@@ -116,6 +120,16 @@ def _load_content(chunk):
     ):
         for blob in pending[blob_id]:
             blob.raw_content = raw_content
+
+
+def _snippet_source(parsed):
+    """What ``message_snippet`` reads from a parse, without the bytes of
+    the attachments, kept per thread until the batch is done."""
+    return {
+        "preview": parsed.get("preview"),
+        "textBody": (parsed.get("textBody") or [])[:1],
+        "htmlBody": (parsed.get("htmlBody") or [])[:1],
+    }
 
 
 def _parsed_recipients(parsed):
@@ -254,6 +268,11 @@ class Command(BaseCommand):
                     time.sleep(options["sleep"])
 
         self.stdout.write(f"{'Applied' if apply else 'Dry run'}: {done} threads")
+        if not apply:
+            self.stdout.write(
+                "Thread fields that follow from a message or correspondent change "
+                "are only reported with --apply."
+            )
         for line in report.lines():
             self.stdout.write(line)
         if last_id is not None:
@@ -288,9 +307,11 @@ class Command(BaseCommand):
             recipients[message_id].add((kind, ascii_lower(email)))
 
         # Per thread: the parse of its latest visible message, which the
-        # snippet comes from, and the subjects that changed.
+        # snippet comes from, the subjects that changed, and the message
+        # fields to write, saved with the thread.
         latest = {}
         renamed = defaultdict(dict)
+        writes = defaultdict(list)
         oversized = set()
         if max_blob_size:
             for message in messages:
@@ -309,32 +330,44 @@ class Command(BaseCommand):
                 elif parsed is None:
                     report.add("unparseable", message.id)
                 else:
-                    self._check(message, parsed, recipients, report, apply, renamed)
+                    fields = self._check(message, parsed, recipients, report, renamed)
+                    if fields:
+                        writes[message.thread_id].append((message, fields))
                     if not message.is_trashed:
-                        latest[message.thread_id] = (message, parsed)
+                        latest[message.thread_id] = (message, _snippet_source(parsed))
                 message.blob.__dict__.pop("raw_content", None)
 
         last_visible = {m.thread_id: m.id for m in messages if not m.is_trashed}
         for thread in batch:
-            if last_visible.get(thread.id) in oversized:
-                # update_stats would read that blob for the snippet.
-                report.add("thread skipped: large latest blob", thread.id)
-                continue
+            # update_stats would read that blob for the snippet. The subject
+            # is still renamed: a later run no longer sees the old one.
+            stats = last_visible.get(thread.id) not in oversized
+            if not stats:
+                report.add("thread stats skipped: large latest blob", thread.id)
             source, parsed = latest.get(thread.id, (None, None))
             if apply:
+                # The messages and their thread change together: a run killed
+                # between the two would leave a thread subject no run renames.
                 with transaction.atomic():
                     locked = models.Thread.objects.select_for_update().get(id=thread.id)
-                    changed = self._refresh(locked, source, parsed, renamed[thread.id])
+                    for message, fields in writes[thread.id]:
+                        message.save(update_fields=fields)
+                    changed = self._refresh(
+                        locked, source, parsed, renamed[thread.id], stats
+                    )
                     if changed:
                         locked.save(update_fields=changed)
             else:
-                changed = self._refresh(thread, source, parsed, renamed[thread.id])
+                changed = self._refresh(
+                    thread, source, parsed, renamed[thread.id], stats
+                )
             for field in changed:
                 report.add(f"thread {field}", thread.id)
 
     @staticmethod
-    def _check(message, parsed, recipients, report, apply, renamed):
-        """Compare one message with its new parse; update what is ours to."""
+    def _check(message, parsed, recipients, report, renamed):
+        """Compare one message with its new parse; set on the instance what
+        is ours to update, and return those fields."""
         refusal = header_refusal(parsed)
         if refusal is not None:
             report.add(f"would be refused: {refusal['reason']}", message.id)
@@ -352,6 +385,7 @@ class Command(BaseCommand):
         changed = [
             field for field, value in new.items() if getattr(message, field) != value
         ]
+        fields = []
         if changed and message.is_sender:
             for field in changed:
                 report.add(f"message {field} (sent, kept)", message.id)
@@ -361,18 +395,13 @@ class Command(BaseCommand):
             for field in changed:
                 report.add(f"message {field}", message.id)
                 setattr(message, field, new[field])
-            if apply:
-                message.save(update_fields=changed)
+            fields += changed
 
         referer = _widget_referer(message, parsed)
         if referer:
             report.add("message widget-referer", message.id)
-            if apply:
-                message.postmark = {
-                    **(message.postmark or {}),
-                    "widget-referer": referer,
-                }
-                message.save(update_fields=["postmark"])
+            message.postmark = {**(message.postmark or {}), "widget-referer": referer}
+            fields.append("postmark")
 
         if (first_msgid(parsed.get("messageId")) or None) != message.mime_id:
             report.add("differs, kept: Message-ID", message.id)
@@ -388,22 +417,25 @@ class Command(BaseCommand):
             and _parsed_recipients(parsed) != recipients[message.id]
         ):
             report.add("differs, kept: recipients", message.id)
+        return fields
 
     @staticmethod
-    def _refresh(thread, source, parsed, renamed):
-        """Recompute the thread on the instance; return the fields changed."""
+    def _refresh(thread, source, parsed, renamed, stats):
+        """Recompute the thread on the instance, its stats too when
+        ``stats``; return the fields changed."""
         before = {
             field: getattr(thread, field)
             for field in ("subject", *models.Thread.STATS_FIELDS)
         }
         if thread.subject in renamed:
             thread.subject = renamed[thread.subject]
-        thread.update_stats(
-            source_message=source,
-            source_parsed_email=parsed,
-            force_snippet=True,
-            save=False,
-        )
+        if stats:
+            thread.update_stats(
+                source_message=source,
+                source_parsed_email=parsed,
+                force_snippet=True,
+                save=False,
+            )
         return [
             field for field, value in before.items() if getattr(thread, field) != value
         ]

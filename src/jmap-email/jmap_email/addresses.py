@@ -92,6 +92,11 @@ def is_valid_addr_spec(addr: str | None) -> bool:
         return False
     if any(c in STRIPPED_HEADER_CHARS for c in addr):
         return False
+    # RFC 2047 §5 forbids an encoded-word in an addr-spec, and a broken one
+    # folded across a line (gh-114906) leaves residue such as
+    # ``_leak@evil.com?=``. The parser refuses these, so nothing composes one.
+    if "=?" in addr or "?=" in addr:
+        return False
     local, _, domain = addr.rpartition("@")
     if not local or not domain:
         return False

@@ -28,6 +28,7 @@ from jmap_email.helpers import (
     sent_at_to_datetime,
     single_from_address,
 )
+from jmap_email.options import ParseOptions
 from jmap_email.parser import parse_email
 
 
@@ -85,6 +86,17 @@ class TestSingleFromAddress:
         assert single_from_address({"from": [alice, alice]}) is None
         assert single_from_address({"from": [{"name": "x"}]}) is None
         assert single_from_address({"from": None}) is None
+        assert single_from_address({"from": [{"email": "not-an-email"}]}) is None
+        assert single_from_address({"from": [{"email": "a@x.com, b@y.com"}]}) is None
+
+    def test_parse_options_are_applied(self):
+        """The From field is read again under the caller's options: an
+        address the parse dropped for being over the cap is no author."""
+        tight = ParseOptions(max_address_list_bytes=8)
+        parsed = parse_email(b"From: a@example.com\r\n\r\nbody\r\n", options=tight)
+        assert parsed["from"] is None
+        assert single_from_address(parsed, options=tight) is None
+        assert single_from_address(parsed) == {"name": None, "email": "a@example.com"}
 
     @pytest.mark.parametrize("value", [None, 5, "a@x.com", [], {"headers": "x"}])
     def test_never_raises(self, value):

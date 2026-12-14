@@ -1601,7 +1601,11 @@ def test_line_breaking_characters_in_labels_become_spaces():
     assert imported_flags == {"is_unread": True}
 
 
-@pytest.mark.parametrize("continuation", [b" , Trash, Starred, secret", b"\t, Spam"])
+@pytest.mark.parametrize(
+    "continuation",
+    # The parser reads a lone CR at the start of a line as a space.
+    [b" , Trash, Starred, secret", b"\t, Spam", b"\r, Trash, Starred"],
+)
 @pytest.mark.parametrize("line_end", [b"\n", b"\r\n"])
 def test_leading_continuation_line_cannot_extend_injected_headers(
     continuation, line_end
@@ -1638,6 +1642,16 @@ def test_strip_stale_headers_lone_cr_is_text():
     raw = b"Subject: x\rX-Gmail-Labels: Trash, Starred\nFrom: a@example.com\n\nbody\n"
     assert _strip_stale_headers(raw) == raw
     _, (_, imported_flags) = reimport_flags(raw, is_unread=False)
+    assert imported_flags == {"is_unread": False}
+
+
+def test_strip_stale_headers_drops_a_cr_led_fold_of_a_stripped_header():
+    raw = b"X-Gmail-Labels: Inbox\n\r, Trash, Starred\nSubject: x\n\nbody\n"
+    assert _strip_stale_headers(raw) == b"Subject: x\n\nbody\n"
+    _, (imported_labels, imported_flags) = reimport_flags(
+        raw, is_unread=False, labels=["mine"]
+    )
+    assert imported_labels == {"mine"}
     assert imported_flags == {"is_unread": False}
 
 

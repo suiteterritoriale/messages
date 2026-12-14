@@ -10,8 +10,11 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
 import pytest
+from jmap_email import parse_email
 
 from core import factories, models
+from core.management.commands.reparse_messages import _snippet_source
+from core.mda.utils import message_snippet
 
 pytestmark = pytest.mark.django_db
 
@@ -228,11 +231,70 @@ def test_a_large_blob_is_not_read():
 
     get_content.assert_not_called()
     assert f"skipped: large blob: 1 ({message.id})" in output
-    assert f"thread skipped: large latest blob: 1 ({thread.id})" in output
+    assert f"thread stats skipped: large latest blob: 1 ({thread.id})" in output
     message.refresh_from_db()
     thread.refresh_from_db()
     assert message.subject == _OLD_SUBJECT
     assert thread.subject == _OLD_SUBJECT
+
+
+def test_a_thread_is_renamed_when_its_latest_blob_is_skipped():
+    """A later run no longer sees the old subject of the message, so the
+    thread is renamed with it, its stats left as they are."""
+    thread, message = _thread()
+    latest = factories.MessageFactory(
+        thread=thread,
+        sender=message.sender,
+        raw_mime=b"From: bob@example.com\r\nSubject: Other\r\n\r\nx\r\n",
+        subject="Other",
+        is_sender=False,
+    )
+    models.Blob.objects.filter(id=latest.blob_id).update(size=2 * 1024 * 1024)
+
+    output, _writes = _run("--apply", "--max-blob-size", "1")
+
+    assert f"thread stats skipped: large latest blob: 1 ({thread.id})" in output
+    message.refresh_from_db()
+    thread.refresh_from_db()
+    assert message.subject == "invoicefdp.exe"
+    assert thread.subject == "invoicefdp.exe"
+
+
+def test_a_message_is_renamed_with_its_thread_or_not_at_all():
+    _thread_, message = _thread()
+
+    with (
+        patch.object(models.Thread, "save", side_effect=RuntimeError("killed")),
+        pytest.raises(RuntimeError),
+    ):
+        _run("--apply")
+
+    message.refresh_from_db()
+    assert message.subject == _OLD_SUBJECT
+
+
+def test_a_dry_run_says_what_it_cannot_report():
+    _thread()
+
+    output, _writes = _run()
+
+    assert "only reported with --apply" in output
+
+
+def test_the_snippet_source_holds_no_attachment():
+    raw = (
+        b"From: bob@example.com\r\nMIME-Version: 1.0\r\n"
+        b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+        b"--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n"
+        b"--b\r\nContent-Type: application/pdf\r\n"
+        b"Content-Disposition: attachment; filename=a.pdf\r\n\r\n"
+        + b"x" * 10_000
+        + b"\r\n--b--\r\n"
+    )
+    parsed = parse_email(raw, extensions=True, body_values=False)
+    source = _snippet_source(parsed)
+    assert set(source) == {"preview", "textBody", "htmlBody"}
+    assert message_snippet(source) == message_snippet(parsed) == "hello"
 
 
 def test_sleep_pauses_after_each_batch():

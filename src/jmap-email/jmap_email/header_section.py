@@ -68,6 +68,10 @@ def read_header_section(raw: bytes) -> tuple[bytes, bytes, list[str]]:
                 defects.append("FirstHeaderLineIsContinuationDefect")
                 changed = True
         elif (field := _FIELD_RE.match(content)) is not None:
+            if field.end() != len(field.group(1)) + 1:
+                # dkimpy refuses the field, and skips ``From :`` as an mbox
+                # line: a signer would sign the message without it.
+                defects.append("WhiteSpaceBeforeColonDefect")
             rewritten = field.group(1) + b":" + content[field.end() :] + line_end
             changed = changed or rewritten != line
             out.append(rewritten)

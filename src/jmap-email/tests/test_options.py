@@ -148,6 +148,19 @@ class TestCustomOptionsOnParseEmail:
         deep = ParseOptions(max_mime_nesting_depth=50)
         assert self._texts(parse_email(raw, options=deep)) == ["deep"]
 
+    @pytest.mark.parametrize(("levels", "texts"), [(32, ["deep"]), (33, [])])
+    def test_the_parts_of_the_deepest_multipart_split_are_kept(self, levels, texts):
+        """32 levels: the deepest, at depth 31, is split, so its text part
+        is kept, in ``bodyStructure`` too. 33: the deepest is not split."""
+        parsed = parse_email(self._nested_multipart(levels), body_structure=True)
+        assert self._texts(parsed) == texts
+        node = parsed["bodyStructure"]
+        while node["subParts"]:
+            node = node["subParts"][0]
+        assert (node["type"], node["size"] > 0) == (
+            ("text/plain", True) if texts else ("multipart/mixed", False)
+        )
+
     def test_parts_past_5000_are_the_callers_choice(self):
         raw = self._flat_multipart(6000)
         parsed = parse_email(raw, options=ParseOptions(max_mime_parts=7000))
@@ -239,6 +252,30 @@ class TestCustomOptionsOnParseAddresses:
         result = parse_addresses(addresses, options=tight)
         # 200 bytes of address-list text only fits a handful of entries.
         assert len(result) < 20
+
+    def test_address_cap_counts_bytes(self):
+        """24 characters, 26 bytes in UTF-8."""
+        tight = ParseOptions(max_address_list_bytes=24)
+        value = "é@x.example, à@x.example"
+        assert parse_addresses(value, options=tight) == [("", "é@x.example")]
+        assert len(parse_addresses(value, options=ParseOptions())) == 2
+
+    def test_lone_surrogate_from_a_caller_is_counted_and_cut(self):
+        tight = ParseOptions(max_address_list_bytes=16)
+        value = "a@x.example, \ud800b@x.example"
+        assert parse_addresses(value, options=tight) == [("", "a@x.example")]
+
+    def test_address_cap_counts_the_bytes_of_repeated_fields(self):
+        """Repeated To fields are joined, then capped: 23 characters, 25
+        bytes."""
+        raw = "From: a@b.c\r\nTo: é@x.example\r\nTo: à@x.example\r\n\r\nx\r\n"
+        parsed = parse_email(
+            raw.encode(),
+            options=ParseOptions(max_address_list_bytes=23),
+            extensions=True,
+        )
+        assert [a["email"] for a in parsed["to"]] == ["é@x.example"]
+        assert "AddressListTruncatedDefect" in parsed["_ext"]["defects"]
 
 
 class TestNoCrossCallContamination:

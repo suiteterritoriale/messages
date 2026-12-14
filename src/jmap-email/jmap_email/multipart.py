@@ -29,6 +29,7 @@ not followed: it gives parts that rspamd scans and that are not shown.
 
 import binascii
 import bisect
+import itertools
 import re
 from typing import NamedTuple
 
@@ -340,6 +341,21 @@ def boundary(media: MediaType) -> str:
     return plain or ""
 
 
+def boundary_values(media: MediaType) -> list[str]:
+    """The values of the ``boundary`` and ``boundary*`` parameters, as
+    written, in order. The pieces of a continued one are left out."""
+    return [
+        param.value
+        for param in media.params
+        if param.name == "boundary"
+        or (
+            (match := _RFC2231_NAME_RE.fullmatch(param.name)) is not None
+            and match.group(1) == "boundary"
+            and not match.group(2)
+        )
+    ]
+
+
 def is_boundary_piece(name: str) -> bool:
     """Whether a parameter is a piece of an RFC 2231 continued ``boundary``:
     ``boundary*0``, ``boundary*1*``..."""
@@ -425,9 +441,12 @@ class Delimiters:
         self.lines: list[Delimiter] = []
         self.starts: list[int] = []
         self.by_key: dict[bytes, list[int]] = {}
-        dashes = ([0] if body.startswith(b"--") else []) + [
-            match.start() + 1 for match in _DELIMITER_RE.finditer(body)
-        ]
+        # Read as they are found: a list of every ``--`` line start would
+        # take over 100 MB for a 10 MiB body of them.
+        dashes = itertools.chain(
+            [0] if body.startswith(b"--") else [],
+            (match.start() + 1 for match in _DELIMITER_RE.finditer(body)),
+        )
         for dash in dashes:
             if len(self.lines) >= limit:
                 break

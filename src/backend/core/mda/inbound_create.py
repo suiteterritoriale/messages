@@ -528,8 +528,8 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
         sender = single_from_address(parsed_email)
         if sender is None:
             logger.warning(
-                "Inbound message for %s has no single From address, using %s.",
-                recipient_email,
+                "Inbound message for mailbox %s has no single From address, using %s.",
+                mailbox.id,
                 UNKNOWN_SENDER,
             )
             sender_email = UNKNOWN_SENDER

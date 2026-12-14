@@ -122,3 +122,17 @@ def mime_header_refusal(parsed_email) -> dict[str, str] | None:
     return _defect_refusal(
         parsed_email, "duplicate_headers", _REPEATED_MIME_HEADER_DETAILS
     )
+
+
+def signing_refusal(parsed_email) -> dict[str, str] | None:
+    """Refuse a message to sign with white space before a field's colon.
+
+    We read ``From : x`` as a From field, as receivers must (RFC 5322
+    §4.5.8). dkimpy refuses such a field, and skips ``From : x`` as an mbox
+    line: the message would go out unsigned, or signed without its From.
+    """
+    return _defect_refusal(
+        parsed_email,
+        "malformed_headers",
+        {"WhiteSpaceBeforeColonDefect": "A header has white space before its colon"},
+    )

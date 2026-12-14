@@ -96,9 +96,21 @@ def test_duplicate_content_type(second, expected):
         ),
         (b"Content-Type: /", b"Content-Type: ;", False),
         (b"Content-Type: text/plain", b"Content-Type: text/html", True),
+        # RFC 2046 §4.1.2: a charset is read without case.
         (
             b"Content-Type: text/plain; charset=utf-8",
             b"Content-Type: text/plain; charset=UTF-8",
+            False,
+        ),
+        (
+            b"Content-Type: text/plain; Name=A.pdf",
+            b"Content-Type: text/plain; name=a.pdf",
+            True,
+        ),
+        # The first charset of one, the first of the other: two readings.
+        (
+            b"Content-Type: text/plain; charset=us-ascii; charset=utf-8",
+            b"Content-Type: text/plain; charset=utf-8; charset=us-ascii",
             True,
         ),
         (b"Content-Type: text/plain", b"Content-Type: /", True),
@@ -128,6 +140,10 @@ def test_conflicting_mime_headers(first, second, conflicting):
     [
         (b'boundary="x"; boundary=x', False),
         (b'boundary="x"; boundary="y"', True),
+        # Two to us and rspamd, one ("x boundary=y") to the stdlib.
+        (b"boundary=x boundary=y", True),
+        (b"boundary=x boundary=x", False),
+        (b"boundary=x; boundary*=utf-8''y", True),
     ],
 )
 def test_conflicting_boundary_parameters(params, conflicting):
@@ -504,6 +520,60 @@ class TestAttachmentNameAmbiguity:
             b'Content-Disposition: attachment; filename="r.pdf"\n'
         )
         assert "ConflictingAttachmentNameDefect" not in defects_of(raw)
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            # Thunderbird's default (mail.strictly_mime.parm_folding = 1).
+            b'Content-Type: application/pdf; name="=?UTF-8?Q?r=C3=A9sum=C3=A9.pdf?="\n'
+            b"Content-Disposition: attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf\n",
+            b'Content-Type: application/pdf; name="=?UTF-8?B?csOpc3Vtw6kucGRm?="\n'
+            b"Content-Disposition: attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf\n",
+            b'Content-Type: application/pdf; name="=?utf-8?Q?resume.pdf?="\n'
+            b'Content-Disposition: attachment; filename="resume.pdf"\n',
+        ],
+    )
+    def test_names_are_compared_decoded(self, headers):
+        defects = defects_of(self._one_part(headers))
+        assert "ConflictingAttachmentNameDefect" not in defects
+        assert "ConflictingAttachmentExtensionDefect" not in defects
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            b'Content-Type: application/octet-stream; name="=?utf-8?B?c2FmZS5wZGY=?="\n'
+            b"Content-Disposition: attachment;"
+            b' filename="=?utf-8?B?ZGFuZ2VyLmV4ZQ==?="\n',
+            b"Content-Type: application/octet-stream; name=r.pdf; name=r.exe\n",
+            # Two to us and rspamd, one ("r.pdf name=r.exe") to the stdlib.
+            b"Content-Type: application/octet-stream; name=r.pdf name=r.exe\n",
+            b"Content-Type: application/octet-stream\n"
+            b"Content-Disposition: attachment; filename=r.pdf\n"
+            b"Content-Disposition: attachment; filename=r.exe\n",
+        ],
+    )
+    def test_every_name_is_compared(self, headers):
+        assert "ConflictingAttachmentExtensionDefect" in defects_of(
+            self._one_part(headers)
+        )
+
+    def test_unreadable_second_disposition_keeps_the_names_read(self):
+        """An RFC 2231 section number past the int digit limit makes the
+        stdlib's parameter accessors raise."""
+        raw = self._one_part(
+            b"Content-Type: application/octet-stream; name=r.pdf\n"
+            b"Content-Disposition: attachment; filename=r.exe\n"
+            b"Content-Disposition: attachment; filename*" + b"9" * 5000 + b"=x\n"
+        )
+        assert "ConflictingAttachmentExtensionDefect" in defects_of(raw)
+
+    def test_names_after_an_unreadable_disposition_are_read(self):
+        raw = self._one_part(
+            b"Content-Type: application/octet-stream; name=r.pdf\n"
+            b"Content-Disposition: attachment; filename*" + b"9" * 5000 + b"=x\n"
+            b"Content-Disposition: attachment; filename=r.exe\n"
+        )
+        assert "ConflictingAttachmentExtensionDefect" in defects_of(raw)
 
 
 class TestBodiesAreShownAsRspamdDecodesThem:

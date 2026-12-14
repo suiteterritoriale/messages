@@ -20,7 +20,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from .addresses import STRIPPED_HEADER_CHARS
+from .addresses import STRIPPED_HEADER_CHARS, is_valid_addr_spec
+from .options import DEFAULT_PARSE_OPTIONS, ParseOptions
 from .parser import _RFC5322_SINGLETON_HEADERS, parse_address
 from .types import EmailAddress
 
@@ -85,7 +86,9 @@ def first_address_name(addrs: Any) -> str:
     return (entry.get("name") if entry else "") or ""
 
 
-def single_from_address(email: Any) -> EmailAddress | None:
+def single_from_address(
+    email: Any, *, options: ParseOptions = DEFAULT_PARSE_OPTIONS
+) -> EmailAddress | None:
     """Return the author of *email* when it names exactly one, else None.
 
     Use this, not the first entry of ``email["from"]``, wherever the
@@ -98,8 +101,9 @@ def single_from_address(email: Any) -> EmailAddress | None:
 
     For a parsed message (it has ``headers``), the raw From field is
     parsed again with :func:`jmap_email.parse_address`, which accepts
-    exactly one mailbox. Otherwise ``email["from"]`` must hold exactly
-    one entry.
+    exactly one mailbox; pass the ``options`` it was parsed with.
+    Otherwise ``email["from"]`` must hold exactly one entry, a valid
+    addr-spec.
     """
     if not isinstance(email, dict):
         return None
@@ -111,7 +115,7 @@ def single_from_address(email: Any) -> EmailAddress | None:
         ]
         if len(values) != 1 or not isinstance(values[0], str):
             return None
-        name, address = parse_address(values[0])
+        name, address = parse_address(values[0], options=options)
         return {"name": name or None, "email": address} if address else None
     addrs = email.get("from")
     if not isinstance(addrs, list) or len(addrs) != 1:
@@ -120,7 +124,7 @@ def single_from_address(email: Any) -> EmailAddress | None:
     if (
         isinstance(entry, dict)
         and isinstance(entry.get("email"), str)
-        and entry["email"].strip()
+        and is_valid_addr_spec(entry["email"])
     ):
         return cast(EmailAddress, entry)
     return None

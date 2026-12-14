@@ -4635,15 +4635,18 @@ class TestPartType:
         assert [p["type"] for p in parsed["htmlBody"]] == ["text/html"]
 
     def test_truncated_stub_type_is_read_the_same_way(self):
+        """A stub is only made for a tree split under looser options than
+        the walk's: ``_fill`` keeps no part the walk would cut."""
         inner = _multipart(
             b"mixed", b"c", b"Content-Type: application/x\x0bevil\r\n\r\nx"
         )
-        parsed = _parse(
-            _multipart(b"mixed", b"b", inner),
-            body_structure=True,
-            options=ParseOptions(max_mime_nesting_depth=1),
+        message, _defects = parser_module._read_message(
+            _HEAD + _multipart(b"mixed", b"b", inner)
         )
-        stub = parsed["bodyStructure"]["subParts"][0]["subParts"][0]
+        structure = parser_module._build_body_structure(
+            message, ParseOptions(max_mime_nesting_depth=0)
+        )
+        stub = structure["subParts"][0]["subParts"][0]
         assert stub["size"] == 0
         assert stub["type"] == "application/octet-stream"
 
@@ -4672,7 +4675,8 @@ class TestHeaderSection:
         assert parsed["subject"] == "hi"
         assert parsed["to"] == [{"name": None, "email": "b@x.example"}]
         assert [h["name"] for h in parsed["headers"]] == ["From", "Subject", "To"]
-        assert parsed["_ext"]["defects"] == []
+        # For a signer: dkimpy refuses the field.
+        assert parsed["_ext"]["defects"] == ["WhiteSpaceBeforeColonDefect"]
 
     def test_from_with_white_space_is_a_from(self):
         """dkimpy skips it as an mbox line; rspamd reads a From. Read as one,
@@ -5115,7 +5119,29 @@ class TestAlternativeRouting:
 
 
 class TestBodyStructureDepthCap:
-    def test_node_past_depth_cap_is_a_stub(self):
+    def test_walks_and_split_keep_the_same_parts(self):
+        """``max_mime_parts`` counts the message: with 2, one part is kept,
+        by the split and by both walks."""
+        raw = _multipart(b"mixed", b"A", _plain(b"one"), _plain(b"two"))
+        options = ParseOptions(max_mime_parts=2)
+        message, _defects = parser_module._read_message(_HEAD + raw, options)
+        assert len(message.get_payload()) == 1
+        parsed = _parse(raw, body_structure=True, options=options)
+        assert [v["value"] for v in parsed["bodyValues"].values()] == ["one"]
+        assert [p["size"] for p in parsed["bodyStructure"]["subParts"]] == [3]
+
+    def test_walks_cut_a_tree_split_under_looser_options(self):
+        raw = _multipart(b"mixed", b"A", _plain(b"one"), _plain(b"two"))
+        message, _defects = parser_module._read_message(_HEAD + raw)
+        tight = ParseOptions(max_mime_parts=2)
+        structure = parser_module._build_body_structure(message, tight)
+        assert len(structure["subParts"]) == 1
+        content = parser_module._parse_message_content(message, options=tight)
+        assert len(content["textBody"]) == 1
+
+    def test_multipart_past_depth_cap_is_shown_without_its_parts(self):
+        """B, at the deepest level allowed, is split; C, one below, is not:
+        it is shown with its fields and no parts."""
         raw = _multipart(
             b"mixed",
             b"A",
@@ -5128,22 +5154,12 @@ class TestBodyStructureDepthCap:
         assert middle["headers"] == [
             {"name": "Content-Type", "value": 'multipart/mixed; boundary="B"'}
         ]
-        assert middle["subParts"] == [
-            {
-                "partId": None,
-                "blobId": None,
-                "type": "multipart/mixed",
-                "size": 0,
-                "name": None,
-                "charset": None,
-                "disposition": None,
-                "cid": None,
-                "language": None,
-                "location": None,
-                "headers": [],
-                "subParts": [],
-            }
+        [deepest] = middle["subParts"]
+        assert deepest["headers"] == [
+            {"name": "Content-Type", "value": 'multipart/mixed; boundary="C"'}
         ]
+        assert deepest["subParts"] == []
+        assert parsed["bodyValues"] == {}
 
 
 class TestPreviewDisabled:

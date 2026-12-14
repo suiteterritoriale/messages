@@ -23,7 +23,11 @@ mkdir -p messages_backend && touch messages_backend/__init__.py
 # project and its lock at the new place.
 mv src/jmap-email ./jmap-email
 sed -i 's#"\.\./jmap-email"#"jmap-email"#' pyproject.toml uv.lock
-! grep -q '\.\./jmap-email' pyproject.toml uv.lock
+# Not "! grep": errexit ignores a negated command.
+if grep -q '\.\./jmap-email' pyproject.toml uv.lock; then
+    echo "jmap-email is still at ../jmap-email in pyproject.toml or uv.lock" >&2
+    exit 1
+fi
 
 # Download Caddy binary
 CADDY_VERSION="2.11.9"

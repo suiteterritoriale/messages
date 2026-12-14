@@ -33,6 +33,7 @@ from core.services.importer.mbox import (
     unescape_from_lines,
 )
 from core.services.importer.pst import (
+    PST_PLAN_VERSION,
     X500Map,
     _collect_pst_plan,
     reconstruct_eml,
@@ -637,11 +638,41 @@ class TestRunPst:
                 file_key=file_key,
             )
             success, failure, total = run_pst(
-                channel, {"cursor": 7, "success": 7, "failure": 0}
+                channel,
+                {
+                    "pst_plan": PST_PLAN_VERSION,
+                    "cursor": 7,
+                    "success": 7,
+                    "failure": 0,
+                },
             )
             assert (success, failure, total) == (14, 0, 14)
             # Only the 7 messages past the cursor were actually delivered.
             assert models.Message.objects.filter(channel=channel).count() == 7
+        finally:
+            s3_client.delete_object(Bucket=storage.bucket_name, Key=file_key)
+
+    @pytest.mark.parametrize("pst_plan", [None, PST_PLAN_VERSION - 1])
+    def test_cursor_of_another_plan_is_dropped(self, mailbox, user, pst_plan):
+        """A cursor saved under another plan may point past messages the new
+        plan put before it: the run starts again from the first one."""
+        file_key, storage, s3_client = _upload_pst_to_s3("Outlook.pst")
+        try:
+            channel = create_import_channel(
+                recipient=mailbox,
+                user=user,
+                source_type=enums.ImportSource.PST.value,
+                file_key=file_key,
+            )
+            state = {"cursor": 7, "success": 7, "failure": 3}
+            if pst_plan is not None:
+                state["pst_plan"] = pst_plan
+
+            success, failure, total = run_pst(channel, state)
+
+            assert (success, failure, total) == (14, 0, 14)
+            assert models.Message.objects.filter(channel=channel).count() == 14
+            assert read_state(channel.id)["pst_plan"] == PST_PLAN_VERSION
         finally:
             s3_client.delete_object(Bucket=storage.bucket_name, Key=file_key)
 
