@@ -46,6 +46,15 @@ _REPLY_RESERVE_SECONDS = float(settings.PYMTA_REPLY_RESERVE_SECONDS)
 _FORBIDDEN_HOSTNAME_CHARS = frozenset({"\r", "\n", "\x00", "\t"})
 
 
+# Replies for a permanent MDA refusal that names its ``reason``. Gmail's code
+# and wording for the same refusals, so a sender's postmaster recognises them.
+# Any other reason gets the generic 554.
+_REASON_REPLIES = {
+    "duplicate_headers": "550 5.7.1 Message not RFC 5322 compliant: duplicate headers",
+    "malformed_headers": "550 5.7.1 Message not RFC 5322 compliant: malformed headers",
+}
+
+
 # Unknown recipients a session may name while the server is close to full
 # (see IPGate.under_stress): the sessions that collect refusals are the first
 # to give their slot back.
@@ -460,4 +469,6 @@ class InboundHandler:
             return Reply("451 4.3.0 Delivery temporarily unavailable", logged=True)
         metrics.MESSAGES_TOTAL.labels(result="rejected_perm").inc()
         _log_outcome(connection, started, "rejected", size, status=result.status_code)
-        return Reply("554 5.6.0 Message rejected by delivery agent", logged=True)
+        reason = result.payload.get("reason")
+        reply = _REASON_REPLIES.get(reason) if isinstance(reason, str) else None
+        return Reply(reply or "554 5.6.0 Message rejected by delivery agent", logged=True)

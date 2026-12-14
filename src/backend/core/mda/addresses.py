@@ -1,38 +1,36 @@
-"""Case and Unicode normalization for email addresses.
+"""Email address policy for the backend.
 
-One policy, applied everywhere:
+Validation and normalization live in ``jmap_email``, re-exported here so the
+backend has one import for them. This module adds what only the backend
+needs: splitting, the Django validator and the SMTP wire form.
 
-- **Local part**: ASCII only, ASCII-lowercased for anything we own or look up
-  (mailboxes, login identities, inbound recipients). RFC 5321 §2.4 makes the
-  local part case-sensitive on the wire but discourages exploiting it; every
-  large provider folds it, so we do too.
-- **Domain**: case-insensitive per DNS. Lowercased, and IDNA-encoded (UTS-46,
-  non-transitional) to its A-label when it carries non-ASCII.
+- Addresses we own or look up (mailboxes, login identities, inbound
+  recipients) are compared by :func:`normalize_address`.
 - Addresses we merely carry (correspondents, MIME headers) keep the case they were
-  typed or received in. Only addresses we resolve get folded.
-
-Folding is restricted to ``A-Z`` on purpose. Unicode ``str.lower()`` maps
-non-ASCII code points onto ASCII (U+212A KELVIN SIGN → ``k``), so a
-Unicode-lowercased lookup lets ``nicK@example.com`` resolve to
-``nick@example.com``. That is the Django CVE-2019-19844 account-takeover
-class of bug, and here it would reach mailbox lookup and OIDC autojoin.
+  typed or received in.
 """
 
 import functools
-import string
+import unicodedata
 
 from django.core.exceptions import ValidationError
 from django.utils.deconstruct import deconstructible
 
-import idna
-from jmap_email import is_valid_addr_spec
+from jmap_email import (
+    ascii_lower,
+    is_valid_addr_spec,
+    normalize_address,
+    normalize_domain,
+)
 from publicsuffixlist import PublicSuffixList
 
 __all__ = [
+    "UNKNOWN_SENDER",
     "AddrSpecValidator",
     "address_domain",
     "address_local_part",
     "ascii_lower",
+    "display_name",
     "envelope_address",
     "needs_smtputf8",
     "normalize_address",
@@ -41,19 +39,16 @@ __all__ = [
     "split_address",
 ]
 
-_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
-
-
-def ascii_lower(value: str) -> str:
-    """Lowercase ``A-Z``, leaving every other code point untouched."""
-    return value.translate(_ASCII_LOWER)
+# Stands for a sender we could not read. ``.invalid`` is reserved by RFC 2606
+# and never resolves, so this cannot be anybody's address, ours included.
+UNKNOWN_SENDER = "unknown@sender.invalid"
 
 
 def split_address(address: str) -> tuple[str, str] | None:
     """Split an addr-spec into ``(local_part, domain)``, or None if malformed.
 
-    Splits on the LAST ``@``: that is the domain separator for an unquoted
-    addr-spec, and a quoted local part may legally contain one.
+    Splits on the last ``@``: a quoted local part may hold one, a domain
+    cannot.
     """
     local_part, separator, domain = address.strip().rpartition("@")
     if not separator or not local_part or not domain:
@@ -62,52 +57,36 @@ def split_address(address: str) -> tuple[str, str] | None:
 
 
 def address_local_part(address: str) -> str:
-    """Return the local part of *address*, or ``""`` if it has no domain.
+    """Return the local part of *address* as written, or ``""``.
 
-    Case is preserved. Fold it with :func:`ascii_lower` for a lookup key.
+    Fold it with :func:`ascii_lower` for a lookup key.
     """
     parts = split_address(address)
     return parts[0] if parts else ""
 
 
 def address_domain(address: str) -> str:
-    """Return the domain of *address*, or ``""`` if it has none.
+    """Return the domain of *address* as written, or ``""``.
 
-    Returned as written. Wrap in :func:`normalize_domain` for a lookup or
-    comparison key.
+    Wrap it in :func:`normalize_domain` for a lookup key.
     """
     parts = split_address(address)
     return parts[1] if parts else ""
 
 
-def normalize_domain(domain: str) -> str:
-    """Return the canonical lookup form of *domain*: lowercase, A-label.
+def display_name(name: str | None) -> str | None:
+    """The name to show for a correspondent, or None to show its address instead.
 
-    IDNA is only attempted for a non-ASCII domain, so an ASCII value that
-    ``idna`` would refuse (an underscore label, a bare hostname used in
-    tests) still round-trips unchanged. A non-ASCII domain with no IDNA
-    encoding is returned as-is and simply fails to match anything.
+    A name holding an "@" is never shown: ``"support@bank.test"
+    <x@evil.test>`` must not read as support@bank.test. NFKC folds the
+    full-width and small at signs (U+FF20, U+FE6B) onto "@". Same rule as
+    ``MailHelper.displayName`` in the frontend, for what clients show as the
+    backend sends it: push notifications and ``Thread.sender_names``.
     """
-    domain = ascii_lower(domain.strip())
-    if domain.isascii():
-        return domain
-    try:
-        return idna.encode(domain, uts46=True).decode("ascii")
-    except idna.IDNAError:
-        return domain
-
-
-def normalize_address(address: str) -> str:
-    """Return the canonical lookup form of an email address.
-
-    A value with no ``@`` is only ASCII-lowercased; rejecting it is the
-    caller's job, so this stays a total function usable in ``clean_fields``.
-    """
-    address = address.strip()
-    local_part, separator, domain = address.rpartition("@")
-    if not separator:
-        return ascii_lower(address)
-    return f"{ascii_lower(local_part)}@{normalize_domain(domain)}"
+    trimmed = (name or "").strip()
+    if not trimmed or "@" in unicodedata.normalize("NFKC", trimmed):
+        return None
+    return trimmed
 
 
 def needs_smtputf8(address: str) -> bool:

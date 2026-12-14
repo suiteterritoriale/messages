@@ -322,7 +322,7 @@ class TestMTAInboundEmail:
         # The MTA path bakes an authoritative Return-Path (envelope MAIL FROM;
         # "<>" for the null sender here) onto the bytes before parsing.
         mock_parse.assert_called_once_with(
-            b"Return-Path: <>\r\n" + TRACE + sample_email
+            b"Return-Path: <>\r\n" + TRACE + sample_email, extensions=True
         )
 
         assert mock_deliver.call_count == len(recipients)
@@ -538,9 +538,304 @@ class TestMTAInboundEmail:
         # The MTA path bakes an authoritative Return-Path (envelope MAIL FROM;
         # "<>" for the null sender here) onto the bytes before parsing.
         mock_parse.assert_called_once_with(
-            b"Return-Path: <>\r\n" + TRACE + sample_email
+            b"Return-Path: <>\r\n" + TRACE + sample_email, extensions=True
         )
         mock_deliver.assert_not_called()  # Delivery should not be attempted
+
+    @pytest.mark.parametrize(
+        "raw,reason,detail",
+        [
+            (
+                b"From: a@x.example\r\nFrom: b@x.example\r\nSubject: s\r\n\r\nb\r\n",
+                "duplicate_headers",
+                "Headers allowed once are repeated: from",
+            ),
+            (
+                b"From: a@x.example\r\nSubject: s\r\nsubject: t\r\n\r\nb\r\n",
+                "duplicate_headers",
+                "Headers allowed once are repeated: subject",
+            ),
+            (
+                b"From: a@x.example\r\nTo: b@x.example\r\nCC: c@x.example\r\n"
+                b"To: d@x.example\r\ncc: e@x.example\r\n\r\nb\r\n",
+                "duplicate_headers",
+                "Headers allowed once are repeated: cc, to",
+            ),
+            # RFC 5322 §4.5.8 syntax: a second From.
+            (
+                b"From: a@x.example\r\nFrom :b@x.example\r\n\r\nb\r\n",
+                "duplicate_headers",
+                "Headers allowed once are repeated: from",
+            ),
+            # A folded first line would extend the Received line we add.
+            (
+                b" From: b@x.example\r\nFrom: a@x.example\r\n\r\nb\r\n",
+                "malformed_headers",
+                "The message starts with a folded line",
+            ),
+            # We stop at a line that is not a field; rspamd skips it.
+            (
+                b"From: a@x.example\r\nNot a field\r\nX-B: c\r\n\r\nb\r\n",
+                "malformed_headers",
+                "A header line is not a header field",
+            ),
+            # rspamd ends the line at a lone CR; dkimpy and we do not. pymta
+            # turns it into CRLF, the deprecated Postfix image does not.
+            (
+                b"From: a@x.example\r\nX-A: b\rX-B: c\r\n\r\nb\r\n",
+                "malformed_headers",
+                "A header line holds a lone CR",
+            ),
+            # rspamd splits at the first "--" line; others do not split.
+            (
+                b"From: a@x.example\r\nContent-Type: multipart/mixed\r\n\r\n"
+                b"--x\r\n\r\nb\r\n--x--\r\n",
+                "malformed_headers",
+                "A multipart has no boundary",
+            ),
+            (
+                b"From: a@x.example\r\n"
+                b'Content-Type: multipart/mixed; boundary=""\r\n\r\n'
+                b"--x\r\n\r\nb\r\n--x--\r\n",
+                "malformed_headers",
+                "A multipart has no boundary",
+            ),
+            (
+                b"From: a@x.example\r\n"
+                b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+                b"--a\r\nContent-Type: multipart/alternative\r\n\r\n"
+                b"--x\r\n\r\nb\r\n--x--\r\n--a--\r\n",
+                "malformed_headers",
+                "A multipart has no boundary",
+            ),
+            # rspamd decodes a damaged encoded word otherwise than we do.
+            (
+                b"From: a@x.example\r\n"
+                b'Content-Type: multipart/mixed; boundary="=?utf-8?q?a=ZZb?="\r\n'
+                b"\r\n--a?b\r\n\r\nb\r\n--a?b--\r\n",
+                "malformed_headers",
+                "A boundary holds an encoded word",
+            ),
+            (
+                b"From: a@x.example\r\n"
+                b"Content-Type: multipart/mixed; boundary*0=a; boundary*1=b\r\n"
+                b"\r\n--ab\r\n\r\nb\r\n--ab--\r\n",
+                "malformed_headers",
+                "A boundary is split into RFC 2231 pieces",
+            ),
+            # rspamd takes the multipart, other readers the first or the last.
+            (
+                b"From: a@x.example\r\nContent-Type: text/plain\r\n"
+                b"Content-Type: multipart/mixed; boundary=z\r\n\r\n"
+                b"shown, not scanned\r\n--z\r\nContent-Type: text/html\r\n\r\n"
+                b"<p>x</p>\r\n--z--\r\n",
+                "duplicate_headers",
+                "Content-Type headers differ",
+            ),
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n"
+                b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n"
+                b"Content-Transfer-Encoding: 7bit\r\n\r\naGk=\r\n--b--\r\n",
+                "duplicate_headers",
+                "Content-Transfer-Encoding headers differ",
+            ),
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=a; boundary=b\r\n\r\n"
+                b"--a\r\n\r\nx\r\n--a--\r\n",
+                "duplicate_headers",
+                "Boundary parameters differ",
+            ),
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
+                b"Content-Type: application/pdf\r\n"
+                b'Content-Disposition: attachment; filename="r.pdf\x00.exe"\r\n'
+                b"\r\nx\r\n--a--\r\n",
+                "malformed_headers",
+                "A MIME header holds a NUL",
+            ),
+            # rspamd checks the extension of filename, the user saves filename*.
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
+                b"Content-Type: application/octet-stream\r\n"
+                b"Content-Disposition: attachment; filename=r.pdf;\r\n"
+                b" filename*=utf-8''r.exe\r\n\r\nx\r\n--a--\r\n",
+                "malformed_headers",
+                "An attachment is named with two different extensions",
+            ),
+        ],
+    )
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_message_read_differently_by_readers_is_refused(
+        self, mock_deliver, raw, reason, detail, api_client, valid_jwt_token
+    ):
+        """Refused while pymta still holds the session, so the sender is told."""
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json() == {
+            "status": "error",
+            "reason": reason,
+            "detail": detail,
+        }
+        mock_deliver.assert_not_called()
+
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_a_return_path_the_strip_misses_is_refused(
+        self, mock_deliver, api_client, valid_jwt_token
+    ):
+        """Should ``remove_mime_headers`` not take a field for one, the
+        message is refused rather than stored with it."""
+        raw = b"From: a@x.example\r\nReturn-Path: <evil@x.example>\r\n\r\nb\r\n"
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        with patch(
+            "core.api.viewsets.inbound.mta.remove_mime_headers",
+            side_effect=lambda raw_data, **_: raw_data,
+        ):
+            response = api_client.post(
+                "/api/v1.0/inbound/mta/deliver/",
+                data=raw,
+                content_type="message/rfc822",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json() == {
+            "status": "error",
+            "reason": "duplicate_headers",
+            "detail": "Headers allowed once are repeated: return-path",
+        }
+        mock_deliver.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "header",
+        [b"Return-Path: <evil@x.example>", b"return-path :<evil@x.example>"],
+    )
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_a_stripped_return_path_is_accepted(
+        self, mock_deliver, header, api_client, valid_jwt_token
+    ):
+        mock_deliver.return_value = True
+        raw = b"From: a@x.example\r\n" + header + b"\r\n\r\nb\r\n"
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert header not in mock_deliver.call_args[0][2]
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            b'From: a@x.example\r\nContent-Type: TEXT/plain; charset="us-ascii"\r\n'
+            b"Content-Type: text/plain; charset=us-ascii\r\n\r\nhi\r\n",
+            b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary=b; boundary="b"\r\n\r\n'
+            b"--b\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: 7bit\r\n"
+            b"Content-Transfer-Encoding: 7BIT\r\n\r\nhi\r\n--b--\r\n",
+        ],
+    )
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_mime_headers_repeated_with_the_same_value_are_accepted(
+        self, mock_deliver, raw, api_client, valid_jwt_token
+    ):
+        """Every reader reads them alike. Only ``/submit/`` refuses them."""
+        mock_deliver.return_value = True
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        mock_deliver.assert_called_once()
+
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_parser_extensions_are_not_passed_on(
+        self, mock_deliver, api_client, sample_email, valid_jwt_token
+    ):
+        mock_deliver.return_value = True
+        token = valid_jwt_token(
+            sample_email, {"original_recipients": ["recipient@example.com"]}
+        )
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=sample_email,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert "_ext" not in mock_deliver.call_args[0][1]
+
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_repeated_trace_headers_are_delivered(
+        self, mock_deliver, api_client, valid_jwt_token
+    ):
+        """Received and other repeatable fields stay allowed: every hop adds one."""
+        mock_deliver.return_value = True
+        raw = (
+            b"Received: from a\r\nReceived: from b\r\nFrom: a@x.example\r\n"
+            b"To: b@x.example\r\nSubject: s\r\n\r\nbody\r\n"
+        )
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        mock_deliver.assert_called_once()
+
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_white_space_before_a_colon_is_delivered(
+        self, mock_deliver, api_client, valid_jwt_token
+    ):
+        """RFC 822 allowed it, and RFC 5322 §4.5.8 still has receivers read
+        it. A forged Return-Path written that way is still stripped."""
+        mock_deliver.return_value = True
+        raw = (
+            b"Return-Path : <forged@evil.example>\r\nFrom: a@x.example\r\n"
+            b"To: b@x.example\r\nSubject\t: old mail\r\n\r\nbody\r\n"
+        )
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        parsed = mock_deliver.call_args[0][1]
+        assert parsed["subject"] == "old mail"
+        delivered = mock_deliver.call_args[0][2]
+        assert b"forged" not in delivered
+        assert [h["name"] for h in parsed["headers"]].count("Return-Path") == 1
 
     @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
     @patch("core.api.viewsets.inbound.mta.parse_email")
@@ -584,7 +879,7 @@ class TestMTAInboundEmail:
         # The MTA path bakes an authoritative Return-Path (envelope MAIL FROM;
         # "<>" for the null sender here) onto the bytes before parsing.
         mock_parse.assert_called_once_with(
-            b"Return-Path: <>\r\n" + TRACE + sample_email
+            b"Return-Path: <>\r\n" + TRACE + sample_email, extensions=True
         )
         assert mock_deliver.call_count == 2  # Called for both recipients
 
@@ -626,7 +921,7 @@ class TestMTAInboundEmail:
         # The MTA path bakes an authoritative Return-Path (envelope MAIL FROM;
         # "<>" for the null sender here) onto the bytes before parsing.
         mock_parse.assert_called_once_with(
-            b"Return-Path: <>\r\n" + TRACE + sample_email
+            b"Return-Path: <>\r\n" + TRACE + sample_email, extensions=True
         )
         assert mock_deliver.call_count == 2  # Called for both
 
@@ -841,7 +1136,7 @@ class TestMTAEnvelopedDelivery:
         assert response.json() == {"status": "ok", "delivered": 2}
         # The message is what follows the envelope line, and nothing else.
         stored = b"Return-Path: <sender@example.org>\r\n" + TRACE + sample_email
-        mock_parse.assert_called_once_with(stored)
+        mock_parse.assert_called_once_with(stored, extensions=True)
         for rcpt in recipients:
             mock_deliver.assert_any_call(
                 rcpt,

@@ -144,6 +144,7 @@ build: build-python-base ## build the project containers
 build-back-distroless: build-python-base ## build the distroless production image
 	@docker buildx build --load --target runtime-distroless-prod -t messages-distroless \
 		-f src/backend/Dockerfile \
+		--build-context jmap-email=src/jmap-email \
 		src/backend/
 .PHONY: build-back-distroless
 

@@ -19,7 +19,7 @@ from typing import Any
 from django.conf import settings
 
 from celery.utils.log import get_task_logger
-from jmap_email import first_address_email, parse_email
+from jmap_email import parse_email, single_from_address
 
 from core import models
 from core.mda.addresses import normalize_address
@@ -904,11 +904,11 @@ def _run_imap(channel, state) -> tuple[int, int, int]:
                 try:
                     is_sender = False
                     parsed_from = parse_email(raw)
-                    if parsed_from is not None:
-                        sender = first_address_email(parsed_from.get("from")) or ""
-                        is_sender = normalize_address(sender) == normalize_address(
-                            username
-                        )
+                    sender = single_from_address(parsed_from) if parsed_from else None
+                    if sender is not None:
+                        is_sender = normalize_address(
+                            sender["email"]
+                        ) == normalize_address(username)
                     if deliver(
                         raw,
                         recipient,

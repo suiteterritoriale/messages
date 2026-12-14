@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 from django.conf import settings
 
 from drf_spectacular.utils import extend_schema
-from jmap_email import ComposeError, compose_email, parse_address
+from jmap_email import ComposeError, compose_email, is_valid_addr_spec
 from rest_framework import status, viewsets
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.decorators import action
@@ -171,15 +171,12 @@ class InboundWidgetViewSet(viewsets.GenericViewSet):
                 status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             )
 
-        # Validate through the same parser the rest of the pipeline
-        # uses. ``parse_address`` is strict by default and returns
-        # ``("", "")`` on garbage input.
-        _, normalised_sender = parse_address(sender_email)
-        if not normalised_sender:
+        # A form field holds an address, not a mailbox with a display name.
+        sender_email = sender_email.strip() if isinstance(sender_email, str) else ""
+        if not is_valid_addr_spec(sender_email):
             return Response(
                 {"detail": "Invalid email format"}, status=status.HTTP_400_BAD_REQUEST
             )
-        sender_email = normalised_sender
 
         if not message_text:
             return Response(
@@ -206,13 +203,13 @@ class InboundWidgetViewSet(viewsets.GenericViewSet):
         # ``Return-Path`` (envelope MAIL FROM) and the widget ``Received`` are
         # immutable ingest facts → baked as headers in the one blob. The
         # sender-auth "none" baseline for widget mail is set structurally in the
-        # pipeline (``postmark["auth"]``), not baked here. ``X-StMsg-Widget-
-        # Referer`` stays a header (immutable ingest provenance).
+        # pipeline (``postmark["auth"]``), not baked here, as is the Referer
+        # (``postmark["widget-referer"]``).
         prepend_headers = [("Return-Path", f"<{sender_email}>")]
         source_name = "widget"
+        referer = None
         if request.META.get("HTTP_REFERER"):
             referer = sanitize_header(request.META.get("HTTP_REFERER"))
-            prepend_headers.append(("X-StMsg-Widget-Referer", referer))
             try:
                 # The Referer is client-controlled: only use it for display,
                 # and only if it looks like a bare host (``netloc`` would also
@@ -288,6 +285,7 @@ class InboundWidgetViewSet(viewsets.GenericViewSet):
                 "mail_from": sender_email,
                 "rcpt_to": target_email,
                 "ip": request.META.get("REMOTE_ADDR", ""),
+                **({"widget_referer": referer} if referer else {}),
             },
         )
 

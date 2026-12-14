@@ -109,6 +109,8 @@ jobs:
     with:
       image_name: "backend"
       context: "src/backend"
+      build_contexts: |
+        jmap-email=src/jmap-email
       target: runtime-prod
       build_args: |
         PYTHON_UV_IMAGE=${{ needs.docker-publish-python-uv.outputs.image_ref }}

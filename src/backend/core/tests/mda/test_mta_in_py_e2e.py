@@ -177,6 +177,50 @@ def test_the_sender_cannot_supply_our_trace(recipient, django_db_blocker):
 
 
 @pytest.mark.parametrize(
+    ("second_line", "why"),
+    [
+        ("From: ceo@bank.example", b"duplicate headers"),
+        # RFC 5322 §4.5.8 syntax for a second From.
+        ("From :ceo@bank.example", b"duplicate headers"),
+        # rspamd skips it and reads on; the parser ends the headers there.
+        ("Not a field", b"malformed headers"),
+    ],
+)
+def test_a_message_readers_disagree_on_is_refused_in_the_session(
+    recipient, second_line, why
+):
+    """The backend refuses it and pymta tells the sender why, as Gmail does."""
+    message = (
+        f"From: Alice <{SENDER}>\r\n{second_line}\r\nTo: <{recipient}>\r\n"
+        f"Subject: refused\r\nDate: {email.utils.formatdate()}\r\n\r\nbody\r\n"
+    ).encode()
+    with smtplib.SMTP(MTA_HOST, 25, local_hostname=HELO, timeout=30) as client:
+        with pytest.raises(smtplib.SMTPDataError) as refused:
+            client.sendmail(SENDER, [recipient], message)
+    assert refused.value.smtp_code == 550
+    assert refused.value.smtp_error == b"5.7.1 Message not RFC 5322 compliant: " + why
+
+
+def test_a_message_starting_with_a_folded_line_is_refused_in_the_session(
+    recipient,
+):
+    """It would extend the Received line the backend adds."""
+    message = (
+        f" X-Folded: ceo@bank.example\r\nFrom: Alice <{SENDER}>\r\n"
+        f"To: <{recipient}>\r\nSubject: refused\r\n"
+        f"Date: {email.utils.formatdate()}\r\n\r\nbody\r\n"
+    ).encode()
+    with smtplib.SMTP(MTA_HOST, 25, local_hostname=HELO, timeout=30) as client:
+        with pytest.raises(smtplib.SMTPDataError) as refused:
+            client.sendmail(SENDER, [recipient], message)
+    assert refused.value.smtp_code == 550
+    assert (
+        refused.value.smtp_error
+        == b"5.7.1 Message not RFC 5322 compliant: malformed headers"
+    )
+
+
+@pytest.mark.parametrize(
     ("sender", "stored"),
     [
         ('"al ice"@sender.example', '"al ice"@sender.example'),

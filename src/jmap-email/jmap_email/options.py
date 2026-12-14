@@ -12,15 +12,13 @@ shared module would leak across threads.
 :class:`ParseOptions` is a frozen, hashable bundle of these knobs that
 callers pass to ``parse_email(..., options=...)``. The default
 :data:`DEFAULT_PARSE_OPTIONS` instance is used when no value is
-supplied; it carries the values that ship as the module-level
-``MAX_*`` constants on :mod:`jmap_email.parser` so existing call sites
-behave identically.
+supplied.
 
 Construct a custom set inline at the call site::
 
     from jmap_email import ParseOptions, parse_email
 
-    bulk = ParseOptions(max_mime_parts=5000, max_mime_nesting_depth=200)
+    bulk = ParseOptions(max_mime_parts=5000)
     parse_email(raw, options=bulk)
 
 Or replace one cap on the default by ``dataclasses.replace``::
@@ -52,15 +50,24 @@ class ParseOptions:
 
     Attributes
     ----------
+    The two MIME limits below default to the lower of rspamd's limit and
+    a resource cap. Above rspamd's limit, the reader is shown parts the
+    filter never scanned; below it, fewer parts than it scanned.
+
     max_mime_nesting_depth : int
-        Maximum depth of nested ``multipart/*`` containers walked by
-        the body-tree parser. Sourced from Postfix's
-        ``mime_nesting_limit``. Default: 100.
+        Maximum depth of nested ``multipart/*`` containers, the message
+        being at depth 0. Default: 31, the deepest rspamd splits (its
+        ``max_nested`` is 64, and each level counts twice), which is
+        lower than any resource cap needs. The parser recurses once per
+        level: past Python's recursion limit, ``parse_email`` returns
+        None.
     max_mime_parts : int
-        Maximum total number of MIME parts (leaves + multipart roots)
-        visited during the body-tree walk. Caps memory blow-up on
-        flat ``multipart/mixed`` inputs with millions of children.
-        Sourced from Go's ``multipartmaxparts``. Default: 1000.
+        Maximum number of MIME parts, multiparts included. Default: 1000,
+        Go's ``multipartmaxparts``: each part is a ``bodyStructure``
+        entry. rspamd stops at 10000 parts in the order it reads them,
+        the parts of carried messages included, which this parser does
+        not count: parts after a carried message of thousands of parts
+        can be shown while rspamd did not scan them.
     max_header_value_bytes : int
         Maximum octet-length of a single header value. A message
         carrying a longer field is **rejected** — ``parse_email``
@@ -99,7 +106,7 @@ class ParseOptions:
         (128 KiB); legitimate mail carries visible text far sooner.
     """
 
-    max_mime_nesting_depth: int = 100
+    max_mime_nesting_depth: int = 31
     max_mime_parts: int = 1000
     max_header_value_bytes: int = 102_400
     max_address_list_bytes: int = 100_000

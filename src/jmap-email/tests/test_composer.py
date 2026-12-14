@@ -4075,3 +4075,191 @@ class TestAdversarialComplexityAndShapes:
         """Public helper, shape comes from caller JSON."""
         assert format_address_list("not-a-list") == ""
         assert format_address_list([None, 1, {"email": "a@b.co"}]) == "a@b.co"
+
+
+_FROM = [{"email": "a@example.com"}]
+_SENT_AT = "2024-01-01T00:00:00Z"
+
+# Header block ``compose_email`` emits ahead of the address headers for an
+# empty text/plain body, and the Date it formats from ``_SENT_AT``.
+_HEAD = (
+    b'Content-Type: text/plain; charset="utf-8"\r\n'
+    b"Content-Transfer-Encoding: 7bit\r\n"
+    b"MIME-Version: 1.0\r\n"
+)
+_DATE = b"Date: Mon, 01 Jan 2024 00:00:00 +0000\r\n"
+_EMPTY_BODY = b"\r\n\r\n"
+
+
+def _compose(**fields) -> bytes:
+    return compose_email({"from": _FROM, "sentAt": _SENT_AT, **fields})
+
+
+def _expected(between_from_and_date: bytes = b"", after_date: bytes = b"") -> bytes:
+    return (
+        _HEAD
+        + b"From: a@example.com\r\n"
+        + between_from_and_date
+        + _DATE
+        + after_date
+        + _EMPTY_BODY
+    )
+
+
+class TestAddressLists:
+    def test_entry_without_email_is_skipped(self):
+        out = _compose(to=[{"name": "Nobody"}, {"name": "Empty", "email": ""}])
+        assert out == _expected()
+
+    @pytest.mark.parametrize(
+        "authors",
+        [
+            None,
+            [],
+            "a@example.com",
+            [{"name": "No Mail"}],
+            [{"name": "No Mail"}, {"name": "B", "email": "b@example.com"}],
+            [{"email": "a@example.com"}, {"email": "b@example.com"}],
+            [{"email": ""}],
+            [{"email": "   "}],
+            [{"email": "\t"}],
+            ["junk"],
+        ],
+    )
+    def test_from_without_exactly_one_address_is_refused(self, authors):
+        """Receivers disagree on which of two authors is the sender."""
+        with pytest.raises(
+            InvalidAddressError, match=r"^'from' must hold exactly one address$"
+        ):
+            compose_email({"from": authors, "sentAt": _SENT_AT})
+
+    def test_a_from_in_headers_is_not_the_author(self):
+        out = compose_email(
+            {
+                "from": [{"name": "B", "email": "b@example.com"}],
+                "headers": [{"name": "From", "value": "x@example.com, y@example.com"}],
+                "sentAt": _SENT_AT,
+            }
+        )
+        assert out == _HEAD + b"From: B <b@example.com>\r\n" + _DATE + _EMPTY_BODY
+
+    def test_sender_header(self):
+        out = _compose(sender=[{"name": "S", "email": "s@example.com"}])
+        assert out == _expected(b"Sender: S <s@example.com>\r\n")
+
+    def test_sender_with_a_blank_email_is_absent(self):
+        out = _compose(sender=[{"name": "S", "email": "   "}])
+        assert out == _expected()
+
+    def test_reply_to_header(self):
+        out = _compose(replyTo=[{"email": "r@example.com"}, {"email": "q@example.com"}])
+        assert out == _expected(b"Reply-To: r@example.com, q@example.com\r\n")
+
+    def test_reply_to_without_usable_entry_is_omitted(self):
+        assert _compose(replyTo=[{"name": "Nobody"}, None]) == _expected()
+
+
+class TestSentAt:
+    def test_epoch_out_of_range(self):
+        with pytest.raises(
+            InvalidDateError, match=r"^'sentAt' epoch value out of range: 1e\+20$"
+        ) as excinfo:
+            _compose(sentAt=1e20)
+        assert isinstance(excinfo.value.__cause__, (ValueError, OSError, OverflowError))
+
+    @pytest.mark.parametrize(
+        ("value", "type_name"),
+        [(True, "bool"), (["2024-01-01"], "list"), ({"t": 1}, "dict")],
+    )
+    def test_unsupported_type(self, value, type_name):
+        with pytest.raises(
+            InvalidDateError,
+            match=rf"^'sentAt' must be datetime \| str \| int \| float, got {type_name}$",
+        ):
+            _compose(sentAt=value)
+
+
+class TestMessageIds:
+    def test_message_id_skips_empty_and_non_string_entries(self):
+        out = _compose(messageId=["", 5, None, "m@example.com"])
+        assert out == _expected(after_date=b"Message-ID: <m@example.com>\r\n")
+
+    def test_message_id_without_usable_entry_is_omitted(self):
+        assert _compose(messageId=["", None, 0]) == _expected()
+
+    def test_scalar_in_reply_to_and_references_are_ignored(self):
+        """Both are JMAP ``String[]``; a bare string is not read as a list."""
+        out = _compose(inReplyTo="p@example.com", references="r@example.com")
+        assert out == _expected()
+
+
+class TestCustomHeaders:
+    def test_non_dict_and_nameless_entries_are_skipped(self):
+        out = _compose(
+            headers=[
+                "X-Raw: 1",
+                None,
+                {"value": "orphan"},
+                {"name": "", "value": "empty name"},
+                {"name": "X-Kept", "value": "yes"},
+            ]
+        )
+        assert out == _expected(after_date=b"X-Kept: yes\r\n")
+
+    def test_prepend_header_name_must_be_str(self):
+        with pytest.raises(
+            HeaderInjectionError,
+            match=r"^prepend_headers header name must be str, got bytes$",
+        ):
+            compose_email(
+                {"from": _FROM, "sentAt": _SENT_AT},
+                prepend_headers=[(b"X-Bytes", "v")],
+            )
+
+
+class TestAttachmentBuildFailure:
+    def test_stdlib_rejection_is_wrapped(self):
+        """A non-string ``disposition`` makes ``set_content`` raise TypeError."""
+        attachment = {"content": b"abc", "type": "image/png", "disposition": 123}
+        with pytest.raises(
+            AttachmentError, match=r"^Failed to build attachment part \(image/png\): "
+        ) as excinfo:
+            _compose(attachments=[attachment])
+        assert isinstance(excinfo.value.__cause__, TypeError)
+
+    @pytest.mark.parametrize(
+        ("content", "type_name"), [(123, "int"), ([1], "list"), ({"a": 1}, "dict")]
+    )
+    def test_content_neither_str_nor_bytes_is_refused(self, content, type_name):
+        attachment = {"content": content, "type": "application/pdf", "name": "a.pdf"}
+        with pytest.raises(
+            AttachmentError,
+            match=rf"^Attachment 'content' must be str or bytes, got {type_name}$",
+        ):
+            _compose(attachments=[attachment])
+
+    def test_bytearray_content_is_accepted(self):
+        attachment = {
+            "content": bytearray(b"PDF"),
+            "type": "application/pdf",
+            "name": "a.pdf",
+        }
+        assert b"UERG" in _compose(attachments=[attachment])
+
+
+class TestComposeEntryErrors:
+    @pytest.mark.parametrize("data", [{}, None])
+    def test_empty_data(self, data):
+        with pytest.raises(ComposeError, match=r"^Empty JMAP data provided$") as exc:
+            compose_email(data)
+        assert exc.type is ComposeError
+
+    def test_stdlib_error_is_wrapped_in_compose_error(self):
+        """A non-string ``subject`` fails inside header sanitizing."""
+        with pytest.raises(
+            ComposeError,
+            match=r"^Failed to compose email: 'int' object has no attribute 'translate'$",
+        ) as exc:
+            _compose(subject=123)
+        assert exc.type is ComposeError
+        assert isinstance(exc.value.__cause__, AttributeError)

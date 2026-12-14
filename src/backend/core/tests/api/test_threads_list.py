@@ -44,6 +44,26 @@ def _deterministic_clock(monotonic_now):
     """
 
 
+def test_list_threads_sends_the_address_for_a_sender_name_holding_an_at(api_client):
+    """Clients show ``sender_names`` as they are: a name that reads as
+    another address is replaced by the real one."""
+    user = UserFactory()
+    api_client.force_authenticate(user=user)
+    mailbox = MailboxFactory(users_read=[user])
+    thread = ThreadFactory()
+    ThreadAccessFactory(
+        mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
+    )
+    spoof = CorrespondentFactory(name="support@bank.test", email="x@evil.test")
+    MessageFactory(thread=thread, sender=spoof)
+    thread.update_stats()
+
+    response = api_client.get(API_URL, {"mailbox_id": str(mailbox.id)})
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data["results"][0]["sender_names"] == ["x@evil.test"]
+
+
 # --- Tests for thread ordering ---
 
 

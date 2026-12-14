@@ -245,9 +245,11 @@ MAX_HEADER_LINE_LENGTH = 998
 # Label names per label header, before encoding (see _build_labels_header)
 MAX_LABELS_HEADER_BYTES = 8 * 1024
 
-# The empty line ending the header block. A line break is CRLF, LF, or a lone
-# CR, which the message parser also takes as one.
-LINE_BREAK = rb"(?:\r\n|\r(?!\n)|\n)"
+# Lines as the message parser reads them on re-import: they end at CRLF or
+# LF, and a lone CR is text.
+LINE_BREAK = rb"\r?\n"
+LINE_PATTERN = re.compile(rb"[^\n]*\n|[^\n]+\Z")
+# The empty line ending the header block.
 HEADER_END_PATTERN = re.compile(rb"(" + LINE_BREAK + rb")" + LINE_BREAK)
 
 # Thunderbird message flags, from mailnews/base/public/nsMsgMessageFlags.idl.
@@ -523,7 +525,7 @@ def _strip_stale_headers(raw_content: bytes) -> bytes:
     # would land in the body of an LF message that has a CRLF pair further down.
     # The last header keeps its own line ending, so dropping that header does
     # not leave it behind as an extra empty line at the top of the body.
-    if raw_content.startswith((b"\n", b"\r")):
+    if raw_content.startswith((b"\n", b"\r\n")):
         return raw_content  # No header block at all
     blank_line = HEADER_END_PATTERN.search(raw_content)
     header_end = blank_line.end(1) if blank_line else len(raw_content)
@@ -532,8 +534,7 @@ def _strip_stale_headers(raw_content: bytes) -> bytes:
     # A continuation line before any header belongs to none (the parser skips
     # it), and would otherwise become a fold of the headers we prepend.
     dropping = True
-    # splitlines() breaks on a lone CR too, as the message parser does
-    for line in raw_content[:header_end].splitlines(keepends=True):
+    for line in LINE_PATTERN.findall(raw_content[:header_end]):
         if line[:1] in (b" ", b"\t"):
             # Folded continuation line: belongs to the header above it.
             if dropping:

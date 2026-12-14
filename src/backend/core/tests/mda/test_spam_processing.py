@@ -1112,7 +1112,7 @@ class TestProcessInboundMessageTask:
     ):
         """Test processing an inbound message that is not spam."""
         mailbox = factories.MailboxFactory()
-        raw_data = b"Legitimate content"
+        raw_data = b"From: a@example.com\r\n\r\nLegitimate content"
 
         inbound_message = _queue_inbound(mailbox, raw_data)
 

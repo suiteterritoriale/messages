@@ -781,7 +781,7 @@ class Base(Configuration):
     # processing step keeps failing, before the pipeline stops holding it. A
     # message whose step keeps failing (rspamd unreachable, a blocking
     # webhook erroring) is re-attempted every 5 minutes up to this age, then
-    # delivered anyway — flagged ``X-StMsg-Processing-Failed`` — so mail is
+    # delivered anyway, flagged ``postmark["processing"]``, so mail is
     # never lost, only delayed. A parse/create failure that never clears is
     # marked abandoned at this age instead. Operators trade delivery latency
     # (longer = more time for a flaky dependency to recover before we deliver
@@ -1665,7 +1665,7 @@ class Base(Configuration):
     # Whether the thread list shows a preview line under each subject.
     # Defaults to False because the snippets are a backfilled field: on a
     # pre-existing deployment they are empty until
-    # ``backfill_thread_snippets`` has run, or stale if they predate the
+    # ``reparse_messages --apply`` has run, or stale if they predate the
     # current derivation. Enable once the backlog has been rebuilt, so the
     # feature never ships a half-populated or wrong-looking list.
     FEATURE_THREAD_SNIPPET = values.BooleanValue(

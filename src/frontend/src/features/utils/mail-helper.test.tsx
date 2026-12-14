@@ -1181,6 +1181,27 @@ describe('MailHelper', () => {
     });
   });
 
+  describe('displayName', () => {
+    it('should keep a plain name, trimmed', () => {
+      expect(MailHelper.displayName('  Alice Martin ')).toBe('Alice Martin');
+    });
+
+    it.each([null, undefined, '', '   '])('should give null for an empty name (%j)', (name) => {
+      expect(MailHelper.displayName(name)).toBeNull();
+    });
+
+    it.each([
+      'support@bank.test',
+      'Support (support@bank.test)',
+      'Bob @ work',
+      '@',
+      'support＠bank.test',
+      'support﹫bank.test',
+    ])('should never show a name holding an at sign (%s)', (name) => {
+      expect(MailHelper.displayName(name)).toBeNull();
+    });
+  });
+
   describe('isSameAddress', () => {
     it('should ignore the case of the domain and the ASCII case of the local part', () => {
       expect(MailHelper.isSameAddress('John.Doe@Example.COM', 'john.doe@example.com')).toBe(true);
