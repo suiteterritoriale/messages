@@ -30,16 +30,15 @@ and this project adheres to
 
 ### Changed
 
-- Bump keycloak to 26.8.2 and refresh the Alpine 3.24 digest in the Keycloak
-  image
+- Bump keycloak to 26.8.3 and Alpine to 3.25 in the Keycloak image
 - Keycloak 26.8.2 rejects Admin REST API tokens without the `kc-admin-api`
   client scope: add it as a default scope to the service account client. The
   dev realm adds it to `rest-api`; an existing dev database needs a reset
 - Bump Caddy to 2.11.9 in the Keycloak image, the frontend image and the
   Scalingo post-frontend deploy script
 - Bump lprobe to v0.2.3 in the frontend image
-- Bump Node to 24.22.3, ESLint to 10, TypeScript to 6 and the other npm
-  dependencies in the Keycloak theme
+- Bump Node to 24.24.0, Keycloakify to 11.16.5, ESLint to 10, TypeScript to
+  6 and the other npm dependencies in the Keycloak theme
 - Bump the Maven dependencies of the bulk-role-membership Keycloak extension
 - Bump @gouvfr-lasuite/ui-components to 1.3.0
 - Use the container IP as Host in the backend healthcheck
@@ -77,6 +76,10 @@ and this project adheres to
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML
   redirect binding signature bypass) and CVE-2026-107889 (stored XSS on the
   login page)
+- Keycloak 26.8.3 fixes CVE-2026-109082, CVE-2026-112206, CVE-2026-114461,
+  CVE-2026-116468, CVE-2026-116470, CVE-2026-118030, CVE-2026-127227,
+  CVE-2026-133222, CVE-2026-133227, CVE-2026-133431, CVE-2026-133434 and
+  CVE-2026-135100
 - Caddy 2.11.9 carries go-jose 4.1.6, which closes GHSA-mgcc-cww5-fp2q; the
   2.11.7 release binary shipped the affected 4.1.5. The FastCGI fixes of
   2.11.8 and 2.11.9 do not apply: neither proxy runs PHP
