@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": "24.22.3"
+    "node": "24.24.0"
   },
   "scripts": {
     "dev": "vite",
@@ -17,23 +17,23 @@
     "prebuild": "react-dsfr optimize-css"
   },
   "dependencies": {
-    "@codegouvfr/react-dsfr": "1.36.0",
+    "@codegouvfr/react-dsfr": "1.36.2",
     "@keycloakify/keycloak-account-ui": "260700.0.4",
     "keycloak-js": "26.2.5",
-    "keycloakify": "11.16.4",
+    "keycloakify": "11.16.5",
     "react": "18.3.1",
     "react-dom": "18.3.1"
   },
   "devDependencies": {
-    "@types/node": "24.19.2",
-    "@types/react": "18.3.31",
+    "@types/node": "24.19.5",
+    "@types/react": "18.3.33",
     "@types/react-dom": "18.3.7",
-    "@vitejs/plugin-react": "6.3.0",
-    "eslint": "10.15.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "eslint": "10.17.0",
     "eslint-plugin-i18next": "6.1.5",
     "eslint-plugin-react-hooks": "7.1.1",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.72.2",
-    "vite": "8.3.8"
+    "typescript-eslint": "8.76.0",
+    "vite": "8.4.3"
   }
 }
