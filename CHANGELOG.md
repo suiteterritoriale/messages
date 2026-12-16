@@ -259,9 +259,11 @@ and this project adheres to
   notifications: the address is shown instead. Threads updated from now on
   store that address in `sender_names` in place of the name
 - Refuse inbound mail that repeats a header RFC 5322 allows once (From,
-  To, Subject, ...), as Gmail does: pymta answers
+  Subject, ...), as Gmail does: pymta answers
   `550 5.7.1 Message not RFC 5322 compliant: duplicate headers`. The submit
-  API refuses such a message too. Imported mail is kept. `Return-Path`
+  API refuses such a message too. Imported mail is kept. A repeated To, Cc
+  or Bcc is accepted, unlike at Gmail: rspamd and the app read it as one
+  list, and some mailers and mailing lists write one. `Return-Path`
   counts as such a header: inbound, the sender's copy is stripped before
   ours is added, and a message still holding one after that is refused
 - Refuse inbound mail whose header section rspamd reads otherwise than the
@@ -273,6 +275,18 @@ and this project adheres to
   (RFC 5321 §2.3.8). pymta never passes one on, as it writes a CRLF in its
   place: only mail through the Postfix image and the submit API is refused
   for it
+- Refuse inbound and submitted mail whose From domain is not in its current
+  RFC 5322 form: white space or a comment between its dots (`bank .test`,
+  obsolete syntax no sender may write), a source route, a byte that is no
+  UTF-8, or a non-ASCII domain that IDNA maps to another (`bank.test` with
+  a zero-width space before the dot). rspamd checked DMARC on a domain
+  that cannot fail while the user was shown `bank.test`. Valid IDN domains
+  are accepted.
+  pymta answers `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
+- Refuse inbound and submitted mail whose From field holds more than one
+  address (`ceo@bank.test, x@evil.test`, or `ceo@bank.test, <>`): rspamd
+  checks no DMARC on it, the bypass RFC 9989 §11.5 describes. pymta answers
+  `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
 - Refuse inbound and submitted mail holding a multipart, at any depth, with
   an empty or no boundary (RFC 2046 §5.1.1). rspamd splits it at its first
   `--` line, other readers show one text part or nothing. pymta answers
@@ -295,32 +309,73 @@ and this project adheres to
   `From : x` as an mbox line and signs the message without its From
 - Refuse inbound and submitted mail whose multipart boundary holds an
   encoded word, which RFC 2047 §5 forbids and rspamd decodes otherwise than
-  the app when damaged, or is split into RFC 2231 pieces (`boundary*0`,
-  `boundary*1`). RFC 2231 allows the pieces, but no mailer splits a
-  boundary of at most 70 characters, and readers join them differently.
+  the app when damaged, or is written in RFC 2231 form (`boundary*=`,
+  `boundary*0`, `boundary*1`). RFC 2231 allows it, but no mailer writes a
+  boundary of at most 70 ASCII characters that way, and readers apply its
+  charset and join its pieces differently.
   pymta answers `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
 - `X-StMsg-*` headers in stored messages are no longer read: the verdicts
   come from `postmark` only. Inbound mail keeps a sender's `X-StMsg-*`
   headers, which now have no effect. The widget's Referer moves to
   `postmark`: `reparse_messages --apply` moves it there for messages
-  received from the widget before the upgrade. Run it once the inbound
-  queue holds no message queued before the upgrade, or run it again
+  received from the widget before the upgrade. A run stops after `--limit`
+  threads (10000 by default) and prints a `--resume-from` cursor: run it
+  again with that cursor until it reports 0 threads, as a run without one
+  starts again from the first thread. Run it once the inbound
+  queue holds no message queued before the upgrade, or run it again once it
+  does. A message whose widget channel was deleted keeps its Referer as a
+  header: it cannot be told from mail received over SMTP, where the header
+  is the sender's. Both are reported as `widget-referer header kept`
 - Read headers written with white space before the colon (`Subject : x`,
   RFC 822 syntax). The app ended the headers there, and dropped `From :x`;
   a forged `Return-Path :` is now stripped like a `Return-Path:`
 - Merge repeated To, Cc and Bcc headers into one list, as RFC 5322 asks
-- Take the first of a part's `filename` and `filename*` names, as rspamd
-  does: the attachment saved is the one rspamd checked
-- Split and decode the MIME parts the way rspamd 4.3.3 does, so what the app
-  shows is what rspamd scanned: the Content-Type, the boundary, the delimiter lines, the part
-  headers, the Content-Transfer-Encoding, and base64, quoted-printable and
-  uuencode decoding of damaged bodies. Before, `via=\rJUNK\ngra` in
-  quoted-printable was shown as "viagra" while rspamd scanned "viaJUNK".
-  Python-only charsets such as `unicode_escape` now read as UTF-8, as
-  rspamd reads them
-- Subjects are kept on one line, without control characters or bidi
-  overrides; bidi overrides and C1 controls are removed from display names
-  too. Applies to mail received from now on, and to stored mail with
+- Name attachments only from headers every reader, rspamd 4.3.3 included,
+  reads alike, so the attachment saved is the one rspamd checked: one
+  Content-Disposition and one Content-Type, written as RFC 2045 writes
+  them, the name written once in a charset where a dot is never part of
+  another character. Any other attachment is unnamed
+  (`filename=my file.pdf`, UTF-7 or ISO-2022-KR names). A name whose
+  extension sanitizing changes has its dots made `_`
+- Show as an attachment a part whose Content-Disposition is not `inline`
+  or `attachment` (`form-data`), does not read, or is repeated. rspamd
+  does not scan such a text part as text, and the app showed it inline
+- Split and decode the MIME parts only where every reader, rspamd 4.3.3
+  included, does it alike, so what the app shows is what rspamd scanned.
+  Elsewhere the app shows less: a part whose Content-Type or header
+  section readers read otherwise is an unnamed attachment of unknown
+  type; a body whose transfer encoding is not written as RFC 2045 writes
+  it, or whose base64 or quoted-printable is damaged, is shown as it is.
+  Before, `via=\rJUNK\ngra` in quoted-printable was shown as "viagra"
+  while rspamd scanned "viaJUNK". uuencoded bodies are no longer decoded
+- Refuse inbound and submitted mail holding a multipart whose boundary
+  readers read otherwise (a final space, a control, a quote, a backslash
+  or a `;`), or a line rspamd splits at and other readers do not (the
+  boundary in another case, a delimiter after the closing one, a
+  boundary ending in `--`). pymta answers
+  `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
+- Read charsets and encoded words only where the app reads each ASCII
+  character as rspamd does, with ICU. A text part in another charset, such
+  as `unicode_escape`, is shown empty and flagged as an encoding problem;
+  one not valid UTF-8 without a charset is read in windows-1252, as the
+  MPA's rspamd reads it. An encoded word in another charset is shown as
+  written. In a header, a raw byte
+  that is not UTF-8 is shown as U+FFFD, as rspamd reads it: one such byte
+  no longer has the whole header read as Latin-1
+- The MPA image rebuilds Debian's ICU 76 with the upstream fix for
+  ICU-23165, a null pointer read in the ISO-2022-CN-CNS converter
+- The MPA image builds rspamd 4.3.3 from source instead of installing
+  rspamd.com's package, with an `options.fallback_charset` setting: the
+  charset rspamd decodes a text part with when it claims UTF-8 (or has no
+  charset, or an unknown one) but is not valid UTF-8, instead of guessing.
+  The `/checkv2` reply names it in `fallback_charset`. The
+  development configuration sets it to windows-1252, the charset the app
+  reads such text in: the backend logs an error for each message rspamd
+  scanned with another
+- Subjects and display names are kept on one line, without bidi
+  overrides. Their other control characters are shown as `?`: removed,
+  `via\x01gra` was shown as "viagra" while rspamd scanned "via?gra".
+  Applies to mail received from now on, and to stored mail with
   `reparse_messages --apply`
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML
   redirect binding signature bypass) and CVE-2026-107889 (stored XSS on the

@@ -1,0 +1,15 @@
+ICU-23165: the ISO-2022-CN-CNS converter (version 2) accepts the ISO-IR-165
+escape sequence but never loads its table, and reads a null pointer. Fixed
+upstream in ICU 78.1, commit 07623b801b.
+
+--- a/source/common/ucnv2022.cpp
++++ b/source/common/ucnv2022.cpp
+@@ -597,7 +597,7 @@ _ISO2022Open(UConverter *cnv, UConverterLoadArgs *pArgs, UErrorCode *errorCode){
+             /* open the required converters and cache them */
+             myConverterData->myConverterArray[GB2312_1] =
+                 ucnv_loadSharedData("ibm-5478", &stackPieces, &stackArgs, errorCode);
+-            if(version==1) {
++            if(version>=1) {
+                 myConverterData->myConverterArray[ISO_IR_165] =
+                     ucnv_loadSharedData("iso-ir-165", &stackPieces, &stackArgs, errorCode);
+             }

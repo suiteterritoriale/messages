@@ -280,6 +280,9 @@ PINS = [
     ("cfws-in-addr-spec", "user (c) @ x . com", [("", "user@x.com")], ("", "user@x.com")),
     ("comment-joins-nothing", "a(c)b@x.com", [], NONE),
     ("space-joins-nothing", "a b@x.com", [], NONE),
+    ("nbsp-is-no-folding-space", "a@x\N{NO-BREAK SPACE}.com", [], NONE),
+    ("line-separator-is-no-folding-space", "a@x.\N{LINE SEPARATOR}com", [], NONE),
+    ("vt-is-no-folding-space", "a@\x0bx.com", [], NONE),
     ("quoted-local", '"a b"@x.com', [("", '"a b"@x.com')], ("", '"a b"@x.com')),
     ("quoted-local-escape", '"a\\"b"@x.com', [("", '"a\\"b"@x.com')], ("", '"a\\"b"@x.com')),
     ("quoted-local-comma", '"a,b"@x.com, c@d.com', [("", '"a,b"@x.com'), ("", "c@d.com")], NONE),
@@ -300,6 +303,8 @@ PINS = [
     ("obs-phrase-dots", "Bob. A. Smith <bob@acme.com>", [("Bob. A. Smith", "bob@acme.com")], ("Bob. A. Smith", "bob@acme.com")),
     ("phrase-comment-kept", "John (Sales) <john@x.com>", [("John (Sales)", "john@x.com")], ("John (Sales)", "john@x.com")),
     ("phrase-whitespace-collapsed", "  John \t  Doe  <j@x.com>", [("John Doe", "j@x.com")], ("John Doe", "j@x.com")),
+    ("quoted-whitespace-kept", '"John  Doe" <j@x.com>', [("John  Doe", "j@x.com")], ("John  Doe", "j@x.com")),
+    ("quoted-fold-unfolded", '"John\r\n Doe" <j@x.com>', [("John Doe", "j@x.com")], ("John Doe", "j@x.com")),
     ("single-quoted-name", "'John Doe' <j@x.com>", [("John Doe", "j@x.com")], ("John Doe", "j@x.com")),
     ("encoded-word-name", "=?utf-8?b?w6lsw6huZQ==?= <e@x.fr>", [("élène", "e@x.fr")], ("élène", "e@x.fr")),
     ("encoded-word-name-holds-specials", "=?utf-8?q?a=40b.c=2C_x?= <e@x.fr>", [("a@b.c, x", "e@x.fr")], ("a@b.c, x", "e@x.fr")),
@@ -307,6 +312,8 @@ PINS = [
     ("comment-inside-angle", "Bob <(c) a@b.c (d)>", [("Bob", "a@b.c")], ("Bob", "a@b.c")),
     ("cfws-inside-angle", "Bob <user @ x . com>", [("Bob", "user@x.com")], ("Bob", "user@x.com")),
     ("source-route", "Bob <@relay.test,@x.test:bob@acme.com>", [("Bob", "bob@acme.com")], ("Bob", "bob@acme.com")),
+    ("source-route-ipv6-hop", "Bob <@[IPv6:::1],@x.test:bob@acme.com>", [("Bob", "bob@acme.com")], ("Bob", "bob@acme.com")),
+    ("source-route-unclosed-literal", "Bob <@[IPv6:::1:bob@acme.com>", [], NONE),
     ("source-route-without-colon", "Bob <@relay.test,bob@acme.com>", [], NONE),
     ("source-route-bad-hop", "Bob <@relay.test,x.test:bob@acme.com>", [], NONE),
     ("source-route-empty-hop", "Bob <@:bob@acme.com>", [], NONE),
@@ -558,7 +565,8 @@ def _display_name(draw):
         return text, text
     if kind == 1:
         content = draw(_words(_LETTERS + "é" + _SPECIALS + '\\"'))
-        return f'"{_escape(content)}"', " ".join(content.split())
+        # RFC 8621 §4.1.2.3: white space inside the quotes is kept.
+        return f'"{_escape(content)}"', content.strip()
     if kind == 2:
         words = draw(
             st.lists(

@@ -64,6 +64,7 @@ PR_IPM_OUTBOX_ENTRYID = 0x35E2
 
 # MAPI property tags — sender: who sent the message (MS-OXCMAIL Sender).
 PR_SENDER_ENTRYID = 0x0C19
+PR_SENDER_NAME = 0x0C1A
 PR_SENDER_EMAIL_ADDRESS = 0x0C1F
 PR_SENDER_SMTP_ADDRESS = 0x5D01
 PR_SENDER_ADDRTYPE = 0x0C1E
@@ -244,7 +245,8 @@ def get_mapi_property_data(item, property_tag) -> bytes | None:
     if entry is not None:
         try:
             return entry.data
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to read MAPI property 0x%04X: %s", property_tag, exc)
             return None
     return None
 
@@ -932,14 +934,6 @@ def _resolve_smtp_address(
     return _one_off_address(get_mapi_property_data(item, PR_ENTRYID), x500)
 
 
-def _safe_sender_name(message) -> str:
-    """Safely get sender_name from a message, returning empty string on error."""
-    try:
-        return message.sender_name or ""
-    except Exception:
-        return ""
-
-
 def _mapi_mailbox(message, tags, name, x500, codepage) -> EmailAddress | None:
     """The mailbox of the first address found in ``tags`` (two address
     properties, then an EntryID), named ``name`` or the name stored with the
@@ -965,7 +959,7 @@ def _extract_sender_from_mapi(
     From is the mailbox the message was sent on behalf of (PR_SENT_
     REPRESENTING_*), Sender the one that sent it (PR_SENDER_*), kept only when
     it differs (MS-OXCMAIL 2.1.3.1.3, 2.1.3.1.4). Each is read from its SMTP address,
-    then its address, then its one-off EntryID. ``sender_name`` and
+    then its address, then its one-off EntryID. PR_SENDER_NAME and
     PR_SENT_REPRESENTING_NAME are names only.
     """
     represented = _mapi_mailbox(
@@ -982,7 +976,7 @@ def _extract_sender_from_mapi(
     sender = _mapi_mailbox(
         message,
         (PR_SENDER_SMTP_ADDRESS, PR_SENDER_EMAIL_ADDRESS, PR_SENDER_ENTRYID),
-        _safe_sender_name(message),
+        get_mapi_property_string(message, PR_SENDER_NAME, codepage),
         x500,
         codepage,
     )
@@ -1242,7 +1236,9 @@ def _decompress_rtf(data: bytes, budget: int) -> bytes:
     body = memoryview(data)[_LZFU_HEADER.size :]
     if comp_type == _RTF_UNCOMPRESSED:
         # Some writers give RAWSIZE the value of COMPSIZE, 12 bytes too many.
-        return bytes(body[:raw_size])
+        if raw_size not in (len(body), len(body) + 12):
+            raise _CorruptRtfError("size mismatch")
+        return bytes(body)
     if comp_type != _RTF_COMPRESSED:
         raise _CorruptRtfError("unknown compression type")
     # The CRC-32 of zlib, without its initial and final inversions.

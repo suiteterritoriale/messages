@@ -1,0 +1,161 @@
+options.fallback_charset: the charset of text that is not valid UTF-8 and has
+no charset, an unknown one, or a UTF-8 or ASCII one, used instead of the one
+CED detects from its content (text parts, RFC 2231 parameters, names in
+archives). An application that shows the message can then read such text
+exactly as rspamd scanned it. The /checkv2 reply names it, as configured, in
+"fallback_charset". Unset, nothing changes.
+
+diff --git a/src/libmime/mime_encoding.c b/src/libmime/mime_encoding.c
+index 992cd2e..554ca2f 100644
+--- a/src/libmime/mime_encoding.c
++++ b/src/libmime/mime_encoding.c
+@@ -797,6 +797,32 @@ rspamd_ced_name_substitute(const char *ced_name)
+ 	return ced_name;
+ }
+
++static char *fallback_charset = NULL;
++
++gboolean
++rspamd_mime_charset_set_fallback(const char *charset, rspamd_mempool_t *pool)
++{
++	const char *canon = NULL;
++
++	if (charset != NULL) {
++		rspamd_ftok_t tok;
++
++		RSPAMD_FTOK_FROM_STR(&tok, charset);
++		canon = rspamd_mime_detect_charset(&tok, pool);
++	}
++
++	g_free(fallback_charset);
++	fallback_charset = canon ? g_strdup(canon) : NULL;
++
++	return charset == NULL || canon != NULL;
++}
++
++const char *
++rspamd_mime_charset_get_fallback(void)
++{
++	return fallback_charset;
++}
++
+ const char *
+ rspamd_mime_charset_find_by_content(const char *in, gsize inlen,
+ 									bool check_utf8)
+@@ -811,6 +837,10 @@ rspamd_mime_charset_find_by_content(const char *in, gsize inlen,
+ 		}
+ 	}
+
++	if (fallback_charset != NULL) {
++		return fallback_charset;
++	}
++
+
+ 	ced_name = ced_encoding_detect(in, inlen, NULL, NULL,
+ 								   NULL, 0, CED_EMAIL_CORPUS,
+diff --git a/src/libmime/mime_encoding.h b/src/libmime/mime_encoding.h
+index a6565b9..5c4f619 100644
+--- a/src/libmime/mime_encoding.h
++++ b/src/libmime/mime_encoding.h
+@@ -91,6 +91,19 @@ gboolean rspamd_mime_to_utf8_byte_array(GByteArray *in,
+ void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
+ 										 struct rspamd_mime_text_part *text_part);
+
++/**
++ * Sets the charset rspamd_mime_charset_find_by_content returns for data that
++ * is not valid UTF-8, instead of detecting one; NULL restores detection
++ * @return FALSE if the charset is unknown, detection is then kept
++ */
++gboolean rspamd_mime_charset_set_fallback(const char *charset,
++										  rspamd_mempool_t *pool);
++
++/**
++ * The charset set by rspamd_mime_charset_set_fallback, or NULL
++ */
++const char *rspamd_mime_charset_get_fallback(void);
++
+ /**
+  * Checks utf8 charset and normalize/validate utf8 string
+  * @param charset
+diff --git a/src/libserver/cfg_file.h b/src/libserver/cfg_file.h
+index d17dbc3..8632006 100644
+--- a/src/libserver/cfg_file.h
++++ b/src/libserver/cfg_file.h
+@@ -468,6 +468,7 @@ struct rspamd_config {
+ 	char *stats_file;     /**< file to save stats 						*/
+ 	char *tld_file;       /**< file to load effective tld list from				*/
+ 	char *hs_cache_dir;   /**< directory to save hyperscan databases				*/
++	char *fallback_charset; /**< charset of text with no usable one, instead of detection */
+ 	char *events_backend; /**< string representation of the events backend used	*/
+
+ 	double dns_timeout;              /**< timeout in milliseconds for waiting for dns reply	*/
+diff --git a/src/libserver/cfg_rcl.cxx b/src/libserver/cfg_rcl.cxx
+index cbda7f3..df7d7f8 100644
+--- a/src/libserver/cfg_rcl.cxx
++++ b/src/libserver/cfg_rcl.cxx
+@@ -2264,6 +2264,13 @@ rspamd_rcl_config_init(struct rspamd_config *cfg, GHashTable *skip_sections)
+ 									   G_STRUCT_OFFSET(struct rspamd_config, hs_cache_dir),
+ 									   RSPAMD_CL_FLAG_STRING_PATH,
+ 									   "Path directory where rspamd would save hyperscan cache");
++		rspamd_rcl_add_default_handler(sub,
++									   "fallback_charset",
++									   rspamd_rcl_parse_struct_string,
++									   G_STRUCT_OFFSET(struct rspamd_config, fallback_charset),
++									   0,
++									   "Charset of text that is not valid UTF-8 and has no charset, an unknown one, "
++									   "or a UTF-8 or ASCII one, used instead of detecting one from its content");
+ 		rspamd_rcl_add_default_handler(sub,
+ 									   "history_rows",
+ 									   rspamd_rcl_parse_struct_integer,
+diff --git a/src/libserver/cfg_utils.cxx b/src/libserver/cfg_utils.cxx
+index b2c15e4..2d6e14d 100644
+--- a/src/libserver/cfg_utils.cxx
++++ b/src/libserver/cfg_utils.cxx
+@@ -23,6 +23,7 @@
+ #include "rspamd.h"
+ #include "cfg_file_private.h"
+ #include "libmime/mime_parser.h"
++#include "libmime/mime_encoding.h"
+
+ #include "maps/map.h"
+ #include "maps/map_helpers.h"
+@@ -975,6 +976,15 @@ rspamd_config_post_load(struct rspamd_config *cfg,
+ 	rspamd_regexp_library_init(cfg);
+ 	rspamd_multipattern_library_init(cfg->hs_cache_dir);
+
++	if (!rspamd_mime_charset_set_fallback(cfg->fallback_charset, cfg->cfg_pool)) {
++		msg_err_config("unknown fallback_charset: %s", cfg->fallback_charset);
++
++		if (opts & RSPAMD_CONFIG_INIT_VALIDATE) {
++			ret = tl::make_unexpected(fmt::format("unknown fallback_charset: {}",
++												  cfg->fallback_charset));
++		}
++	}
++
+ 	if (opts & RSPAMD_CONFIG_INIT_URL) {
+ 		if (cfg->tld_file == nullptr) {
+ 			/* Try to guess tld file */
+diff --git a/src/libserver/protocol.c b/src/libserver/protocol.c
+index d695632..1c10608 100644
+--- a/src/libserver/protocol.c
++++ b/src/libserver/protocol.c
+@@ -33,6 +33,7 @@
+ #include "multipart_response.h"
+ #include "http_content_negotiation.h"
+ #include "libmime/content_type.h"
++#include "libmime/mime_encoding.h"
+ #include <math.h>
+
+ #include "libutil/compression.h"
+@@ -2028,6 +2029,11 @@ rspamd_protocol_write_ucl(struct rspamd_task *task,
+ 	}
+
+ 	if (flags & RSPAMD_PROTOCOL_BASIC) {
++		if (rspamd_mime_charset_get_fallback() != NULL) {
++			ucl_object_insert_key(top, ucl_object_fromstring(task->cfg->fallback_charset),
++								  "fallback_charset", 0, false);
++		}
++
+ 		ucl_object_insert_key(top,
+ 							  ucl_object_fromstring(MESSAGE_FIELD_CHECK(task, message_id)),
+ 							  "message-id", 0, false);

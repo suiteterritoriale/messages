@@ -89,12 +89,19 @@ class TestSingleFromAddress:
         assert single_from_address({"from": [{"email": "not-an-email"}]}) is None
         assert single_from_address({"from": [{"email": "a@x.com, b@y.com"}]}) is None
 
+    @pytest.mark.parametrize("name", [5, ["x"], {"x": 1}, None])
+    def test_built_message_name_that_is_no_string(self, name):
+        assert single_from_address({"from": [{"name": name, "email": "a@x.com"}]}) == {
+            "name": None,
+            "email": "a@x.com",
+        }
+
     def test_parse_options_are_applied(self):
         """The From field is read again under the caller's options: an
         address the parse dropped for being over the cap is no author."""
         tight = ParseOptions(max_address_list_bytes=8)
         parsed = parse_email(b"From: a@example.com\r\n\r\nbody\r\n", options=tight)
-        assert parsed["from"] is None
+        assert parsed["from"] == []
         assert single_from_address(parsed, options=tight) is None
         assert single_from_address(parsed) == {"name": None, "email": "a@example.com"}
 
@@ -499,11 +506,9 @@ class TestNowSentAt:
         assert now_sent_at() == "2026-01-02T03:04:05+00:00"
 
     def test_real_clock_is_aware_utc(self):
-        before = datetime.now(timezone.utc)
+        """The value itself is checked on a frozen clock above."""
         value = datetime.fromisoformat(now_sent_at())
-        after = datetime.now(timezone.utc)
         assert value.utcoffset() == timedelta(0)
-        assert before <= value <= after
 
 
 class TestMsgidChain:

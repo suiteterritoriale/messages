@@ -1,9 +1,9 @@
 """Tests for the parser-ambiguity defects surfaced in ``_ext.defects``.
 
 Each construct below is one a spam filter, a virus scanner and a mail
-client can legitimately resolve differently. We resolve them the way rspamd
-does; these markers exist so a consumer running a quarantine or scanning
-policy can see that a choice was made at all.
+client can resolve differently. We show less where they do (a part unnamed,
+of unknown type or not shown, a body undecoded); these markers exist so a
+consumer running a quarantine or scanning policy can see it.
 
 Motivated by "Email Smuggling with Differential Fuzzing of MIME Parsers"
 (Andarzian, Meyers & Poll, 2025), which demonstrates payloads smuggled
@@ -12,7 +12,8 @@ past filters on exactly these constructs.
 
 import pytest
 
-from jmap_email import compose_email, parse_email
+from jmap_email import ParseOptions, compose_email, parse_email
+from jmap_email import parser as parser_module
 
 
 def defects_of(raw: bytes) -> list[str]:
@@ -62,17 +63,12 @@ def test_known_transfer_encodings_are_not_flagged(encoding):
 
 
 @pytest.mark.parametrize(
-    ("second", "expected"),
-    [
-        # As rspamd: the first that reads, unless a later one is multipart.
-        (b'multipart/mixed; boundary="----=_x"', ["second"]),
-        (b"image/png", ["------=_x\n\nsecond\n------=_x--\n"]),
-        (b"/", ["------=_x\n\nsecond\n------=_x--\n"]),
-    ],
+    "second", [b'multipart/mixed; boundary="----=_x"', b"image/png", b"/"]
 )
-def test_duplicate_content_type(second, expected):
-    """Other readers take the last one, which can turn a flat text body
-    into a multipart tree."""
+def test_duplicate_content_type(second):
+    """Readers take the first or the last one, which can turn a flat text
+    body into a multipart tree: the body is an attachment of unknown
+    type."""
     raw = (
         b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
         b"Content-Type: text/plain\n"
@@ -82,7 +78,20 @@ def test_duplicate_content_type(second, expected):
     assert "DuplicateContentTypeDefect" in defects_of(raw)
     parsed = parse_email(raw)
     assert parsed is not None
-    assert [v["value"] for v in parsed["bodyValues"].values()] == expected
+    assert parsed["bodyValues"] == {}
+    assert [a["type"] for a in parsed["attachments"]] == ["application/octet-stream"]
+
+
+def test_a_repeated_content_type_is_read():
+    raw = (
+        b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
+        b'Content-Type: text/plain; charset="utf-8"\n'
+        b"Content-Type: TEXT/plain; charset=UTF-8\n"
+        b"\nbody\n"
+    )
+    parsed = parse_email(raw)
+    assert parsed is not None
+    assert [v["value"] for v in parsed["bodyValues"].values()] == ["body\n"]
 
 
 @pytest.mark.parametrize(
@@ -140,9 +149,6 @@ def test_conflicting_mime_headers(first, second, conflicting):
     [
         (b'boundary="x"; boundary=x', False),
         (b'boundary="x"; boundary="y"', True),
-        # Two to us and rspamd, one ("x boundary=y") to the stdlib.
-        (b"boundary=x boundary=y", True),
-        (b"boundary=x boundary=x", False),
         (b"boundary=x; boundary*=utf-8''y", True),
     ],
 )
@@ -155,6 +161,26 @@ def test_conflicting_boundary_parameters(params, conflicting):
     defects = defects_of(raw)
     assert "DuplicateBoundaryParameterDefect" in defects
     assert ("ConflictingBoundaryParameterDefect" in defects) == conflicting
+    # Refused for the conflict, not a boundary readers read otherwise.
+    assert "InvalidBoundaryDefect" not in defects
+    parsed = parse_email(raw)
+    assert parsed is not None
+    shown = [v["value"] for v in parsed["bodyValues"].values()]
+    assert shown == ([] if conflicting else ["from-x"])
+
+
+def test_parameters_without_semicolons_are_no_content_type():
+    """``x boundary=y`` to the stdlib, two boundaries to others."""
+    raw = (
+        b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
+        b"Content-Type: multipart/mixed; boundary=x boundary=y\n\n--x\n"
+        b"Content-Type: text/plain\n\nfrom-x\n--x--\n"
+    )
+    assert "MalformedContentTypeDefect" in defects_of(raw)
+    parsed = parse_email(raw)
+    assert parsed is not None
+    assert parsed["bodyValues"] == {}
+    assert [a["type"] for a in parsed["attachments"]] == ["application/octet-stream"]
 
 
 def test_duplicate_transfer_encoding():
@@ -258,6 +284,108 @@ class TestHeaderAmbiguity:
         )
         assert "DuplicateScalarHeaderDefect" in defects_of(raw)
 
+    @pytest.mark.parametrize(
+        "sender",
+        [
+            b"Bank <ceo@bank .test>",
+            b"ceo@bank.\ttest",
+            b"ceo@bank\n .test",
+            b"ceo@bank(c).test",
+            b"ceo@\x0bbank.test",
+            b"ceo@bank\xc2\xa0.test",
+            b"ceo@bank\xe2\x80\xa8.test",
+            b"<ceo@b\xe4nk.test>",
+            b"ceo@bank\xe2\x80\x8b.test",
+            b"ceo@\xef\xbd\x82ank.test",
+            b"ceo@bank.test.",
+            b"<@relay.test:ceo@bank.test>",
+            b"a@x.test, ceo@bank .test",
+        ],
+    )
+    def test_a_from_domain_not_in_its_current_form(self, sender):
+        """rspamd checks DMARC on ``bank .test``, which cannot fail, where
+        the reader is shown ``bank.test`` (obsolete syntax, RFC 5322 §4.4).
+        A byte that is no UTF-8 leaves no domain to check. IDNA maps
+        ``bank\\u200b.test`` and ``ｂank.test`` to ``bank.test``."""
+        raw = b"From: " + sender + b"\nSubject: t\n\nx\n"
+        assert "MalformedFromAddressDefect" in defects_of(raw)
+
+    @pytest.mark.parametrize(
+        "sender",
+        [
+            b"ceo@bank.test (CEO)",
+            b"ceo @ bank.test",
+            b"< ceo@bank.test >",
+            b"Ren\xe9 <ren@x.test>",
+            b"ren@x.test (Ren\xe9)",
+            b'"john doe"@bank.test',
+            b"ceo.@bank.test",
+            b"ceo\xe9@bank.test",
+            b"<ceo@b\xc3\xa4nk.test>",
+            b"<ceo@B\xc3\x84NK.test>",
+            b"<ceo@fa\xc3\x9f.test>",
+            b"<ceo@xn--bnk-qla.test>",
+            b"ceo@[192.0.2.1]",
+            b"undisclosed-recipients:;",
+            b"a@x.test (",
+        ],
+    )
+    def test_a_from_domain_in_its_current_form(self, sender):
+        raw = b"From: " + sender + b"\nSubject: t\n\nx\n"
+        assert "MalformedFromAddressDefect" not in defects_of(raw)
+
+    @pytest.mark.parametrize(
+        "sender",
+        [
+            b"ceo@bank.test, x@evil.test",
+            b"ceo@bank.test; x@evil.test",
+            b"grp: ceo@bank.test, x@evil.test;",
+            b"ceo@bank.test, <>",
+            b"ceo@bank.test, <x>",
+            b"ceo@bank.test, x@",
+            b"ceo@bank.test, c<d",
+        ],
+    )
+    def test_a_from_with_two_addresses_to_rspamd(self, sender):
+        """rspamd 4.3.3 reads two addresses in each, and checks no DMARC."""
+        raw = b"From: " + sender + b"\nSubject: t\n\nx\n"
+        assert "MultipleFromAddressesDefect" in defects_of(raw)
+
+    @pytest.mark.parametrize(
+        "sender",
+        [
+            b"ceo@bank.test",
+            b"ceo@bank.test, garbage",
+            b"Doe, John <ceo@bank.test>",
+            b'"Doe, John" <ceo@bank.test>',
+            b"ceo@bank.test (a, b)",
+            b"ceo@bank.test, undisclosed:;",
+            b"ceo@bank.test,,",
+            b'ceo@bank.test, "x"',
+            b'ceo@bank.test, "c@d"',
+            b"ceo@bank.test, (c@d)",
+            b"ceo@bank.test, c>d",
+            b"ceo@bank.test, [x]",
+        ],
+    )
+    def test_a_from_with_one_address_to_rspamd(self, sender):
+        raw = b"From: " + sender + b"\nSubject: t\n\nx\n"
+        assert "MultipleFromAddressesDefect" not in defects_of(raw)
+
+    def test_a_domain_idna_cannot_read_back_is_malformed(self, monkeypatch):
+        """No input found reaches it: ``idna`` reads back what it wrote."""
+
+        def refuse(_label):
+            raise parser_module.idna.IDNAError("refused")
+
+        monkeypatch.setattr(parser_module.idna, "decode", refuse)
+        raw = b"From: <ceo@b\xc3\xa4nk.test>\nSubject: t\n\nx\n"
+        assert "MalformedFromAddressDefect" in defects_of(raw)
+
+    def test_only_the_from_domain_is_checked(self):
+        raw = b"From: a@x.test\nTo: ceo@bank .test\nSender: b@y .test\n\nx\n"
+        assert "MalformedFromAddressDefect" not in defects_of(raw)
+
     def test_nested_message_from_is_not_flagged(self):
         """An attached ``message/rfc822`` legitimately carries its own
         ``From``; flagging every forwarded email would be noise."""
@@ -310,56 +438,56 @@ class TestStructuralAmbiguity:
     @pytest.mark.parametrize(
         ("boundary", "body", "defects"),
         [
-            # The delimiter lines rspamd takes, and the stdlib does not.
+            # Lines a lenient reader takes as delimiters, and we do not.
             pytest.param(
                 b"Bnd",
                 b"--BND\n\nx\n--Bnd--\n",
-                ["InexactDelimiterDefect"],
+                ["AmbiguousDelimiterDefect"],
                 id="case",
             ),
             pytest.param(
-                b"b ",
-                b"--b\n\nx\n--b--\n",
-                ["InvalidBoundaryDefect", "InexactDelimiterDefect"],
-                id="space-ending-the-boundary",
+                b"a",
+                b"--a\n\nx\n--a--\n--a\n\ny\n--a--\n",
+                ["AmbiguousDelimiterDefect"],
+                id="after-close",
+            ),
+            # A delimiter line of "a--" closes "a" to some readers.
+            pytest.param(
+                b"a--",
+                b"--a--\nContent-Type: text/html\n\nx\n--a----\n",
+                ["AmbiguousDelimiterDefect"],
+                id="boundary-ending-in-dashes",
+            ),
+            # Readers drop a final space of the boundary, or do not.
+            pytest.param(
+                b"b ", b"--b\n\nx\n--b--\n", ["InvalidBoundaryDefect"], id="final-space"
             ),
             # Transport padding, which every reader drops (RFC 2046 §5.1.1).
             pytest.param(b"Bnd", b"--Bnd \t\n\nx\n--Bnd--  \n", [], id="padding"),
-            # rspamd goes on to the part after "--a--"; the stdlib stops.
-            pytest.param(
-                b"a",
-                b"--a\n\nx\n--a--\n--a\n\ny\n--a--\n",
-                ["DelimiterAfterCloseDefect"],
-                id="after-close",
-            ),
             pytest.param(b"a" * 70, b"--" + b"a" * 70 + b"\n\nx\n", [], id="70"),
-            pytest.param(
-                b"a" * 71,
-                b"--" + b"a" * 71 + b"\n\nx\n",
-                ["InvalidBoundaryDefect"],
-                id="71",
-            ),
-            pytest.param(
-                b"a@b", b"--a@b\n\nx\n", ["InvalidBoundaryDefect"], id="not-bchars"
-            ),
+            pytest.param(b"a" * 71, b"--" + b"a" * 71 + b"\n\nx\n", [], id="71"),
             pytest.param(
                 b"'()+_,-./:=? 9Zz",
                 b"--'()+_,-./:=? 9Zz\n\nx\n",
                 [],
                 id="bchars",
             ),
-            # rspamd starts each part at the final "--" of "--a--", and
-            # skips that line of the part's header section.
+            # Not ``bchars``, but what a quoted value holds to every reader:
+            # a bounce of easy_ham/01542 (SpamAssassin public corpus).
             pytest.param(
-                b"a--",
-                b"--a--\nContent-Type: text/html\n\nx\n--a----\n",
+                b"==_153@buffy.jpci.net==_",
+                b"--==_153@buffy.jpci.net==_\n\nx\n",
                 [],
-                id="boundary-ending-in-dashes",
+                id="printable",
+            ),
+            pytest.param(b"a;b", b"--a;b\n\nx\n", ["InvalidBoundaryDefect"], id="semi"),
+            pytest.param(
+                b"a\\\\b", b"--a\\b\n\nx\n", ["InvalidBoundaryDefect"], id="backslash"
             ),
             pytest.param(
                 b"a",
                 b"--a\n--\nContent-Type: text/html\n\nx\n--a--\n",
-                ["SkippedHeaderLineDefect"],
+                ["MalformedPartHeaderDefect"],
                 id="dash-line-of-the-sender",
             ),
         ],
@@ -374,26 +502,27 @@ class TestStructuralAmbiguity:
             (b"a\tb", b"a b"),
             (b"a\x01b", b"a?b"),
             (b"a\x7fb", b"a?b"),
-            (b"=?utf-8?q?a=09b?=", b"a b"),
             (b"a\xffb", b"a\xef\xbf\xbdb"),
         ],
     )
-    def test_boundary_as_rspamd_decodes_it(self, boundary, taken):
+    def test_a_boundary_readers_read_otherwise_splits_nothing(self, boundary, taken):
         """rspamd turns a white space of the boundary into a space, a
         control character into "?" and a byte that is not UTF-8 into
-        U+FFFD: the part only the boundary as written delimits is never
-        scanned, so it is not shown."""
+        U+FFFD, where other readers keep it: the body is one attachment of
+        unknown type."""
         raw = self._multipart(
             boundary,
-            b"--" + boundary + b"\nContent-Type: text/plain\n\nNOT-SCANNED\n"
-            b"--" + taken + b"\nContent-Type: text/plain\n\nscanned\n"
+            b"--" + boundary + b"\nContent-Type: text/plain\n\none\n"
+            b"--" + taken + b"\nContent-Type: text/plain\n\nother\n"
             b"--" + taken + b"--\n",
         )
         parsed = parse_email(raw, extensions=True)
         assert parsed is not None
-        shown = [v["value"] for v in parsed["bodyValues"].values()]
-        assert shown == ["scanned"]
-        assert "InvalidBoundaryDefect" in parsed["_ext"]["defects"]
+        assert parsed["bodyValues"] == {}
+        assert [a["type"] for a in parsed["attachments"]] == [
+            "application/octet-stream"
+        ]
+        assert "MalformedContentTypeDefect" in parsed["_ext"]["defects"]
 
     @pytest.mark.parametrize(
         ("boundary", "flagged"),
@@ -413,25 +542,22 @@ class TestStructuralAmbiguity:
 
     _DELIMITER_DEFECTS = {
         "InvalidBoundaryDefect",
-        "InexactDelimiterDefect",
-        "DelimiterAfterCloseDefect",
-        "SkippedHeaderLineDefect",
+        "AmbiguousDelimiterDefect",
+        "MalformedPartHeaderDefect",
     }
 
     @pytest.mark.parametrize(
         ("encoding", "defects"),
         [
-            # rspamd reads base64 from these, a reader that wants the name
-            # shows the body undecoded.
-            (b"base64;", ["MalformedTransferEncodingDefect"]),
-            (b"base-64", ["MalformedTransferEncodingDefect"]),
-            (b"Base64.", ["MalformedTransferEncodingDefect"]),
-            # Valid RFC 2045 syntax, but readers that compare the value with
-            # the name do not decode.
-            (b"base64 (c)", ["MalformedTransferEncodingDefect"]),
+            # Lenient readers decode base64 from these, others do not: the
+            # body is shown undecoded.
+            (b"base64;", ["UnrecognizedTransferEncodingDefect"]),
+            (b"base-64", ["UnrecognizedTransferEncodingDefect"]),
+            (b"Base64.", ["UnrecognizedTransferEncodingDefect"]),
+            (b"base64 (c)", ["UnrecognizedTransferEncodingDefect"]),
             (b"bas64", ["UnrecognizedTransferEncodingDefect"]),
+            (b"X-UUE", ["UnrecognizedTransferEncodingDefect"]),
             (b" BASE64 ", []),
-            (b"X-UUE", []),
         ],
     )
     def test_transfer_encoding_names(self, encoding, defects):
@@ -440,6 +566,10 @@ class TestStructuralAmbiguity:
             b"Content-Transfer-Encoding:" + encoding + b"\n\naGk=\n"
         )
         assert defects_of(raw) == defects
+        parsed = parse_email(raw)
+        assert parsed is not None
+        shown = "hi" if not defects else "aGk=\n"
+        assert [v["value"] for v in parsed["bodyValues"].values()] == [shown]
 
     @pytest.mark.parametrize(
         ("encoding", "defects"),
@@ -460,15 +590,69 @@ class TestStructuralAmbiguity:
         )
         assert defects_of(raw) == defects
 
-    def test_the_encoding_taken_is_the_one_checked(self):
-        """rspamd takes the first value it knows."""
+    @pytest.mark.parametrize(
+        ("fields", "defects"),
+        [
+            (
+                b"Content-Transfer-Encoding: base64\xff\n",
+                ["UnrecognizedTransferEncodingDefect"],
+            ),
+            (
+                b"Content-Transfer-Encoding: x\xe9\nContent-Transfer-Encoding: x\xe8\n",
+                [
+                    "DuplicateTransferEncodingDefect",
+                    "ConflictingTransferEncodingDefect",
+                    "UnrecognizedTransferEncodingDefect",
+                ],
+            ),
+            (
+                b'Content-Type: text/plain; name="\xc3\xa9.pdf"\n'
+                b'Content-Type: text/plain; name="\xc3\xa8.pdf"\n',
+                [
+                    "DuplicateContentTypeDefect",
+                    "ConflictingContentTypeDefect",
+                    "ConflictingAttachmentNameDefect",
+                ],
+            ),
+        ],
+    )
+    def test_mime_fields_with_bytes_past_ascii(self, fields, defects):
+        """The stdlib gives a ``Header`` for such a value, which broke the
+        parse; read as written, values that differ by such a byte differ."""
+        raw = b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n" + fields + b"\nx\n"
+        assert defects_of(raw) == defects
+
+    def test_encodings_that_differ_are_not_decoded(self):
+        """Readers take the first or the last one."""
         raw = (
             b"From: a@b.co\nSubject: t\nContent-Type: text/plain\n"
-            b"Content-Transfer-Encoding: x-junk\n"
-            b"Content-Transfer-Encoding: base64;\n"
+            b"Content-Transfer-Encoding: 7bit\n"
             b"Content-Transfer-Encoding: base64\n\naGk=\n"
         )
-        assert "MalformedTransferEncodingDefect" in defects_of(raw)
+        assert "ConflictingTransferEncodingDefect" in defects_of(raw)
+        parsed = parse_email(raw)
+        assert parsed is not None
+        assert [v["value"] for v in parsed["bodyValues"].values()] == ["aGk=\n"]
+
+    def test_a_closing_line_a_nested_multipart_took_splits_nothing(self):
+        """The multipart of "x--" takes the "--x--" after it, which then no
+        longer closes nor delimits "x" for rspamd: it scans the html part as
+        text of the part before, undecoded (``rspamadm mime dump``). Nothing
+        is shown."""
+        raw = (
+            b"From: a@b.co\nMIME-Version: 1.0\n"
+            b'Content-Type: multipart/mixed; boundary="x"\n\n'
+            b'--x\nContent-Type: multipart/mixed; boundary="x--"\n\ninner\n'
+            b"--x\nContent-Type: text/plain\n\nhello\n"
+            b"--x--\nContent-Type: text/html\nContent-Transfer-Encoding: base64\n\n"
+            b"PGgxPkVWSUw8L2gxPg==\n"
+            b"--x\nContent-Type: text/plain\n\nend\n--x--\n"
+        )
+        assert "AmbiguousDelimiterDefect" in defects_of(raw)
+        parsed = parse_email(raw)
+        assert parsed is not None
+        assert parsed["bodyValues"] == {}
+        assert parsed["attachments"] == []
 
 
 class TestAttachmentNameAmbiguity:
@@ -490,29 +674,35 @@ class TestAttachmentNameAmbiguity:
         assert "ConflictingAttachmentNameDefect" in defects_of(raw)
 
     @pytest.mark.parametrize(
-        "disposition,expected",
+        "disposition",
         [
-            (b"filename=\"safe.txt\"; filename*=UTF-8''evil.exe", "safe.txt"),
-            (b"filename*=UTF-8''safe.txt; filename=\"evil.exe\"", "safe.txt"),
-            (b"filename*0=sa; filename*1=fe.txt; filename=evil.exe", "safe.txt"),
-            (
-                b"filename=safe.txt; filename*0*=UTF-8''ev; filename*1=il.exe",
-                "safe.txt",
-            ),
-            (b"filename=safe.txt; filename=evil.exe", "safe.txt"),
-            (b"filename*=UTF-8''s%C3%BBr.txt", "sûr.txt"),
+            b"filename=\"safe.txt\"; filename*=UTF-8''evil.exe",
+            b"filename*=UTF-8''safe.txt; filename=\"evil.exe\"",
+            b"filename*0=sa; filename*1=fe.txt; filename=evil.exe",
+            b"filename=safe.txt; filename*0*=UTF-8''ev; filename*1=il.exe",
+            b"filename=safe.txt; filename=evil.exe",
         ],
     )
-    def test_first_filename_wins(self, disposition, expected):
-        """rspamd takes the first of ``filename`` and ``filename*``, so the
-        name we show is the one it checked."""
+    def test_filenames_with_other_extensions(self, disposition):
+        """rspamd takes the first of ``filename`` and ``filename*``, RFC 6266
+        readers ``filename*``, others the last: no name is shown."""
         raw = self._one_part(
             b"Content-Type: application/octet-stream\n"
             b"Content-Disposition: attachment; " + disposition + b"\n"
         )
+        parsed = parse_email(raw, extensions=True)
+        assert parsed is not None
+        assert [a["name"] for a in parsed["attachments"]] == [None]
+        assert "ConflictingAttachmentExtensionDefect" in parsed["_ext"]["defects"]
+
+    def test_an_rfc2231_filename(self):
+        raw = self._one_part(
+            b"Content-Type: application/octet-stream\n"
+            b"Content-Disposition: attachment; filename*=UTF-8''s%C3%BBr.txt\n"
+        )
         parsed = parse_email(raw)
         assert parsed is not None
-        assert [a["name"] for a in parsed["attachments"]] == [expected]
+        assert [a["name"] for a in parsed["attachments"]] == ["sûr.txt"]
 
     def test_agreeing_names_are_not_flagged(self):
         raw = self._one_part(
@@ -545,8 +735,6 @@ class TestAttachmentNameAmbiguity:
             b"Content-Disposition: attachment;"
             b' filename="=?utf-8?B?ZGFuZ2VyLmV4ZQ==?="\n',
             b"Content-Type: application/octet-stream; name=r.pdf; name=r.exe\n",
-            # Two to us and rspamd, one ("r.pdf name=r.exe") to the stdlib.
-            b"Content-Type: application/octet-stream; name=r.pdf name=r.exe\n",
             b"Content-Type: application/octet-stream\n"
             b"Content-Disposition: attachment; filename=r.pdf\n"
             b"Content-Disposition: attachment; filename=r.exe\n",
@@ -567,6 +755,27 @@ class TestAttachmentNameAmbiguity:
         )
         assert "ConflictingAttachmentExtensionDefect" in defects_of(raw)
 
+    def test_a_field_that_does_not_read_is_not_compared(self):
+        """Two to rspamd, one ("r.pdf name=r.exe") to the stdlib: no name."""
+        raw = self._one_part(
+            b"Content-Type: application/octet-stream; name=r.pdf name=r.exe\n"
+        )
+        parsed = parse_email(raw, extensions=True)
+        assert parsed is not None
+        assert [a["name"] for a in parsed["attachments"]] == [None]
+        assert parsed["_ext"]["defects"] == ["MalformedContentTypeDefect"]
+
+    @pytest.mark.parametrize("fallback", ["windows-1252", None])
+    def test_a_name_in_a_charset_not_known_is_not_compared(self, fallback):
+        raw = self._one_part(
+            b"Content-Type: application/octet-stream; name*=x-foo''a.ex%E9\n"
+            b"Content-Disposition: attachment; filename*=utf-8''a.ex%C3%A9\n"
+        )
+        options = ParseOptions(fallback_charset=fallback)
+        parsed = parse_email(raw, extensions=True, options=options)
+        assert parsed is not None
+        assert parsed["_ext"]["defects"] == []
+
     def test_names_after_an_unreadable_disposition_are_read(self):
         raw = self._one_part(
             b"Content-Type: application/octet-stream; name=r.pdf\n"
@@ -576,38 +785,34 @@ class TestAttachmentNameAmbiguity:
         assert "ConflictingAttachmentExtensionDefect" in defects_of(raw)
 
 
-class TestBodiesAreShownAsRspamdDecodesThem:
-    """The stdlib decoders differ from rspamd's on damaged input, and the
-    user was shown text rspamd scanned otherwise: a base64 body it could
-    not decode as it was, readable, while rspamd scanned it decoded, as
-    garbage; a word cut by "=" CR and junk, joined; uuencode rspamd gives
-    up on, decoded."""
+class TestBodiesThatDoNotDecodeAlikeStayEncoded:
+    """Decoders differ on damaged input: rspamd decodes "aGk=\\nhello" as
+    "hi" and garbage, joins "via=\\rJUNK\\ngra" as "viaJUNK\\ngra" where the
+    stdlib reads "viagra". Such a body is shown as sent."""
 
     @pytest.mark.parametrize(
         ("encoding", "payload", "expected", "defects"),
         [
-            # As ``rspamd_util.decode_base64`` gives them.
             pytest.param(
                 b"base64",
                 b"aGk=\nhello world",
-                b"hi!zYh\xc2\x8a\xe5",
+                b"aGk=\nhello world\n",
                 ["InvalidBase64Defect"],
                 id="text-after-pad",
             ),
-            pytest.param(b"base64", b"x", b"", ["InvalidBase64Defect"], id="one-char"),
             pytest.param(
-                b"base64",
-                b"U01VR0!!dMRUQ=",
-                b"SMUGGLED",
-                ["InvalidBase64Defect"],
-                id="bad-chars",
+                b"base64", b"x", b"x\n", ["InvalidBase64Defect"], id="one-char"
             ),
             pytest.param(
                 b"base64",
                 b"U01VR0dMRUQ",
-                b"SMUGGLED",
+                b"U01VR0dMRUQ\n",
                 ["InvalidBase64Defect"],
                 id="no-padding",
+            ),
+            # RFC 2045 §6.8: what is not of the alphabet is ignored.
+            pytest.param(
+                b"base64", b"U01VR0!!dMRUQ=", b"SMUGGLED", [], id="not-alphabet"
             ),
             pytest.param(
                 b"base64",
@@ -616,11 +821,10 @@ class TestBodiesAreShownAsRspamdDecodesThem:
                 [],
                 id="white-space",
             ),
-            # As rspamd scans them (``rspamadm mime dump``).
             pytest.param(
                 b"quoted-printable",
                 b"via=\rJUNK\ngra",
-                b"viaJUNK\ngra\n",
+                b"via=\rJUNK\ngra\n",
                 ["InvalidQuotedPrintableDefect"],
                 id="qp-cr",
             ),
@@ -638,20 +842,13 @@ class TestBodiesAreShownAsRspamdDecodesThem:
                 [],
                 id="qp",
             ),
+            # Not of RFC 2045: rspamd decodes it, other readers do not.
             pytest.param(
                 b"x-uuencode",
                 b"begin 644 a.txt\n(4TU51T=,140 \n`\nend",
-                b"SMUGGLED",
-                [],
+                b"begin 644 a.txt\n(4TU51T=,140 \n`\nend\n",
+                ["UnrecognizedTransferEncodingDefect"],
                 id="uu",
-            ),
-            # With no "`" line, rspamd reads "end" as data, and gives up.
-            pytest.param(
-                b"x-uuencode",
-                b"begin 644 a.txt\n(4TU51T=,140 \nend",
-                b"begin 644 a.txt\n(4TU51T=,140 \nend\n",
-                [],
-                id="uu-no-last-line",
             ),
         ],
     )
@@ -691,13 +888,13 @@ class TestBodiesAreShownAsRspamdDecodesThem:
 class TestCharsetsThatAreNoCharacterSet:
     """Python decodes ``\\x76`` as "v" under ``unicode_escape``; rspamd does
     not know these names and scans the bytes as they are (checked with
-    ``rspamadm mime dump``). They read as UTF-8."""
+    ``rspamadm mime dump``). Not in ``charsets.CHARSETS``, they are not
+    read."""
 
     def test_subject(self, charset):
-        raw = b"From: a@b.co\r\nSubject: =?%s?q?\\x76\\x69agra?=\r\n\r\nx\r\n" % (
-            charset.encode()
-        )
-        assert parse_email(raw)["subject"] == "\\x76\\x69agra"
+        word = b"=?%s?q?\\x76\\x69agra?=" % charset.encode()
+        raw = b"From: a@b.co\r\nSubject: " + word + b"\r\n\r\nx\r\n"
+        assert parse_email(raw)["subject"] == word.decode()
 
     def test_body(self, charset):
         raw = (
@@ -706,11 +903,7 @@ class TestCharsetsThatAreNoCharacterSet:
             % charset.encode()
         )
         body = parse_email(raw)["bodyValues"]["1"]
-        assert body == {
-            "value": "\\x76\\x69agra",
-            "isEncodingProblem": True,
-            "isTruncated": False,
-        }
+        assert body == {"value": "", "isEncodingProblem": True, "isTruncated": False}
 
     @pytest.mark.parametrize(
         "head",
@@ -743,6 +936,9 @@ def test_rfc2231_names_are_decoded_with_their_charset(charset, name):
     assert parse_email(raw)["attachments"][0]["name"] == "docué.pdf"
 
 
+_NUL = ["MalformedPartHeaderDefect", "NulInHeaderDefect"]
+
+
 class TestIetfDraftAnomalyClasses:
     """The classes named by draft-chen-email-mime-ambiguity-defense.
 
@@ -752,8 +948,9 @@ class TestIetfDraftAnomalyClasses:
     """
 
     def test_control_char_in_mime_header(self):
-        """A NUL in a filename is read three ways: stripped (us),
-        truncated at the NUL, or kept. Same part, three names."""
+        """A NUL in a filename is read three ways: stripped, truncated at
+        the NUL, or kept. Same part, three names: its header section is not
+        read."""
         raw = (
             b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
             b'Content-Type: multipart/mixed; boundary="x"\n\n--x\n'
@@ -761,25 +958,41 @@ class TestIetfDraftAnomalyClasses:
             b'Content-Disposition: attachment; filename="report.pdf\x00.exe"\n'
             b"\nAAA\n--x--\n"
         )
-        assert "ControlCharInHeaderDefect" in defects_of(raw)
+        assert {"MalformedPartHeaderDefect", "NulInHeaderDefect"} <= set(
+            defects_of(raw)
+        )
+        parsed = parse_email(raw)
+        assert parsed is not None
+        assert [(a["type"], a["name"]) for a in parsed["attachments"]] == [
+            ("application/octet-stream", None)
+        ]
+
+    def test_nul_in_a_part_without_header_section(self):
+        raw = (
+            b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
+            b'Content-Type: multipart/mixed; boundary="x"\n\n--x\n'
+            b"Content-Type: text/plain\x00\n--x--\n"
+        )
         assert "NulInHeaderDefect" in defects_of(raw)
+
+    def test_nul_in_a_text_body(self):
+        raw = (
+            b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
+            b'Content-Type: multipart/mixed; boundary="x"\n\n--x\n'
+            b"\nt\x00xt\n--x\nno header\x00\n--x--\n"
+        )
+        assert "NulInHeaderDefect" not in defects_of(raw)
 
     @pytest.mark.parametrize(
         ("header", "expected"),
         [
             (b"Content-Type: text/plain\x01", ["ControlCharInHeaderDefect"]),
-            (
-                b"Content-Type: text/plain\x00",
-                ["ControlCharInHeaderDefect", "NulInHeaderDefect"],
-            ),
-            # Skipped as no field: a reader that drops the NUL reads one.
-            (
-                b"Content-Transfer-Encoding\x00: base64",
-                ["NulInHeaderDefect", "SkippedHeaderLineDefect"],
-            ),
-            (b" \x00", ["NulInHeaderDefect", "SkippedHeaderLineDefect"]),
-            # Not a MIME header.
-            (b"X-Note: a\x00b", []),
+            # Some readers end a name or a value at a NUL, or drop it:
+            # ``Content-Transfer-Encoding\0: base64`` is a field to them.
+            (b"Content-Type: text/plain\x00", _NUL),
+            (b"Content-Transfer-Encoding\x00: base64", _NUL),
+            (b" \x00", _NUL),
+            (b"X-Note: a\x00b", _NUL),
         ],
     )
     def test_nul_in_part_header(self, header, expected):
@@ -792,7 +1005,7 @@ class TestIetfDraftAnomalyClasses:
         watched = {
             "ControlCharInHeaderDefect",
             "NulInHeaderDefect",
-            "SkippedHeaderLineDefect",
+            "MalformedPartHeaderDefect",
         }
         assert sorted(set(defects_of(raw)) & watched) == expected
 
@@ -843,24 +1056,10 @@ class TestIetfDraftAnomalyClasses:
             + b"\n\n--x\nContent-Type: text/plain\n\nhi\n--x--\n"
         )
         assert "NoBoundaryInMultipartDefect" in defects_of(raw)
-        assert "UnreadableBoundaryDefect" not in defects_of(raw)
-
-    @pytest.mark.parametrize(
-        "params",
-        [
-            pytest.param(b"boundary*=utf-8''x%4", id="bad-escape"),
-            pytest.param(b"boundary*1=x", id="no-first-piece"),
-        ],
-    )
-    def test_unreadable_rfc2231_boundary(self, params):
-        """rspamd splits at what these values hold, we at the first
-        delimiter line."""
-        raw = (
-            b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
-            b"Content-Type: multipart/mixed; " + params + b"\n\n"
-            b"--y\nContent-Type: text/plain\n\nhi\n--y--\n"
-        )
-        assert "UnreadableBoundaryDefect" in defects_of(raw)
+        parsed = parse_email(raw)
+        assert parsed is not None
+        assert parsed["bodyValues"] == {}
+        assert parsed["attachments"] == []
 
     @pytest.mark.parametrize(
         ("params", "flagged"),
@@ -868,29 +1067,41 @@ class TestIetfDraftAnomalyClasses:
             pytest.param(b"boundary*0=y", True, id="one-piece"),
             pytest.param(b"boundary*0=a; boundary*1=b", True, id="two-pieces"),
             pytest.param(b"boundary*0*=utf-8''y", True, id="encoded-piece"),
-            pytest.param(b"boundary*=utf-8''y", False, id="extended-value"),
+            pytest.param(b"boundary*=utf-8''y", True, id="extended-value"),
+            # rspamd converts it to "é", we keep the byte: we would split at
+            # delimiter lines it does not.
+            pytest.param(b"boundary*=iso-8859-1''%E9y", True, id="charset"),
+            pytest.param(b"boundary=y; boundary*=utf-8''y", True, id="after-plain"),
             pytest.param(b"boundary=y", False, id="plain"),
             pytest.param(b"boundary=y; name*0=z", False, id="other-parameter"),
         ],
     )
-    def test_boundary_continuation(self, params, flagged):
+    def test_rfc2231_boundary(self, params, flagged):
         raw = (
             b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
             b"Content-Type: multipart/mixed; " + params + b"\n\n"
             b"--y\nContent-Type: text/plain\n\nhi\n--y--\n"
         )
-        assert ("BoundaryContinuationDefect" in defects_of(raw)) is flagged
+        assert ("Rfc2231BoundaryDefect" in defects_of(raw)) is flagged
+        # Refused for the RFC 2231 form, whether a plain one is there or not.
+        assert "NoBoundaryInMultipartDefect" not in defects_of(raw)
+        parsed = parse_email(raw)
+        assert parsed is not None
+        shown = [v["value"] for v in parsed["bodyValues"].values()]
+        assert shown == ([] if flagged else ["hi"])
 
-    def test_encoded_word_boundary_is_decoded(self):
+    def test_encoded_word_boundary_splits_nothing(self):
+        """rspamd splits at "--y", the stdlib at "--=?utf-8?q?y?="."""
         raw = (
             b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
             b'Content-Type: multipart/mixed; boundary="=?utf-8?q?y?="\n\n'
-            b"--x\nContent-Type: text/plain\n\nnot this\n--x--\n"
-            b"--y\nContent-Type: text/plain\n\nthis\n--y--\n"
+            b"--=?utf-8?q?y?=\nContent-Type: text/plain\n\none\n--=?utf-8?q?y?=--\n"
+            b"--y\nContent-Type: text/plain\n\nother\n--y--\n"
         )
+        assert "EncodedWordInBoundaryDefect" in defects_of(raw)
         parsed = parse_email(raw)
         assert parsed is not None
-        assert [v["value"] for v in parsed["bodyValues"].values()] == ["this"]
+        assert parsed["bodyValues"] == {}
 
     def test_encoded_word_in_parameter(self):
         """RFC 2231 is the mechanism for non-ASCII parameters; RFC 2047
@@ -1102,7 +1313,7 @@ class TestDefectCollectionSurvivesBrokenAccessors:
         self._raising_part(monkeypatch, part)
 
         defects: list[str] = []
-        _collect_ambiguity_defects(part, defects)
+        _collect_ambiguity_defects(part, defects, ParseOptions())
 
         # Both of these are read from sources other than get_params(), so
         # they must survive its failure.

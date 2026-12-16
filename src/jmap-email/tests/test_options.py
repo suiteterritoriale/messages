@@ -10,6 +10,7 @@ Pin the behavior that:
 - Concurrent calls with different ``options=`` do not interfere.
 """
 
+import logging
 import threading
 from dataclasses import FrozenInstanceError
 
@@ -34,6 +35,29 @@ class TestParseOptionsShape:
         """``max_preview_chars`` defaults to 256, the RFC 8621 §4.1.4
         ceiling for ``preview`` (a hard MUST NOT)."""
         assert ParseOptions().max_preview_chars == 256
+
+    def test_windows_1252_fallback_charset_by_default(self):
+        assert ParseOptions().fallback_charset == "windows-1252"
+        assert ParseOptions().fallback_codec == "cp1252"
+
+    def test_no_fallback_charset(self):
+        """Stock rspamd has none: it guesses the charset."""
+        assert ParseOptions(fallback_charset=None).fallback_codec is None
+
+    @pytest.mark.parametrize(
+        ("label", "codec"),
+        [("Windows-1252", "cp1252"), ("latin1", "latin-1"), ("gbk", "gbk")],
+    )
+    def test_fallback_codec(self, label, codec):
+        assert ParseOptions(fallback_charset=label).fallback_codec == codec
+
+    @pytest.mark.parametrize(
+        "label",
+        ["x-nonsense", "", "utf-8", "us-ascii", "ibm-5348_P100-1997", "iso-2022-kr"],
+    )
+    def test_a_fallback_charset_not_read_here_or_read_as_utf8(self, label):
+        with pytest.raises(ValueError, match="fallback_charset"):
+            ParseOptions(fallback_charset=label)
 
     def test_default_singleton_is_a_parse_options_instance(self):
         assert isinstance(DEFAULT_PARSE_OPTIONS, ParseOptions)
@@ -149,17 +173,32 @@ class TestCustomOptionsOnParseEmail:
         assert self._texts(parse_email(raw, options=deep)) == ["deep"]
 
     @pytest.mark.parametrize(("levels", "texts"), [(32, ["deep"]), (33, [])])
-    def test_the_parts_of_the_deepest_multipart_split_are_kept(self, levels, texts):
+    def test_the_parts_of_the_deepest_multipart_split_are_kept(
+        self, levels, texts, caplog
+    ):
         """32 levels: the deepest, at depth 31, is split, so its text part
-        is kept, in ``bodyStructure`` too. 33: the deepest is not split."""
-        parsed = parse_email(self._nested_multipart(levels), body_structure=True)
+        is kept, in ``bodyStructure`` too. 33: the deepest is not split, and
+        that is logged."""
+        with caplog.at_level(logging.WARNING, logger="jmap_email.parser"):
+            parsed = parse_email(self._nested_multipart(levels), body_structure=True)
         assert self._texts(parsed) == texts
+        assert ("parts dropped" in caplog.text) == (not texts)
         node = parsed["bodyStructure"]
         while node["subParts"]:
             node = node["subParts"][0]
         assert (node["type"], node["size"] > 0) == (
             ("text/plain", True) if texts else ("multipart/mixed", False)
         )
+
+    @pytest.mark.parametrize(("leaves", "dropped"), [(9, False), (10, True)])
+    def test_parts_past_the_cap_are_logged(self, leaves, dropped, caplog):
+        """The multipart and its 9 leaves fill a 10-part cap exactly."""
+        with caplog.at_level(logging.WARNING, logger="jmap_email.parser"):
+            parsed = parse_email(
+                self._flat_multipart(leaves), options=ParseOptions(max_mime_parts=10)
+            )
+        assert len(parsed["textBody"]) == 9
+        assert ("parts dropped" in caplog.text) == dropped
 
     def test_parts_past_5000_are_the_callers_choice(self):
         raw = self._flat_multipart(6000)

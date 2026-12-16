@@ -49,6 +49,7 @@ from core.services.importer.pst import (
     PR_SENDER_ADDRTYPE,
     PR_SENDER_EMAIL_ADDRESS,
     PR_SENDER_ENTRYID,
+    PR_SENDER_NAME,
     PR_SENDER_SMTP_ADDRESS,
     PR_SENT_REPRESENTING_ADDRTYPE,
     PR_SENT_REPRESENTING_EMAIL_ADDRESS,
@@ -75,6 +76,7 @@ from core.services.importer.pst import (
     count_pst_messages,
     get_mapi_property,
     get_mapi_property_data,
+    get_mapi_property_string,
     reconstruct_eml,
     sanitize_folder_name,
     walk_pst_messages,
@@ -180,10 +182,11 @@ def _lzfu(tokens, raw_size=None, crc=None, end=True, cut=0):
     return header + stream
 
 
-def _mela(rtf):
-    """An uncompressed RTF body, with RAWSIZE as the writer of sample.pst
-    sets it."""
-    return struct.pack("<4I", len(rtf) + 12, len(rtf) + 12, 0x414C454D, 0) + rtf
+def _mela(rtf, raw_size=None):
+    """An uncompressed RTF body, by default with RAWSIZE as the writer of
+    sample.pst sets it."""
+    raw_size = len(rtf) + 12 if raw_size is None else raw_size
+    return struct.pack("<4I", len(rtf) + 12, raw_size, 0x414C454D, 0) + rtf
 
 
 def _one_off(name, address_type, address, unicode=True):
@@ -205,6 +208,18 @@ def _make_record_set(entries):
     rs.get_number_of_entries.return_value = len(entries)
     rs.get_entry = lambda idx: entries[idx]
     return rs
+
+
+def _set_sender_name(msg, name):
+    """Give a mock message PR_SENDER_NAME, which libpff's ``sender_name``
+    reads too."""
+    record_sets = [msg.get_record_set(i) for i in range(msg.number_of_record_sets)]
+    record_sets.append(
+        _make_record_set([_make_mapi_entry(PR_SENDER_NAME, data_as_string=name)])
+    )
+    msg.sender_name = name
+    msg.number_of_record_sets = len(record_sets)
+    msg.get_record_set = lambda idx: record_sets[idx]
 
 
 def _make_item_with_properties(properties):
@@ -292,6 +307,8 @@ def _make_message(
         entries.append(_make_mapi_entry(PR_FLAG_STATUS, data_as_integer=flag_status))
     if sender_mapi_entries:
         entries.extend(sender_mapi_entries)
+    if sender_name is not None:
+        entries.append(_make_mapi_entry(PR_SENDER_NAME, data_as_string=sender_name))
     rs = _make_record_set(entries)
     msg.number_of_record_sets = 1
     msg.get_record_set = lambda idx: rs
@@ -1221,8 +1238,16 @@ class TestReconstructEml:
             (_lzfu([b"{\\rtf1 a", (214, 4), b"}"]), b"{\\rtf1 aaaaa}"),
             (_lzfu([b"{\\rtf1 x}\x00\x00"]), b"{\\rtf1 x}"),
             (_mela(b"{\\rtf1 plain}"), b"{\\rtf1 plain}"),
+            (_mela(b"{\\rtf1 plain}", raw_size=13), b"{\\rtf1 plain}"),
         ],
-        ids=["literals", "dictionary", "self-copy", "trailing-nul", "uncompressed"],
+        ids=[
+            "literals",
+            "dictionary",
+            "self-copy",
+            "trailing-nul",
+            "uncompressed",
+            "uncompressed-exact-size",
+        ],
     )
     def test_reconstruct_rtf_only_body_becomes_an_attachment(self, compressed, rtf):
         msg = _make_message(
@@ -1277,6 +1302,8 @@ class TestReconstructEml:
             _lzfu([b"{\\rtf1}"])[:8] + b"ABCD" + _lzfu([b"{\\rtf1}"])[12:],
             # Runs past RAWSIZE, then never ends.
             _lzfu([b"{\\rtf1}"] + [(0, 17)] * 10_000, raw_size=7, end=False),
+            _mela(b"{\\rtf1}", raw_size=6),
+            _mela(b"{\\rtf1}", raw_size=8),
         ],
         ids=[
             "truncated-header",
@@ -1289,6 +1316,8 @@ class TestReconstructEml:
             "compsize-long",
             "unknown-type",
             "runs-past-rawsize",
+            "uncompressed-shorter-than-rawsize",
+            "uncompressed-longer-than-rawsize",
         ],
     )
     def test_reconstruct_corrupt_rtf_body_is_logged(self, compressed, caplog):
@@ -1303,6 +1332,20 @@ class TestReconstructEml:
 
         assert RTF_BODY_FILENAME.encode() not in eml
         assert "Failed to read the RTF body of a PST message" in caplog.text
+
+    def test_reconstruct_unreadable_rtf_body_is_logged(self, caplog):
+        """libpff failing to read the value is not a message without RTF."""
+        entry = _make_mapi_entry(PR_RTF_COMPRESSED)
+        type(entry).data = property(Mock(side_effect=OSError("bad block")))
+        msg = _make_message(
+            plain_text_body=None, html_body=None, sender_mapi_entries=[entry]
+        )
+
+        with caplog.at_level(logging.WARNING):
+            eml = reconstruct_eml(msg)
+
+        assert RTF_BODY_FILENAME.encode() not in eml
+        assert "Failed to read MAPI property 0x1009: bad block" in caplog.text
 
     @pytest.mark.parametrize("raw_size", [11, 0xFFFFFFFF])
     def test_reconstruct_oversized_rtf_body(self, settings, raw_size):
@@ -1447,9 +1490,9 @@ class TestSenderExtraction:
         ]
         rs = _make_record_set(entries)
         msg = Mock()
-        msg.sender_name = "Test User"
         msg.number_of_record_sets = 1
         msg.get_record_set = lambda idx: rs
+        _set_sender_name(msg, "Test User")
 
         result = _extract_sender_from_mapi(msg)
         assert result == ({"name": "Test User", "email": "user@test.com"}, None)
@@ -1466,9 +1509,9 @@ class TestSenderExtraction:
         ]
         rs = _make_record_set(entries)
         msg = Mock()
-        msg.sender_name = "John Doe"
         msg.number_of_record_sets = 1
         msg.get_record_set = lambda idx: rs
+        _set_sender_name(msg, "John Doe")
 
         result = _extract_sender_from_mapi(msg)
         assert result == ({"name": "John Doe", "email": "jdoe@company.com"}, None)
@@ -1486,8 +1529,8 @@ class TestSenderExtraction:
         """Without an address property there is no sender, whatever the
         display name holds."""
         msg = Mock()
-        msg.sender_name = sender_name
         msg.number_of_record_sets = 0
+        _set_sender_name(msg, sender_name)
 
         assert _extract_sender_from_mapi(msg) == (None, None)
 
@@ -1502,7 +1545,7 @@ class TestSenderExtraction:
                 ),
             ]
         )
-        msg.sender_name = ""
+        _set_sender_name(msg, "")
 
         result = _extract_sender_from_mapi(msg)
         assert result == (
@@ -1514,10 +1557,30 @@ class TestSenderExtraction:
         msg = _make_item_with_properties(
             [(PR_SENDER_SMTP_ADDRESS, {"data_as_string": "jean@example.org"})]
         )
-        msg.sender_name = "Jean@Example.org"
+        _set_sender_name(msg, "Jean@Example.org")
 
         result = _extract_sender_from_mapi(msg)
         assert result == ({"name": "", "email": "jean@example.org"}, None)
+
+    def test_sender_name_is_read_in_the_message_codepage(self):
+        """As PR_SENT_REPRESENTING_NAME is: libpff gives CP1251 as CP1252."""
+        cp1251 = "Жан".encode("cp1251")
+        name = _make_mapi_entry(
+            PR_SENDER_NAME, data=cp1251, data_as_string=cp1251.decode("cp1252")
+        )
+        name.value_type = PT_STRING8
+        rs = _make_record_set(
+            [name, _make_mapi_entry(PR_SENDER_SMTP_ADDRESS, data_as_string="j@x.org")]
+        )
+        msg = Mock()
+        msg.sender_name = cp1251.decode("cp1252")
+        msg.number_of_record_sets = 1
+        msg.get_record_set = lambda idx: rs
+
+        assert _extract_sender_from_mapi(msg, codepage=1251) == (
+            {"name": "Жан", "email": "j@x.org"},
+            None,
+        )
 
     def test_sent_representing_smtp_used_when_sender_is_x500(self):
         """Shared-mailbox sender: PR_SENDER_* is X.500, SMTP only on
@@ -1536,9 +1599,9 @@ class TestSenderExtraction:
         ]
         rs = _make_record_set(entries)
         msg = Mock()
-        msg.sender_name = "Some User"
         msg.number_of_record_sets = 1
         msg.get_record_set = lambda idx: rs
+        _set_sender_name(msg, "Some User")
 
         result = _extract_sender_from_mapi(msg)
         assert result == ({"name": "Contact", "email": "Contact@example.com"}, None)
@@ -1554,9 +1617,9 @@ class TestSenderExtraction:
         ]
         rs = _make_record_set(entries)
         msg = Mock()
-        msg.sender_name = ""
         msg.number_of_record_sets = 1
         msg.get_record_set = lambda idx: rs
+        _set_sender_name(msg, "")
 
         result = _extract_sender_from_mapi(msg)
         assert result == ({"name": "", "email": "rep@example.com"}, None)
@@ -1571,7 +1634,7 @@ class TestSenderExtraction:
                 (PR_SENT_REPRESENTING_NAME, {"data_as_string": "Contact"}),
             ]
         )
-        msg.sender_name = "John"
+        _set_sender_name(msg, "John")
 
         assert _extract_sender_from_mapi(msg) == (
             {"name": "Contact", "email": "c@acme.org"},
@@ -1590,7 +1653,7 @@ class TestSenderExtraction:
                 ),
             ]
         )
-        msg.sender_name = "John"
+        _set_sender_name(msg, "John")
 
         assert _extract_sender_from_mapi(msg) == (
             {"name": "John", "email": "john@acme.org"},
@@ -1605,7 +1668,7 @@ class TestSenderExtraction:
                 (PR_LAST_MODIFIER_SMTP_ADDRESS, {"data_as_string": "b@acme.org"}),
             ]
         )
-        msg.sender_name = "A"
+        _set_sender_name(msg, "A")
 
         assert _extract_sender_from_mapi(msg) == (None, None)
 
@@ -1613,7 +1676,7 @@ class TestSenderExtraction:
         msg = _make_item_with_properties(
             [(PR_SENDER_EMAIL_ADDRESS, {"data_as_string": "/O=ORG/CN=JDOE"})]
         )
-        msg.sender_name = "John"
+        _set_sender_name(msg, "John")
         x500 = X500Map()
         x500.add("/o=org/cn=jdoe", "jdoe@acme.org")
 
@@ -1627,7 +1690,7 @@ class TestSenderExtraction:
         msg = _make_item_with_properties(
             [(tag, {"data": _one_off("Jean", "SMTP", "jean@acme.org")})]
         )
-        msg.sender_name = ""
+        _set_sender_name(msg, "")
 
         assert _extract_sender_from_mapi(msg) == (
             {"name": "Jean", "email": "jean@acme.org"},
@@ -2945,14 +3008,22 @@ class TestRecursionDepthLimit:
             current = _make_folder(name=f"Level{i}", subfolders=[current])
 
         root = _make_folder(name="Root", subfolders=[current])
-        pst = Mock()
-        pst.get_root_folder.return_value = root
-        pst.get_message_store.return_value = Mock(number_of_record_sets=0)
+        pst = _pst_with_root(root)
 
-        # The message should not be reachable due to depth limit
-        count = count_pst_messages(pst, {})
-        # The message is beyond MAX_FOLDER_DEPTH, so it should be excluded
-        assert count == 0
+        # The message is beyond MAX_FOLDER_DEPTH: neither counted nor imported.
+        assert count_pst_messages(pst, {}) == 0
+        assert _collect_pst_plan(pst, {}) == []
+
+
+def test_unknown_codepage_reads_as_the_file_codepage():
+    """``PR_MESSAGE_CODEPAGE`` comes from the file: one Python does not know
+    is ignored."""
+    name = _make_mapi_entry(PR_SENDER_NAME, data=b"Jean", data_as_string="Jean")
+    name.value_type = PT_STRING8
+    item = _make_item_with_properties([])
+    item.get_record_set = lambda idx: _make_record_set([name])
+
+    assert get_mapi_property_string(item, PR_SENDER_NAME, 99999) == "Jean"
 
 
 SHARED_MAILBOX_DN = (

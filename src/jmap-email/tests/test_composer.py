@@ -4152,6 +4152,13 @@ class TestAddressLists:
         ):
             compose_email({"from": authors, "sentAt": _SENT_AT})
 
+    def test_white_space_around_the_author_is_dropped(self):
+        """As around any other address."""
+        out = compose_email(
+            {"from": [{"email": " a@example.com\t"}], "sentAt": _SENT_AT}
+        )
+        assert out == _HEAD + b"From: a@example.com\r\n" + _DATE + _EMPTY_BODY
+
     def test_a_from_in_headers_is_not_the_author(self):
         out = compose_email(
             {

@@ -169,8 +169,8 @@ class JmapEmailExt(TypedDict, total=False):
     don't have to re-walk the message.
     """
 
-    # Class names of stdlib email parser defects collected from every
-    # subpart (e.g. ``"InvalidBase64PaddingDefect"``).
+    # The defects found in the message and its parts, by name (e.g.
+    # ``"CloseBoundaryNotFoundDefect"``).
     defects: Required[list[str]]
     # Resent-* typed projection — see :class:`JmapResentProjection`.
     resent: NotRequired[JmapResentProjection]

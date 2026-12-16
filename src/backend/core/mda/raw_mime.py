@@ -48,7 +48,7 @@ def remove_mime_headers(raw_email: bytes, *, names: typing.Iterable[str]) -> byt
             dropping = False
             out.append(line)
             continue
-        # White space before the colon is RFC 5322 §4.5.8 syntax, which
+        # White space before the colon is RFC 5322 §4.5 syntax, which
         # jmap_email reads: "Return-Path : x" is a Return-Path.
         name_lc = name.rstrip(b" \t").lower()
         if name_lc in name_set:

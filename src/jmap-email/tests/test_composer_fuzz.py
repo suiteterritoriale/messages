@@ -17,8 +17,8 @@ Input paths covered:
   - format_address_list(addresses)
   - _normalize_date(date)
 
-Run with: pytest -m fuzz core/tests/mda/test_rfc5322_composer_fuzz.py
-Or:       make fuzz-back
+Run with: pytest -m fuzz tests/test_composer_fuzz.py
+Or:       make fuzz-jmap-email
 """
 
 import base64

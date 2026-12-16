@@ -31,7 +31,6 @@ from .addresses import (
     _is_terminated_quoted_string,
     is_valid_addr_spec,
 )
-from .helpers import single_from_address
 from .options import DEFAULT_COMPOSE_OPTIONS, ComposeOptions
 
 logger = logging.getLogger(__name__)
@@ -1199,9 +1198,15 @@ def compose_email(
             raise ComposeError("Empty JMAP data provided")
 
         # One author only: with two, receivers disagree on which one is the
-        # sender (RFC 9989 §11.5). Only ``from`` is passed: a From in
-        # ``jmap_data["headers"]`` is never emitted.
-        if single_from_address({"from": jmap_data.get("from")}) is None:
+        # sender (RFC 9989 §11.5). White space around it is dropped, as in
+        # the other address lists.
+        from_data = jmap_data.get("from")
+        if (
+            not isinstance(from_data, list)
+            or len(from_data) != 1
+            or not isinstance(from_data[0], dict)
+            or not is_valid_addr_spec(str(from_data[0].get("email") or "").strip())
+        ):
             raise InvalidAddressError("'from' must hold exactly one address")
 
         # Shape-check and normalize every address list up front, so the

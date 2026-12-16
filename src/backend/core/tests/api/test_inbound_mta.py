@@ -555,13 +555,15 @@ class TestMTAInboundEmail:
                 "duplicate_headers",
                 "Headers allowed once are repeated: subject",
             ),
+            # A repeated To or Cc is read as one list, and not named.
             (
                 b"From: a@x.example\r\nTo: b@x.example\r\nCC: c@x.example\r\n"
-                b"To: d@x.example\r\ncc: e@x.example\r\n\r\nb\r\n",
+                b"To: d@x.example\r\ncc: e@x.example\r\nSubject: s\r\n"
+                b"Subject: t\r\n\r\nb\r\n",
                 "duplicate_headers",
-                "Headers allowed once are repeated: cc, to",
+                "Headers allowed once are repeated: subject",
             ),
-            # RFC 5322 §4.5.8 syntax: a second From.
+            # RFC 5322 §4.5 syntax: a second From.
             (
                 b"From: a@x.example\r\nFrom :b@x.example\r\n\r\nb\r\n",
                 "duplicate_headers",
@@ -585,6 +587,30 @@ class TestMTAInboundEmail:
                 b"From: a@x.example\r\nX-A: b\rX-B: c\r\n\r\nb\r\n",
                 "malformed_headers",
                 "A header line holds a lone CR",
+            ),
+            # rspamd checks DMARC for "x .example", we show "x.example".
+            (
+                b"From: <a@x\r\n .example>\r\n\r\nb\r\n",
+                "malformed_headers",
+                "The From domain is not in its current form",
+            ),
+            # A byte that is no UTF-8 leaves no domain to check.
+            (
+                b"From: a@x\xe9.example\r\n\r\nb\r\n",
+                "malformed_headers",
+                "The From domain is not in its current form",
+            ),
+            # rspamd checks no DMARC on a From with two addresses.
+            (
+                b"From: a@x.example, b@y.example\r\nSender: b@y.example\r\n\r\nb\r\n",
+                "malformed_headers",
+                "The From field holds more than one address",
+            ),
+            # "<>" is an address to rspamd, if none to us.
+            (
+                b"From: a@x.example, <>\r\n\r\nb\r\n",
+                "malformed_headers",
+                "The From field holds more than one address",
             ),
             # rspamd splits at the first "--" line; others do not split.
             (
@@ -621,7 +647,31 @@ class TestMTAInboundEmail:
                 b"Content-Type: multipart/mixed; boundary*0=a; boundary*1=b\r\n"
                 b"\r\n--ab\r\n\r\nb\r\n--ab--\r\n",
                 "malformed_headers",
-                "A boundary is split into RFC 2231 pieces",
+                "A boundary is written in RFC 2231 form",
+            ),
+            # rspamd converts the byte to "é" and does not split there.
+            (
+                b"From: a@x.example\r\n"
+                b"Content-Type: multipart/mixed; boundary*=iso-8859-1''%E9y\r\n"
+                b"\r\n--\xef\xbf\xbdy\r\n\r\nb\r\n--\xef\xbf\xbdy--\r\n",
+                "malformed_headers",
+                "A boundary is written in RFC 2231 form",
+            ),
+            # Readers drop the final space, or do not.
+            (
+                b"From: a@x.example\r\n"
+                b'Content-Type: multipart/mixed; boundary="a "\r\n'
+                b"\r\n--a\r\n\r\nb\r\n--a--\r\n",
+                "malformed_headers",
+                "A boundary is not one readers agree on",
+            ),
+            # rspamd splits at "--A" too, the stdlib does not.
+            (
+                b"From: a@x.example\r\n"
+                b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+                b"--a\r\n\r\nshown\r\n--A\r\n\r\nscanned apart\r\n--a--\r\n",
+                "malformed_headers",
+                "A delimiter line may be read otherwise",
             ),
             # rspamd takes the multipart, other readers the first or the last.
             (
@@ -792,12 +842,42 @@ class TestMTAInboundEmail:
     def test_repeated_trace_headers_are_delivered(
         self, mock_deliver, api_client, valid_jwt_token
     ):
-        """Received and other repeatable fields stay allowed: every hop adds one."""
+        """Received and other repeatable fields stay allowed: every hop adds one.
+        So do To and Cc, read as one list (Gnus writes ``Cc`` and ``cc``)."""
         mock_deliver.return_value = True
         raw = (
             b"Received: from a\r\nReceived: from b\r\nFrom: a@x.example\r\n"
-            b"To: b@x.example\r\nSubject: s\r\n\r\nbody\r\n"
+            b"To: b@x.example\r\nTo: d@x.example\r\nCc: c@x.example\r\n"
+            b"cc: e@x.example\r\nSubject: s\r\n\r\nbody\r\n"
         )
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        mock_deliver.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "sender",
+        [
+            b"a@b\xc3\xa4nk.example",
+            b"a@xn--bnk-qla.example",
+            b"A (c) <a @ x.example>",
+            b"a.@x.example",
+        ],
+    )
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_an_idn_or_current_from_is_delivered(
+        self, mock_deliver, sender, api_client, valid_jwt_token
+    ):
+        """Only the From domain's obsolete or ambiguous forms are refused."""
+        mock_deliver.return_value = True
+        raw = b"From: " + sender + b"\r\nTo: b@x.example\r\n\r\nbody\r\n"
         token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
 
         response = api_client.post(
@@ -814,7 +894,7 @@ class TestMTAInboundEmail:
     def test_white_space_before_a_colon_is_delivered(
         self, mock_deliver, api_client, valid_jwt_token
     ):
-        """RFC 822 allowed it, and RFC 5322 §4.5.8 still has receivers read
+        """RFC 822 allowed it, and RFC 5322 §4.5 still has receivers read
         it. A forged Return-Path written that way is still stripped."""
         mock_deliver.return_value = True
         raw = (

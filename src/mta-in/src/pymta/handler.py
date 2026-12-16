@@ -46,9 +46,10 @@ _REPLY_RESERVE_SECONDS = float(settings.PYMTA_REPLY_RESERVE_SECONDS)
 _FORBIDDEN_HOSTNAME_CHARS = frozenset({"\r", "\n", "\x00", "\t"})
 
 
-# Replies for a permanent MDA refusal that names its ``reason``. Gmail's code
-# and wording for the same refusals, so a sender's postmaster recognises them.
-# Any other reason gets the generic 554.
+# Replies for a permanent MDA refusal that names its ``reason``. The code and
+# wording Gmail uses for duplicate headers, so a sender's postmaster recognises
+# them; malformed headers get the same form. Any other reason gets the generic
+# 554.
 _REASON_REPLIES = {
     "duplicate_headers": "550 5.7.1 Message not RFC 5322 compliant: duplicate headers",
     "malformed_headers": "550 5.7.1 Message not RFC 5322 compliant: malformed headers",

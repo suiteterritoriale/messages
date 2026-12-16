@@ -31,6 +31,8 @@ Or replace one cap on the default by ``dataclasses.replace``::
 
 from dataclasses import dataclass
 
+from . import charsets
+
 __all__ = [
     "DEFAULT_COMPOSE_OPTIONS",
     "DEFAULT_PARSE_OPTIONS",
@@ -104,6 +106,16 @@ class ParseOptions:
         adversarial input — a peer of the caps above. Applied as a
         character count (≈ bytes for typical mail). Default: 131 072
         (128 KiB); legitimate mail carries visible text far sooner.
+    fallback_charset : str | None
+        The charset to decode a text part with when it claims UTF-8 (or
+        has no charset, or says us-ascii) but its bytes are not valid
+        UTF-8. Must match the ``fallback_charset`` setting of the rspamd
+        that scanned the message (added by the MPA's
+        ``rspamd-fallback-charset.patch``), so both read the same text.
+        None: rspamd without the patch, which guesses the charset; we do
+        not guess, so such text is not shown. Must be a label of
+        ``charsets.CHARSETS`` not read as UTF-8, else ``ValueError``.
+        Default: ``"windows-1252"``.
     """
 
     max_mime_nesting_depth: int = 31
@@ -113,6 +125,24 @@ class ParseOptions:
     # 256 = RFC 8621 §4.1.4 ceiling for ``preview`` (a hard MUST NOT).
     max_preview_chars: int = 256
     max_preview_scan_bytes: int = 128 * 1024
+    fallback_charset: str | None = "windows-1252"
+
+    def __post_init__(self) -> None:
+        if self.fallback_charset is not None and self.fallback_codec in (
+            None,
+            charsets.UTF8,
+        ):
+            raise ValueError(
+                f"fallback_charset {self.fallback_charset!r}: "
+                "a charset of charsets.CHARSETS, not read as UTF-8"
+            )
+
+    @property
+    def fallback_codec(self) -> str | None:
+        """The codec of ``fallback_charset``."""
+        if self.fallback_charset is None:
+            return None
+        return charsets.codec(self.fallback_charset)
 
 
 DEFAULT_PARSE_OPTIONS = ParseOptions()

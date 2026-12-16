@@ -26,6 +26,8 @@ FUZZ_SETTINGS = {
 BREAKS = set("\t\n\x0b\x0c\r\x85  ")
 BIDI = set("‪‫‬‭‮⁦⁧⁨⁩")
 CONTROLS = {chr(c) for c in (*range(0x20), 0x7F, *range(0x80, 0xA0))}
+# Controls shown as "?": all but white space and NEL.
+AS_QUESTION_MARK = CONTROLS - {"\t", "\n", "\x0b", "\x0c", "\r", "\x85"}
 # The top-level header section defects a receiver refuses a message on.
 MALFORMED_HEADER_SECTION = {
     "MissingHeaderBodySeparatorDefect",
@@ -41,12 +43,19 @@ hostile_text = st.text(hostile_char, max_size=40)
 
 
 def _b_word(text: str) -> str:
+    # A word with no text is no encoded word for rspamd: it stays as written.
+    if not text:
+        return ""
     return "=?utf-8?b?" + base64.b64encode(text.encode()).decode() + "?="
 
 
 def _subject_oracle(text: str) -> str:
-    """One space per run of breaks and the spaces around it, then no
-    control or bidi control. Character by character, not by regex."""
+    """One space per run of breaks and the spaces around it, the other
+    controls as "?", no bidi control. Character by character, not by
+    regex. A word giving U+FFFD, which a bad byte also gives, is kept as
+    written."""
+    if "\N{REPLACEMENT CHARACTER}" in text:
+        return _b_word(text)
     out: list[str] = []
     i = 0
     while i < len(text):
@@ -61,7 +70,9 @@ def _subject_oracle(text: str) -> str:
             out.append(run)
             i = j
         else:
-            if text[i] not in CONTROLS and text[i] not in BIDI:
+            if text[i] in AS_QUESTION_MARK:
+                out.append("?")
+            elif text[i] not in BIDI:
                 out.append(text[i])
             i += 1
     return unicodedata.normalize("NFC", "".join(out))
@@ -91,13 +102,14 @@ class TestSubjectFuzzing:
 class TestDisplayNameFuzzing:
     @settings(**FUZZ_SETTINGS)
     @given(text=hostile_text)
-    def test_name_has_no_bidi_control_or_line_break(self, text):
+    def test_name_has_no_control_or_line_break(self, text):
         raw = f"From: a@x.example\r\nTo: {_b_word(text)} <b@x.example>\r\n\r\nb\r\n"
         parsed = parse_email(raw.encode())
         [entry] = parsed["to"]
         assert entry["email"] == "b@x.example"
         name = entry["name"] or ""
-        assert not set(name) & (BIDI | (CONTROLS - {"\t"}) | BREAKS - {"\t"})
+        assert not set(name) & (BIDI | CONTROLS | BREAKS)
+        assert name.count("?") >= sum(c in AS_QUESTION_MARK for c in text)
 
 
 TYPE_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")
@@ -131,6 +143,11 @@ class TestPartTypeFuzzing:
         if parsed is None:
             return
         parts = [*parsed["textBody"], *parsed["htmlBody"], *parsed["attachments"]]
+        nodes = [parsed["bodyStructure"]]
+        while nodes:
+            node = nodes.pop()
+            parts.append(node)
+            nodes.extend(node["subParts"] or [])
         for part in parts:
             assert TYPE_RE.fullmatch(part["type"]), part["type"]
 
