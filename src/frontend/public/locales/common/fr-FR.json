@@ -26,6 +26,8 @@
   "{{author}} unassigned you and themself": "{{author}} vous a désassigné·e ainsi que lui-même",
   "{{author}} unassigned you, themself and {{assignees}}_one": "{{author}} vous a désassigné·e, lui-même ainsi que {{assignees}}",
   "{{author}} unassigned you, themself and {{assignees}}_other": "{{author}} vous a désassigné·e, lui-même ainsi que {{assignees}}",
+  "{{count}} addresses_one": "{{count}} adresse",
+  "{{count}} addresses_other": "{{count}} adresses",
   "{{count}} assignment changes_one": "{{count}} changement d'assignation",
   "{{count}} assignment changes_other": "{{count}} changements d'assignation",
   "{{count}} attachments_one": "{{count}} pièce jointe",

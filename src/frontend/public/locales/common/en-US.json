@@ -26,6 +26,8 @@
   "{{author}} unassigned you and themself": "{{author}} unassigned you and themself",
   "{{author}} unassigned you, themself and {{assignees}}_one": "{{author}} unassigned you, themself and {{assignees}}",
   "{{author}} unassigned you, themself and {{assignees}}_other": "{{author}} unassigned you, themself and {{assignees}}",
+  "{{count}} addresses_one": "{{count}} address",
+  "{{count}} addresses_other": "{{count}} addresses",
   "{{count}} assignment changes_one": "{{count}} assignment change",
   "{{count}} assignment changes_other": "{{count}} assignment changes",
   "{{count}} attachments_one": "{{count}} attachment",

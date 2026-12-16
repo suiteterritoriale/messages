@@ -1,7 +1,7 @@
 import { AppLayout } from "@/features/layouts/components/main/layout";
 import { SKIP_LINK_TARGET_ID } from "@/features/ui/components/skip-link";
 import { Breadcrumbs } from "@/features/ui/components/breadcrumbs";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { AdminMailDomainProvider, useAdminMailDomain } from "@/features/providers/admin-maildomain";
 import useAbility, { Abilities } from "@/hooks/use-ability";
@@ -9,11 +9,29 @@ import { FEATURE_KEYS, useFeatureFlag } from "@/hooks/use-feature";
 import { useDocumentTitle } from "@/hooks/use-document-title";
 import { ErrorPage } from "@/features/ui/components/error-page";
 import { Toaster } from "@/features/ui/components/toaster";
-import { Badge, IconSize, IconType } from "@gouvfr-lasuite/ui-components";
+import { Badge, IconSize, IconType, useResponsive } from "@gouvfr-lasuite/ui-components";
 import { Icon } from "@/features/ui/components/icon";
 import { useTheme } from "@/features/providers/theme";
 import { LayoutProvider } from "@/features/layouts/components/layout-context";
-import { ImportsTabLabel } from "@/features/layouts/components/admin/imports-view/imports-tab-label";
+import { FailedImportsBadge, ImportsTabLabel } from "@/features/layouts/components/admin/imports-view/imports-tab-label";
+import { useImportsStats } from "@/features/layouts/components/admin/imports-view/use-imports-stats";
+import { AdminTabsMenu } from "@/features/layouts/components/admin/admin-tabs-menu";
+
+type AdminTab = {
+  id: string;
+  label: string;
+  /** The label in the tab bar, when it says more than the text. */
+  content?: React.ReactNode;
+  /** Under the label in the mobile menu. */
+  subText?: string;
+  to:
+    | "/domain/$maildomainId"
+    | "/domain/$maildomainId/dns"
+    | "/domain/$maildomainId/signatures"
+    | "/domain/$maildomainId/imports"
+    | "/domain/$maildomainId/refused-recipients";
+  icon: string;
+};
 
 type AdminLayoutProps = {
   children: React.ReactNode;
@@ -31,6 +49,10 @@ function AdminLayoutContent({
   const canViewDomainAdmin = useAbility(Abilities.CAN_VIEW_DOMAIN_ADMIN);
   const canImport = useAbility(Abilities.CAN_IMPORT_MAILDOMAIN_MESSAGES, selectedMailDomain);
   const isRefusedRecipientsEnabled = useFeatureFlag(FEATURE_KEYS.MAILDOMAIN_REFUSED_RECIPIENTS);
+  const navigate = useNavigate();
+  const { isMobile } = useResponsive();
+  // The Imports tab label fetches them itself; the mobile menu needs them as text.
+  const importsStats = useImportsStats(selectedMailDomain?.id ?? "", canImport && isMobile);
   const tabLabels: Record<string, string> = {
     addresses: t("Addresses"),
     dns: t("DNS"),
@@ -88,29 +110,46 @@ function AdminLayoutContent({
     }
   }
 
+  const importsSubText = [
+    importsStats.inProgress > 0 ? importsStats.inProgressLabel : null,
+    importsStats.failed > 0 ? importsStats.failedLabel : null,
+  ].filter((text) => text !== null).join(", ") || undefined;
+
   // Build tabs if we're in a domain
-  const tabs = selectedMailDomain ? [
+  const tabs: AdminTab[] = selectedMailDomain ? [
       {
           id: "addresses",
-          label: <div>{t("Addresses")} <Badge type="neutral">{selectedMailDomain.mailbox_count}</Badge></div>,
+          label: tabLabels.addresses,
+          content: <div>{tabLabels.addresses} <Badge type="neutral">{selectedMailDomain.mailbox_count}</Badge></div>,
+          subText: t("{{count}} addresses", { count: Number(selectedMailDomain.mailbox_count) }),
           to: "/domain/$maildomainId" as const,
           icon: "inbox"
       },
-    { id: "dns", label: t("DNS"), to: "/domain/$maildomainId/dns" as const, icon: "dns" },
-    { id: "signatures", label: t("Signatures"), to: "/domain/$maildomainId/signatures" as const, icon: "drive_file_rename_outline" },
+    { id: "dns", label: tabLabels.dns, to: "/domain/$maildomainId/dns" as const, icon: "dns" },
+    { id: "signatures", label: tabLabels.signatures, to: "/domain/$maildomainId/signatures" as const, icon: "drive_file_rename_outline" },
     ...(canImport ? [{
         id: "imports",
-        label: <ImportsTabLabel maildomainId={selectedMailDomain.id} />,
+        label: tabLabels.imports,
+        content: <ImportsTabLabel maildomainId={selectedMailDomain.id} />,
+        subText: importsSubText,
         to: "/domain/$maildomainId/imports" as const,
         icon: "move_to_inbox",
     }] : []),
     ...(isRefusedRecipientsEnabled ? [{
         id: "refused-recipients",
-        label: t("Refused recipients"),
+        label: tabLabels["refused-recipients"],
         to: "/domain/$maildomainId/refused-recipients" as const,
         icon: "unsubscribe",
     }] : []),
   ] : [];
+  const menuItems = tabs.map((tab) => ({
+    id: tab.id,
+    label: tab.label,
+    subText: tab.subText,
+    icon: tab.icon,
+    isCurrent: currentTab === tab.id,
+    onSelect: () => navigate({ to: tab.to, params: { maildomainId: selectedMailDomain!.id } }),
+  }));
 
   if (!canViewDomainAdmin) {
     return <ErrorPage statusCode={403} />;
@@ -130,7 +169,14 @@ function AdminLayoutContent({
         )}
       </div>
       <section className="admin-page__body">
-        {tabs.length > 0 && (
+        {tabs.length > 0 && (isMobile ? (
+          <AdminTabsMenu
+            items={menuItems}
+            adornment={importsStats.failed > 0 && (
+              <FailedImportsBadge count={importsStats.failed} label={importsStats.failedLabel} />
+            )}
+          />
+        ) : (
           <div className="admin-page__tabs">
             {tabs.map((tab) => (
               <Link
@@ -140,11 +186,11 @@ function AdminLayoutContent({
                 className={`admin-page__tab ${currentTab === tab.id ? "admin-page__tab--active" : ""}`}
               >
                 {tab.icon && <Icon name={tab.icon} type={IconType.OUTLINED} size={IconSize.MEDIUM} />}
-                {tab.label}
+                {tab.content ?? tab.label}
               </Link>
             ))}
           </div>
-        )}
+        ))}
 
         <div className="admin-page__content">
           {children}
