@@ -116,7 +116,7 @@ class TestMailboxViewSet:
         assert response.data[0]["email"] == str(user_mailbox2)
         assert response.data[0]["role"] == "editor"
         assert response.data[0]["is_identity"] is True
-        assert response.data[0]["count_unread_threads"] == 1
+        assert response.data[0]["count_unread_inbox"] == 1
         assert response.data[0]["count_threads"] == 2
         assert response.data[0]["count_delivering"] == 1
         assert response.data[0]["count_unread_mentions"] == 0
@@ -126,7 +126,7 @@ class TestMailboxViewSet:
         assert response.data[1]["email"] == str(user_mailbox1)
         assert response.data[1]["role"] == "viewer"
         assert response.data[1]["is_identity"] is True
-        assert response.data[1]["count_unread_threads"] == 1
+        assert response.data[1]["count_unread_inbox"] == 1
         assert response.data[1]["count_threads"] == 1
         assert response.data[1]["count_delivering"] == 1
         assert response.data[1]["count_unread_mentions"] == 0
@@ -398,7 +398,7 @@ class TestMailboxViewSet:
         assert response.data["email"] == str(mailbox)
         assert response.data["domain_id"] == str(mailbox.domain_id)
         assert response.data["role"] == "editor"
-        assert response.data["count_unread_threads"] == 1
+        assert response.data["count_unread_inbox"] == 1
         assert response.data["count_threads"] == 1
         assert response.data["count_delivering"] == 1
         assert response.data["count_unread_mentions"] == 0
@@ -406,8 +406,7 @@ class TestMailboxViewSet:
 
     def test_list_count_unread_inbox(self):
         """count_unread_inbox should count the unread threads the Inbox lists,
-        leaving out the archived, spam and trashed ones that
-        count_unread_threads includes."""
+        leaving out the archived, spam and trashed ones."""
         user = factories.UserFactory()
         mailbox = factories.MailboxFactory()
         factories.MailboxAccessFactory(
@@ -433,7 +432,6 @@ class TestMailboxViewSet:
         client.force_authenticate(user=user)
         response = client.get(reverse("mailboxes-list"))
         assert response.status_code == status.HTTP_200_OK
-        assert response.data[0]["count_unread_threads"] == 4
         assert response.data[0]["count_unread_inbox"] == 1
 
         # Same number as the Inbox badge of the selected mailbox.

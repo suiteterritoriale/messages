@@ -9652,11 +9652,6 @@
                         "nullable": true,
                         "readOnly": true
                     },
-                    "count_unread_threads": {
-                        "type": "integer",
-                        "description": "Return the number of threads with unread messages in the mailbox.",
-                        "readOnly": true
-                    },
                     "count_unread_inbox": {
                         "type": "integer",
                         "description": "Return the number of unread threads in the inbox of the mailbox.",
@@ -9759,7 +9754,6 @@
                     "count_threads",
                     "count_unread_inbox",
                     "count_unread_mentions",
-                    "count_unread_threads",
                     "domain_id",
                     "email",
                     "id",

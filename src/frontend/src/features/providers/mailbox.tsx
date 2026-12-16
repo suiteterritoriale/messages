@@ -308,7 +308,8 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
         MailboxHelper.persistLastActiveMailbox(user.id, selectedMailbox.id);
     }, [user?.id, selectedMailbox?.id]);
 
-    const previousUnreadThreadsCount = usePrevious(selectedMailbox?.count_unread_threads);
+    const previousUnreadInboxCount = usePrevious(selectedMailbox?.count_unread_inbox);
+    const previousThreadsCount = usePrevious(selectedMailbox?.count_threads);
     const previousDeliveringCount = usePrevious(selectedMailbox?.count_delivering);
     const previousUnreadMentionsCount = usePrevious(selectedMailbox?.count_unread_mentions);
     const previousAssignedCount = usePrevious(selectedMailbox?.count_assigned);
@@ -704,7 +705,9 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
     }, [flattenThreads]);
 
     // Invalidate the threads query when mailbox stats change (unread messages,
-    // delivering count, unread mentions or assignments). The assignment
+    // threads count, delivering count, unread mentions or assignments). The
+    // unread count only covers the Inbox: the threads count is what catches a
+    // new thread landing in another folder, such as Spam. The assignment
     // counter is the cross-user notification channel: local assign/unassign
     // mutations already invalidate explicitly, so this branch only fires
     // when another user has assigned/unassigned the current user.
@@ -712,8 +715,12 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
         if (!selectedMailbox) return;
 
         const hasUnreadCountChanged =
-            previousUnreadThreadsCount !== undefined &&
-            previousUnreadThreadsCount !== selectedMailbox.count_unread_threads;
+            previousUnreadInboxCount !== undefined &&
+            previousUnreadInboxCount !== selectedMailbox.count_unread_inbox;
+
+        const hasThreadsCountChanged =
+            previousThreadsCount !== undefined &&
+            previousThreadsCount !== selectedMailbox.count_threads;
 
         const hasDeliveringCountChanged =
             previousDeliveringCount !== undefined &&
@@ -729,6 +736,7 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
 
         if (
             hasUnreadCountChanged ||
+            hasThreadsCountChanged ||
             hasDeliveringCountChanged ||
             hasUnreadMentionsCountChanged ||
             hasAssignedCountChanged
@@ -736,7 +744,7 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
             invalidateThreadsStats();
             queryClient.invalidateQueries({ queryKey: getMailboxThreadsListQueryKeyPrefix(selectedMailbox?.id) });
         }
-    }, [selectedMailbox?.count_unread_threads, selectedMailbox?.count_delivering, selectedMailbox?.count_unread_mentions, selectedMailbox?.count_assigned]);
+    }, [selectedMailbox?.count_unread_inbox, selectedMailbox?.count_threads, selectedMailbox?.count_delivering, selectedMailbox?.count_unread_mentions, selectedMailbox?.count_assigned]);
 
     // Invalidate the thread messages query to refresh the thread messages when there is a new message
     useEffect(() => {
