@@ -85,6 +85,28 @@ scanned once. When a `sender_trust` rule needs the authentication verdict before
 rspamd, the order flips: the check fetches the response and the rspamd step
 reuses it, errors included.
 
+### Antivirus
+
+The app offers every MIME part that is not shown as the body for download,
+named or not. By default, rspamd's `antivirus` module sends ClamAV a part
+only when it recognizes its content as a risky type (an executable, an
+archive, a PDF, ...), or when the part has a filename or
+`Content-Disposition: attachment` and is not an image. Images, and the
+parts without a name holding text, HTML or a format rspamd does not
+recognize, are not scanned. A filter matching every
+`Content-Type` makes it send every part with content, the text body and the
+parts of an attached message included:
+
+```
+# local.d/antivirus.conf
+clamav {
+  # servers, action, ...
+  mime_parts_filter_regex {
+    ANY = ".";
+  }
+}
+```
+
 ## Configuration: global and per-domain
 
 Spam behavior is driven by a single `SPAM_CONFIG` dictionary.

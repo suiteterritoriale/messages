@@ -295,10 +295,14 @@ ENV UV_PYTHON=3.14.10 \
 #
 # No cache mount: a cache mount is not kept in the image, and the agent needs
 # the download caches to install anything with no network.
+#
+# jmap-email is a path dependency of the backend, not in the image yet: it is
+# installed from the checkout below.
 COPY src/backend/pyproject.toml src/backend/uv.lock /src/src/backend/
 RUN cd /src/src/backend \
     && UV_PROJECT_ENVIRONMENT=/opt/venv/backend \
-       uv sync --frozen --no-install-project --no-editable --all-extras
+       uv sync --frozen --no-install-project --no-install-package jmap-email \
+       --no-editable --all-extras
 
 COPY src/mta-in/pyproject.toml src/mta-in/uv.lock /src/src/mta-in/
 RUN cd /src/src/mta-in \
@@ -330,9 +334,9 @@ ENV PATH=/opt/venv/backend/bin:$PATH \
     VIRTUAL_ENV=/opt/venv/backend \
     PYTHONPATH=/src/src/backend
 
-# The backend reads the parser from the checkout, the way compose.yaml mounts
-# src/jmap-email over the wheel the lock file pins. The scanner then reports on
-# the parser that the backend tests exercise. The mta-in images put src/ on
+# The backend reads the parser from the checkout, the path dependency its lock
+# file names. The scanner then reports on the parser that the backend tests
+# exercise. The mta-in images put src/ on
 # PYTHONPATH for the same reason; the .pth file does it for that environment.
 RUN <<EOR
 set -eux

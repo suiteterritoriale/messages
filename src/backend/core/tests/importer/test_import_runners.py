@@ -9,6 +9,7 @@ against real sample archives and a mocked IMAP server.
 # pylint: disable=redefined-outer-name, unused-argument
 
 import socket
+import uuid
 from unittest.mock import MagicMock, patch
 
 from django.core.files.storage import storages
@@ -46,6 +47,7 @@ from core.services.search import (
     delete_index,
     get_opensearch_client,
 )
+from core.services.search.index import ensure_index_exists
 from core.services.search.mapping import MESSAGE_INDEX
 
 pytestmark = pytest.mark.django_db
@@ -82,7 +84,8 @@ def _upload_pst_to_s3(filename):
     s3_client = storage.connection.meta.client
     with open(f"core/tests/resources/{filename}", "rb") as f:
         content = f.read()
-    file_key = f"test-pst-{filename}"
+    # Unique: tests sharing a key delete each other's file under xdist.
+    file_key = f"test-pst-{uuid.uuid4()}-{filename}"
     s3_client.put_object(
         Bucket=storage.bucket_name,
         Key=file_key,
@@ -655,7 +658,8 @@ class TestRunPst:
     @pytest.mark.parametrize("pst_plan", [None, PST_PLAN_VERSION - 1])
     def test_cursor_of_another_plan_is_dropped(self, mailbox, user, pst_plan):
         """A cursor saved under another plan may point past messages the new
-        plan put before it: the run starts again from the first one."""
+        plan put before it: the run starts again from the first one, and the
+        messages delivered before count again without being duplicated."""
         file_key, storage, s3_client = _upload_pst_to_s3("Outlook.pst")
         try:
             channel = create_import_channel(
@@ -664,6 +668,7 @@ class TestRunPst:
                 source_type=enums.ImportSource.PST.value,
                 file_key=file_key,
             )
+            run_pst(channel, {})
             state = {"cursor": 7, "success": 7, "failure": 3}
             if pst_plan is not None:
                 state["pst_plan"] = pst_plan
@@ -760,6 +765,9 @@ class TestRunPst:
     def test_imported_messages_are_indexed_at_the_end(self, mailbox, user, settings):
         """The import itself indexes what it delivered, in real OpenSearch."""
         settings.OPENSEARCH_INDEX_THREADS = True
+        # The index is deleted at the end: later tasks of this worker must
+        # create it again, with its mapping.
+        ensure_index_exists.__dict__.pop("done", None)
         delete_index()
         create_index_if_not_exists()
         file_key, storage, s3_client = _upload_pst_to_s3("sample.pst")
@@ -785,6 +793,7 @@ class TestRunPst:
         finally:
             s3_client.delete_object(Bucket=storage.bucket_name, Key=file_key)
             delete_index()
+            ensure_index_exists.__dict__.pop("done", None)
 
     def test_x500_map_of_the_plan_is_used_to_reconstruct(self, mailbox, user):
         """The DNs collected in the plan pass resolve addresses of every message."""

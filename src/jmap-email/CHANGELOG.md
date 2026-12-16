@@ -38,22 +38,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filters split broken `a@x.com; b@y.com` lists. A group whose name is
   not a phrase gives no mailbox.
 - Comments and folding white space around the dots and the `@` of an
-  addr-spec are accepted (`user (c) @ x . com`, RFC 5322 §4.4).
+  addr-spec are accepted (`user (c) @ x . com`, RFC 5322 §4.4). Other
+  white space (NBSP, VT, U+2028...) is not folding white space, and makes
+  no address.
 - A display name that is the address itself, ASCII case ignored, is
   dropped.
 - A message id longer than 998 characters is dropped from `messageId`,
   `inReplyTo` and `references`: a msg-id cannot be folded, so no
   conforming writer sends one longer than a line (RFC 5322 §2.1.1).
-- `subject` is one line: each run of line breaks and tabs, with the
-  spaces around it, becomes one space. The other C0 and C1 controls,
-  DEL, and the bidi embeddings, overrides and isolates (U+202A to
-  U+202E, U+2066 to U+2069) are removed. Those bidi controls and the C1
-  controls are also removed from display names. The bidi marks stay.
+- `subject` and display names are one line: each run of line breaks and
+  tabs, with the spaces around it, becomes one space. The other C0 and C1
+  controls and DEL become `?` in every decoded header value, as rspamd
+  shows the C0 ones and DEL: removed, `via\x01gra` was shown as "viagra"
+  while rspamd scanned "via?gra". The bidi embeddings, overrides and
+  isolates (U+202A to U+202E, U+2066 to U+2069) are removed from subjects
+  and display names. The bidi marks stay.
 - `decode_rfc2047_header` unfolds before decoding, not after: a line break
   followed by a space inside an encoded word is kept as text.
-- The top-level header section is read before the stdlib sees it, the way
-  DKIM verifiers read it. White space before the colon is read
-  (`Subject : x`, RFC 5322 §4.5.8 obsolete syntax, which receivers must
+- Encoded words are decoded only where every reader decodes them alike,
+  rspamd 4.3.3 included: words as RFC 2047 writes them (a token charset,
+  `B` and whole base64 groups, or `Q` and the text §4.2 allows), when no
+  `=?` outside them starts something else, in a charset of
+  `jmap_email.charsets`. Otherwise the value stays as written. Words with
+  only white space between them are joined, and so are their bytes when
+  they share a charset (but for ISO-2022-JP), so a character split across
+  two words is read whole.
+- **Breaking:** raw 8-bit header bytes are read as rspamd reads them, in
+  address fields and in the `headers` of the message and of its parts:
+  UTF-8, each byte that is not UTF-8 as U+FFFD. One such byte used to have
+  the whole value read as Latin-1, its UTF-8 shown garbled (`ZoÃ«`).
+- The top-level header section is read here, the way DKIM verifiers read
+  it, and so is each part's: the stdlib's parser no longer reads them, and
+  the fields read are stored as it would store them. White space before
+  the colon is read
+  (`Subject : x`, RFC 5322 §4.5 obsolete syntax, which receivers must
   accept): the stdlib ended the headers there, or dropped `From :x` as an
   mbox line. A lone CR does not end a line: it reads as a space and gives
   `LoneCarriageReturnInHeaderDefect`. A folded first line is skipped and
@@ -61,30 +79,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   otherwise, as it does a line that is not a field
   (`MissingHeaderBodySeparatorDefect`).
 - Repeated `To`, `Cc` and `Bcc` fields are merged into one list (RFC 5322
-  §4.5.3). Only the first was read. `Resent-*` fields are not merged.
-- **Breaking:** a part named twice takes the first of `filename` and
-  `filename*` in the order written, as rspamd does, so the name it checks
-  is the name saved. 0.3.0 always took `filename*` (RFC 6266 §4.3, an HTTP
-  rule): `filename=a.txt; filename*=UTF-8''a.exe` was checked as `a.txt`
-  and saved as `a.exe`.
-- **Breaking:** the body is split into parts and decoded the way rspamd
-  4.3.3 does it, not the way the stdlib does: what the spam filter scanned
-  is what the reader is shown. See "The MIME tree, as rspamd reads it" in
-  the README. In detail:
-  - The `Content-Type` that counts is the first that has a type, unless a
-    later one is multipart. Its `boundary` is read the way rspamd reads it,
-    including RFC 2231 and RFC 2047 forms. A white space in it is a space,
-    a control character `?` and a byte that is not UTF-8 U+FFFD: with
-    `boundary="a<TAB>b"`, the lines `--a b` split and `--a<TAB>b` do not.
-  - A NUL in a `Content-Type` or `Content-Transfer-Encoding` value is
-    dropped, as rspamd drops it: `base<NUL>64` is base64.
-  - Delimiter lines are compared without regard to case or trailing white
-    space. When there is no boundary, the first `--` line serves as one. A
-    closing line that another line of its boundary follows does not close.
-    Two adjacent delimiter lines give a part that holds the second.
-  - A part's header section ends where rspamd ends it. A part that starts
-    with no header section is text, even when its first line reads like a
-    field.
+  §4.5.3). Only the first was read. Each is parsed on its own, so a broken
+  one does not run into the next, and together they are held to
+  `max_address_list_bytes`. `Resent-*` fields are not merged.
+- **Breaking:** an address field that is present but holds no address
+  gives `[]`, not `null` (RFC 8621 §4.1.3): `null` means the field is
+  absent.
+- **Breaking:** a part's name is read only from headers every reader
+  reads alike, rspamd 4.3.3 included, so the name it checks is the name
+  saved: one `Content-Disposition` and one `Content-Type` field written
+  as RFC 2045 writes them, a name written once (or as a plain and an RFC
+  2231 form with the same extension), in a charset where a dot is never
+  part of another character. Otherwise `name` is `null` and the part
+  stays an attachment (see "Attachment filenames" in the README). 0.3.0
+  always took `filename*` (RFC 6266 §4.3, an HTTP rule):
+  `filename=a.txt; filename*=UTF-8''a.exe` was checked as `a.txt` and
+  saved as `a.exe`. In a quoted value a backslash escapes the next
+  character (`"a\\b"` is `a\b`). When sanitizing gives the name an
+  extension other than the one rspamd checked (fullwidth `ｅｘｅ`, an
+  invisible character), its dots become `_`.
+- **Breaking:** `disposition` is `inline` or `attachment`: a type not
+  known (`form-data`), a field that does not read and several fields are
+  `attachment` (RFC 2183 §2.8). rspamd does not scan as text a part it
+  reads as an attachment, which was shown inline.
+- **Breaking:** the body is split into parts and decoded only where every
+  reader does it alike, rspamd 4.3.3 included, and no longer by the
+  stdlib: what the spam filter scanned is what the reader is shown. Where
+  readers may differ, less is shown. See "The MIME tree" in the README.
+  In detail:
+  - A `Content-Type` is read when it is a type, a subtype and `;`
+    parameters as RFC 2045 writes them, white space around the `/` and
+    tabs between parameters aside, and only when every `Content-Type` of
+    the part is the same. Otherwise the part is an attachment of type
+    `application/octet-stream` (`MalformedContentTypeDefect`,
+    `ConflictingContentTypeDefect`): rspamd reads `text` as `text/plain`,
+    `application/pdf (c)` as `application/pdf`, and the first or a later
+    multipart of several.
+  - A multipart is split only at the lines that are `--`, its boundary,
+    `--` when closing, and white space. One with no `boundary`, several
+    that differ, one in RFC 2231 or RFC 2047 form, or one ending in a space or holding
+    a control, a quote, a backslash or a `;` is not split. A line rspamd
+    takes for a delimiter and the stdlib does not (another case, after
+    the closing delimiter, after a lone CR), or a boundary ending in `--`,
+    leaves no part shown (`AmbiguousDelimiterDefect`).
+  - A part's header section is read only when every line of it is a
+    field and an empty line ends it, with no lone CR or NUL; otherwise the
+    part, its header section included, is an attachment of type
+    `application/octet-stream` (`MalformedPartHeaderDefect`).
   - `max_mime_nesting_depth` defaults to 31 (was 100), the deepest rspamd
     splits. The parts of a multipart at that depth are kept.
   - `max_mime_parts` counts the message itself when splitting, as the
@@ -92,30 +133,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The delimiter lines are found once for the whole body, so the 0.3.0
     workaround for the stdlib's cost per nesting level (`_FastSubFile`) is
     gone.
-- A part's `type` is the one rspamd reads (`application/\r\n pdf`,
-  `application/pdf (c)` and `application (c) / (d) pdf` are
-  `application/pdf`). `text` alone gives `text/plain`, `html` alone
-  `text/html`. Anything else that is not two RFC 2045 tokens gives
-  `application/octet-stream`, control characters included. A multipart
-  without a token subtype is `multipart/mixed`. Parameters are read as
-  rspamd reads them: white space and comments around the `=`, a `\)`
-  that does not end a comment, a name without a value ended by `;`.
-- `Content-Transfer-Encoding` is read the way rspamd reads it: the first
-  value naming a known encoding, its comments removed, cut at 127
-  characters, with punctuation stripped at both ends (`base64;` and
-  `base64 (x)` are base64). A comment inside the name (`ba(c)se64`)
-  leaves no known encoding, and the body is shown as it is, as rspamd
-  scans it.
-- base64, quoted-printable and uuencode bodies decode as rspamd decodes
-  them, damaged input included. In base64, text after a padded group was
-  shown readable while rspamd scanned it decoded, as garbage. In
-  quoted-printable, `via=\rJUNK\ngra` was shown as `viagra` and `==41` as
-  `=41`. A uuencoded body that rspamd cannot decode is shown as it is.
-- A charset that names a Python codec but no character set
-  (`unicode_escape`, `raw_unicode_escape`, `punycode`, `idna`, `charmap`)
-  reads as UTF-8, in encoded words, bodies and RFC 2231 parameters. With
-  `charset=unicode_escape`, `\x76\x69agra` was shown as "viagra" while
-  rspamd, which does not know the name, scanned the backslashes.
+- **Breaking:** a body is decoded only under a `Content-Transfer-Encoding`
+  of the part itself that is a name of RFC 2045 §6.1, case and white space
+  around it aside, and only when decoders read it alike: base64 in whole
+  groups padded at the end only, once what is not of its alphabet is
+  removed; quoted-printable whose every `=` is before two hex digits or a
+  line break. Otherwise the body is shown as it is. In base64, text after
+  a padded group was shown readable while rspamd scanned it decoded, as
+  garbage. In quoted-printable, `via=\rJUNK\ngra` was shown as `viagra`
+  while rspamd scanned `viaJUNK`. uuencode is no longer decoded, and a
+  multipart's encoding no longer applies to its parts.
+- **Breaking:** text is read only in a charset of `jmap_email.charsets`,
+  in bodies, encoded words and RFC 2231 parameters: those where Python
+  reads each ASCII character as ICU 76, which rspamd reads with, does.
+  Labels rspamd reads as UTF-8 (none, `us-ascii`, labels it does not know
+  such as `unknown-8bit`) read as UTF-8. A body in another charset shows
+  no text and sets `isEncodingProblem`: with `charset=unicode_escape`,
+  `\x76\x69agra` was shown as "viagra" while rspamd scanned the
+  backslashes.
+- **Breaking:** a text body that is not valid UTF-8 and has no charset, or
+  one read as UTF-8, shows no text and sets `isEncodingProblem`: rspamd
+  guesses its charset (CED), which is not done here. A NUL in body text is
+  shown as U+FFFD: rspamd scans `c<NUL>l<NUL>i<NUL>c<NUL>k` with its NULs,
+  as no word.
 - A part whose MIME parameters the stdlib cannot read (an RFC 2231
   section number past the int digit limit) is kept without a name.
   It used to abort the body walk, dropping that attachment and every
@@ -137,6 +177,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ParseOptions.fallback_charset`: the charset to decode a text part with
+  when it claims UTF-8 (or has no charset) but is not valid UTF-8.
+  Default `windows-1252`. It must match the `fallback_charset` setting of
+  the rspamd that scanned the message (a patch to rspamd 4.3.3). None for
+  an rspamd without the patch: such text is then not shown.
 - `single_from_address(email, options=)`: the author when the message has
   exactly one `From` field holding one mailbox, else `None`. Use it, not
   the first `from` entry, wherever the author is an identity (RFC 9989
@@ -146,46 +191,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   References, Subject, Date) that occur more than once at the top level.
 - `InvalidAddressDefect`: an entry of an address field gives no mailbox,
   so the list reported is shorter than the one written.
-- `UnreadableBoundaryDefect`: RFC 2231 `boundary*` values with no value
-  we read. rspamd splits at what they hold, this parser at the first
-  delimiter line.
-- `SkippedHeaderLineDefect`: a line in a part's header section that is
-  not a field. It is skipped, as rspamd skips it, and the defect is for
-  information only.
+- `MalformedFromAddressDefect`: a `From` domain with white space or a
+  comment between its dots, a source route, a byte that is no UTF-8, or
+  a non-ASCII domain that IDNA maps to another. rspamd checks DMARC on
+  `bank .test`, which cannot fail, where the reader is shown `bank.test`.
+- `MultipleFromAddressesDefect`: a `From` field with more than one entry
+  rspamd reads as an address, an `@` or a `<` outside quotes and comments
+  (`ceo@bank.test, <>` is two). rspamd checks no DMARC on it.
+- `MalformedContentTypeDefect`: a `Content-Type` not written as RFC 2045
+  writes it. The part is an attachment of type `application/octet-stream`.
+- `MalformedPartHeaderDefect`: a part's header section readers may read
+  otherwise (a line that is no field, a lone CR, a NUL, no empty line
+  after the fields). The part is an attachment of type
+  `application/octet-stream`.
+- `AmbiguousDelimiterDefect`: a line a lenient reader takes for a
+  delimiter and this parser does not (another case, after the closing
+  delimiter, after a lone CR, past 100 000 `--` lines), or a boundary
+  ending in `--`. No part of the message is shown.
 - `ConflictingAttachmentExtensionDefect`: a part's names (`filename`,
-  `filename*`, `name`) end in different extensions. Every one is read,
-  from each `Content-Disposition` field, and compared decoded:
-  Thunderbird's `name="=?UTF-8?…?="` with the same name in `filename*`
-  agree.
-- `InvalidBoundaryDefect`: a `boundary` that is not 1 to 70 RFC 2046
-  characters, the last not a space.
+  `filename*`, `name`) end in different extensions. Every value is read,
+  from each `Content-Disposition` and `Content-Type` field written as RFC
+  2045 writes them, and compared decoded: Thunderbird's `name="=?UTF-8?…?="` with the
+  same name in `filename*` agree. `ConflictingAttachmentNameDefect` no
+  longer flags one name written in raw UTF-8 and in an RFC 2231 or 2047
+  form.
+- `InvalidBoundaryDefect`: a `boundary` ending in a space, or holding a
+  control, a quote, a backslash or a `;`. The multipart is not split.
 - `ConflictingContentTypeDefect`, `ConflictingTransferEncodingDefect` and
   `ConflictingBoundaryParameterDefect`: a repeated `Content-Type`,
   `Content-Transfer-Encoding` or `boundary` whose values differ, next to
   the `Duplicate...` defect that a repeat of one value also gives. A
   charset is compared without case; the values of a repeated parameter
-  keep their order. `boundary=a boundary=b` is two boundaries, as rspamd
-  reads it.
-- `NulInHeaderDefect`: a NUL in a MIME header, or in a part header line
-  skipped as not a field.
+  keep their order. `Content-Type` values that differ give an attachment
+  of type `application/octet-stream`, `boundary` values that differ a
+  multipart not split.
+- `NulInHeaderDefect`: a NUL in a MIME header, or in what a reader may
+  take for a part's header section.
 - `InvalidMultipartContentTransferEncodingDefect`, the stdlib's name: a
   multipart whose `Content-Transfer-Encoding` is not 7bit, 8bit or binary.
   With base64, rspamd decodes its parts that have none as base64 when
   they look like it.
 - `EncodedWordInBoundaryDefect`: `=?` in a multipart's `boundary`, which
-  rspamd decodes otherwise than the stdlib when the encoded word is
-  damaged.
-- `BoundaryContinuationDefect`: a `boundary` in RFC 2231 pieces
-  (`boundary*0`, `boundary*1`...), which readers join differently when one
-  is missing, repeated or percent-encoded.
-- `InexactDelimiterDefect`: a delimiter line rspamd splits at, but that
-  matches the boundary only without case or without its trailing space.
-- `DelimiterAfterCloseDefect`: a closing delimiter that rspamd goes past,
-  as the next delimiter line is of its boundary.
-- `MalformedTransferEncodingDefect`: a `Content-Transfer-Encoding` that
-  rspamd reads only once cleaned up (`base64;`, `base-64`).
+  rspamd decodes and the stdlib does not. The multipart is not split.
+- `Rfc2231BoundaryDefect`: a `boundary` in RFC 2231 form (`boundary*=`,
+  `boundary*0`, `boundary*1`...), whose charset readers apply differently
+  (rspamd converts `boundary*=iso-8859-1''%E9` to `é`), and whose pieces
+  they join differently. The multipart is not split.
 - `InvalidQuotedPrintableDefect` and `InvalidBase64Defect`: damaged
   encoded data (RFC 2045 §6.7, §6.8), which decoders read differently.
+  The body is shown as it is.
 - `UNSAFE_NAME_CHARACTERS`: what display names lose, for a store to clean
   the names it kept from earlier versions.
 - `ascii_lower`, `normalize_address` and `normalize_domain`: lookup and

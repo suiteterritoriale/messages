@@ -180,7 +180,7 @@ def test_the_sender_cannot_supply_our_trace(recipient, django_db_blocker):
     ("second_line", "why"),
     [
         ("From: ceo@bank.example", b"duplicate headers"),
-        # RFC 5322 §4.5.8 syntax for a second From.
+        # RFC 5322 §4.5 syntax for a second From.
         ("From :ceo@bank.example", b"duplicate headers"),
         # rspamd skips it and reads on; the parser ends the headers there.
         ("Not a field", b"malformed headers"),

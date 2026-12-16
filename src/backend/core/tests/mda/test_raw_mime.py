@@ -54,7 +54,7 @@ class TestRemoveMimeHeaders:
     @pytest.mark.parametrize("sep", [b" :", b"\t:", b"  :"])
     def test_white_space_before_the_colon_still_matches(self, sep):
         """jmap_email reads "Return-Path : x" as a Return-Path (RFC 5322
-        §4.5.8), so the stripper must too."""
+        §4.5), so the stripper must too."""
         raw = b"Return-Path" + sep + b" <forged@x>\r\nFrom: a@b\r\n" + self.BODY
         out = remove_mime_headers(raw, names=["return-path"])
         assert out == b"From: a@b\r\n" + self.BODY

@@ -249,6 +249,7 @@ MAX_LABELS_HEADER_BYTES = 8 * 1024
 # LF, and a lone CR is text.
 LINE_BREAK = rb"\r?\n"
 LINE_PATTERN = re.compile(rb"[^\n]*\n|[^\n]+\Z")
+LONE_CR_PATTERN = re.compile(rb"\r(?!\n)")
 # The empty line ending the header block.
 HEADER_END_PATTERN = re.compile(rb"(" + LINE_BREAK + rb")" + LINE_BREAK)
 
@@ -527,6 +528,11 @@ def _strip_stale_headers(raw_content: bytes) -> bytes:
     # not leave it behind as an extra empty line at the top of the body.
     if raw_content.startswith((b"\n", b"\r\n")):
         return raw_content  # No header block at all
+    # Lines ending in a lone CR (classic Mac OS): to the parser the whole
+    # message is one header, and stripping it would drop the body too.
+    lines = raw_content.rstrip(b"\r\n")
+    if b"\n" not in lines and LONE_CR_PATTERN.search(lines):
+        return raw_content
     blank_line = HEADER_END_PATTERN.search(raw_content)
     header_end = blank_line.end(1) if blank_line else len(raw_content)
 

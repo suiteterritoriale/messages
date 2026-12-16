@@ -15,7 +15,7 @@ import re
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import requests
-from jmap_email import has_header
+from jmap_email import DEFAULT_PARSE_OPTIONS, charsets, has_header
 from jmap_email.types import JmapEmail
 
 from core.mda.sender_trust.backends.base import SenderTrust
@@ -329,4 +329,21 @@ def call_rspamd(
     action = result.get("action", "")
     score = result.get("score", 0.0)
     logger.info("Rspamd: action=%s score=%.2f", action, score)
+    _check_fallback_charset(result)
     return action, None, result
+
+
+def _check_fallback_charset(result: Dict[str, Any]) -> None:
+    """Log an error when rspamd reads text that has no usable charset in
+    another charset than the app shows it in: the reader would be shown
+    words the filter did not scan. rspamd names its ``options.fallback_charset``
+    in the reply, as configured (``rspamd-fallback-charset.patch``)."""
+    reported = result.get("fallback_charset")
+    codec = charsets.codec(reported) if isinstance(reported, str) else None
+    if codec != DEFAULT_PARSE_OPTIONS.fallback_codec:
+        logger.error(
+            "rspamd fallback_charset is %r, the app's is %r: set rspamd's "
+            "options.fallback_charset to the app's",
+            reported,
+            DEFAULT_PARSE_OPTIONS.fallback_charset,
+        )

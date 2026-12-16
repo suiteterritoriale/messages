@@ -1645,6 +1645,13 @@ def test_strip_stale_headers_lone_cr_is_text():
     assert imported_flags == {"is_unread": False}
 
 
+@pytest.mark.parametrize("end", [b"", b"\r", b"\n", b"\r\n"])
+def test_strip_stale_headers_keeps_a_message_of_lone_cr_lines(end):
+    """One header to the parser: stripping it would drop the body."""
+    raw = b"X-Mozilla-Status: 0001\rFrom: a@example.com\r\rbody" + end
+    assert _strip_stale_headers(raw) == raw
+
+
 def test_strip_stale_headers_drops_a_cr_led_fold_of_a_stripped_header():
     raw = b"X-Gmail-Labels: Inbox\n\r, Trash, Starred\nSubject: x\n\nbody\n"
     assert _strip_stale_headers(raw) == b"Subject: x\n\nbody\n"

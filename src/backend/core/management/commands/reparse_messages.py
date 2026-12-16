@@ -10,10 +10,10 @@ only reported with ``--apply``.
 
 Rewritten:
 
-- ``Correspondent.name``: the characters the parser now removes from names
-  (``jmap_email.UNSAFE_NAME_CHARACTERS``). A correspondent is shared by
-  every message of its mailbox and keeps the first name seen, so it is cleaned
-  as stored, not reparsed. Done first, so the threads pick it up.
+- ``Correspondent.name``: the characters a parsed name no longer holds
+  (``jmap_email.UNSAFE_NAME_CHARACTERS``) are removed. A correspondent is shared
+  by every message of its mailbox and keeps the first name seen, so it is
+  cleaned as stored, not reparsed. Done first, so the threads pick it up.
 - ``Message.subject`` and ``Message.has_attachments``, for messages we
   received. A message written here keeps what its draft set.
 - ``Thread.subject``, while it is the old subject of one of its messages:
@@ -22,12 +22,16 @@ Rewritten:
   ``has_attachments``, ...), with the thread row locked.
 - ``Message.postmark["widget-referer"]``, copied from the
   ``X-StMsg-Widget-Referer`` header the widget wrote before it moved there.
+  Only reported for a message with no channel: one from a deleted widget
+  channel cannot be told from mail received over SMTP, where the header is
+  the sender's.
 
 Reported only: messages that no longer parse, those SMTP would now refuse,
 and those whose Message-ID, date, sender or recipients now read otherwise.
 Threading, dedup and delivery state hang on these. Also counted: received
 messages repeating a Content-Type, a Content-Transfer-Encoding or a
-boundary, which only ``/submit/`` refuses.
+boundary, which only ``/submit/`` refuses, and messages with an attachment
+shown unnamed although its headers write a name the parser does not read.
 
 Never recomputed: the verdicts in ``Message.postmark``. It records the
 authentication and spam verdicts made at delivery, against that day's DNS
@@ -43,6 +47,7 @@ Usage:
 """
 
 import datetime
+import math
 import time
 import uuid
 from collections import Counter, defaultdict
@@ -65,6 +70,7 @@ from core.enums import BlobStorageLocationChoices, ChannelTypes
 from core.mda.addresses import UNKNOWN_SENDER, address_local_part, ascii_lower
 from core.mda.inbound_create import stored_subject
 from core.mda.refusal import header_refusal, mime_header_refusal
+from core.mda.utils import message_snippet
 from core.utils import ThreadReindexDeferrer
 
 _NAME_TABLE = str.maketrans("", "", UNSAFE_NAME_CHARACTERS)
@@ -122,16 +128,6 @@ def _load_content(chunk):
             blob.raw_content = raw_content
 
 
-def _snippet_source(parsed):
-    """What ``message_snippet`` reads from a parse, without the bytes of
-    the attachments, kept per thread until the batch is done."""
-    return {
-        "preview": parsed.get("preview"),
-        "textBody": (parsed.get("textBody") or [])[:1],
-        "htmlBody": (parsed.get("htmlBody") or [])[:1],
-    }
-
-
 def _parsed_recipients(parsed):
     return {
         (kind, ascii_lower(entry["email"]))
@@ -140,15 +136,18 @@ def _parsed_recipients(parsed):
     }
 
 
-def _widget_referer(message, parsed):
-    """The Referer a widget message holds as a header and not yet in
-    ``postmark``, else None.
+def _unread_name(attachment):
+    """Whether an attachment is unnamed while its headers mention a name."""
+    return attachment["name"] is None and any(
+        field["name"].lower() in ("content-disposition", "content-type")
+        and "name" in field["value"].lower()
+        for field in attachment["headers"]
+    )
 
-    Only for messages from a widget channel: we wrote their headers. In
-    other mail the header could be the sender's.
-    """
-    if message.channel is None or message.channel.type != ChannelTypes.WIDGET:
-        return None
+
+def _widget_referer(message, parsed):
+    """The Referer a message holds as a header and not yet in ``postmark``,
+    else None."""
     if (message.postmark or {}).get("widget-referer"):
         return None
     return find_header(parsed, "X-StMsg-Widget-Referer") or None
@@ -226,6 +225,8 @@ class Command(BaseCommand):
         concurrency = options["concurrency"]
         if min(limit, batch_size, concurrency) < 1:
             raise CommandError("--limit, --batch-size and --concurrency must be >= 1")
+        if not math.isfinite(options["sleep"]) or options["sleep"] < 0:
+            raise CommandError("--sleep must be a number of seconds >= 0")
         last_id = None
         if options["resume_from"]:
             try:
@@ -306,8 +307,8 @@ class Command(BaseCommand):
         ).values_list("message_id", "type", "correspondent__email"):
             recipients[message_id].add((kind, ascii_lower(email)))
 
-        # Per thread: the parse of its latest visible message, which the
-        # snippet comes from, the subjects that changed, and the message
+        # Per thread: its latest visible message that parsed, with the
+        # snippet of that parse, the subjects that changed, and the message
         # fields to write, saved with the thread.
         latest = {}
         renamed = defaultdict(dict)
@@ -334,17 +335,17 @@ class Command(BaseCommand):
                     if fields:
                         writes[message.thread_id].append((message, fields))
                     if not message.is_trashed:
-                        latest[message.thread_id] = (message, _snippet_source(parsed))
+                        latest[message.thread_id] = (message, message_snippet(parsed))
                 message.blob.__dict__.pop("raw_content", None)
 
         last_visible = {m.thread_id: m.id for m in messages if not m.is_trashed}
         for thread in batch:
-            # update_stats would read that blob for the snippet. The subject
+            # update_stats could read that blob for the snippet. The subject
             # is still renamed: a later run no longer sees the old one.
             stats = last_visible.get(thread.id) not in oversized
             if not stats:
                 report.add("thread stats skipped: large latest blob", thread.id)
-            source, parsed = latest.get(thread.id, (None, None))
+            source, snippet = latest.get(thread.id, (None, None))
             if apply:
                 # The messages and their thread change together: a run killed
                 # between the two would leave a thread subject no run renames.
@@ -353,13 +354,13 @@ class Command(BaseCommand):
                     for message, fields in writes[thread.id]:
                         message.save(update_fields=fields)
                     changed = self._refresh(
-                        locked, source, parsed, renamed[thread.id], stats
+                        locked, source, snippet, renamed[thread.id], stats
                     )
                     if changed:
                         locked.save(update_fields=changed)
             else:
                 changed = self._refresh(
-                    thread, source, parsed, renamed[thread.id], stats
+                    thread, source, snippet, renamed[thread.id], stats
                 )
             for field in changed:
                 report.add(f"thread {field}", thread.id)
@@ -377,6 +378,8 @@ class Command(BaseCommand):
         repeated = mime_header_refusal(parsed)
         if repeated is not None and not message.is_sender:
             report.add(f"received, {repeated['detail']}", message.id)
+        if any(_unread_name(a) for a in parsed.get("attachments") or []):
+            report.add("attachment name not read", message.id)
 
         new = {
             "subject": stored_subject(parsed),
@@ -397,8 +400,12 @@ class Command(BaseCommand):
                 setattr(message, field, new[field])
             fields += changed
 
+        # Only for messages from a widget channel: we wrote their headers. In
+        # other mail the header could be the sender's.
         referer = _widget_referer(message, parsed)
-        if referer:
+        if referer and message.channel is None:
+            report.add("widget-referer header kept: no channel", message.id)
+        elif referer and message.channel.type == ChannelTypes.WIDGET:
             report.add("message widget-referer", message.id)
             message.postmark = {**(message.postmark or {}), "widget-referer": referer}
             fields.append("postmark")
@@ -420,9 +427,14 @@ class Command(BaseCommand):
         return fields
 
     @staticmethod
-    def _refresh(thread, source, parsed, renamed, stats):
+    def _refresh(thread, source, snippet, renamed, stats):
         """Recompute the thread on the instance, its stats too when
-        ``stats``; return the fields changed."""
+        ``stats``; return the fields changed.
+
+        The snippet is replaced only when ``source``, the message it was
+        derived from here, is still the latest visible one: an unreadable
+        latest message keeps the stored snippet.
+        """
         before = {
             field: getattr(thread, field)
             for field in ("subject", *models.Thread.STATS_FIELDS)
@@ -430,12 +442,16 @@ class Command(BaseCommand):
         if thread.subject in renamed:
             thread.subject = renamed[thread.subject]
         if stats:
-            thread.update_stats(
-                source_message=source,
-                source_parsed_email=parsed,
-                force_snippet=True,
-                save=False,
+            thread.update_stats(save=False)
+            # The message update_stats takes the snippet from.
+            latest_id = (
+                thread.messages.filter(is_draft=False, is_trashed=False)
+                .order_by("-created_at", "-id")
+                .values_list("id", flat=True)
+                .first()
             )
+            if source is not None and source.id == latest_id:
+                thread.snippet = snippet
         return [
             field for field, value in before.items() if getattr(thread, field) != value
         ]

@@ -18,7 +18,7 @@ strict-JMAP, and the accessors stay null-safe.
 
 from collections import Counter
 from datetime import datetime, timezone
-from typing import Any, cast
+from typing import Any
 
 from .addresses import STRIPPED_HEADER_CHARS, is_valid_addr_spec
 from .options import DEFAULT_PARSE_OPTIONS, ParseOptions
@@ -126,7 +126,11 @@ def single_from_address(
         and isinstance(entry.get("email"), str)
         and is_valid_addr_spec(entry["email"])
     ):
-        return cast(EmailAddress, entry)
+        name = entry.get("name")
+        return {
+            "name": name if isinstance(name, str) else None,
+            "email": entry["email"],
+        }
     return None
 
 

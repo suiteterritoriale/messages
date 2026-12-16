@@ -13,7 +13,6 @@ import pytest
 from jmap_email import parse_email
 
 from core import factories, models
-from core.management.commands.reparse_messages import _snippet_source
 from core.mda.utils import message_snippet
 
 pytestmark = pytest.mark.django_db
@@ -131,15 +130,23 @@ def test_what_decides_threading_and_delivery_is_reported_not_changed():
     """Repeated Cc headers are now merged (RFC 5322 §4.5.3): the second
     one's address is reported missing, not added."""
     raw = _RAW.replace(
-        b"To: b@example.com\r\n", b"To: b@example.com\r\nCc: c@x.com\r\n"
+        b"To: b@example.com\r\n",
+        b"To: b@example.com\r\nCc: c@x.com\r\nCc: d@x.com\r\n",
     )
     _thread_, message = _thread(raw=raw, mime_id="other@example.com")
+    factories.MessageRecipientFactory(
+        message=message,
+        type=models.MessageRecipientTypeChoices.CC,
+        correspondent=factories.CorrespondentFactory(
+            email="c@x.com", mailbox=message.sender.mailbox
+        ),
+    )
 
     output, _writes = _run("--apply")
 
     message.refresh_from_db()
     assert message.mime_id == "other@example.com"
-    assert message.recipients.count() == 1
+    assert message.recipients.count() == 2
     assert f"differs, kept: Message-ID: 1 ({message.id})" in output
     assert f"differs, kept: recipients: 1 ({message.id})" in output
 
@@ -169,6 +176,37 @@ def test_received_repeated_mime_header_is_reported():
     assert f"received, A Content-Type header is repeated: 1 ({message.id})" in output
 
 
+def test_an_attachment_name_not_read_is_reported():
+    """What reading names only from headers every reader reads alike costs."""
+
+    def raw(*headers):
+        part = b"".join(header + b"\r\n" for header in headers)
+        return _RAW.replace(
+            b"\r\n\r\nhello\r\n",
+            b"\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n"
+            b"--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n"
+            b"--b\r\n" + part + b"\r\nPDF\r\n--b--\r\n",
+        )
+
+    _t1, unread = _thread(
+        raw=raw(
+            b"Content-Type: application/pdf",
+            b"Content-Disposition: attachment; filename=my file.pdf",
+        )
+    )
+    _t2, _read = _thread(
+        raw=raw(
+            b'Content-Type: application/pdf; name="a.pdf"',
+            b"Content-Disposition: attachment",
+        )
+    )
+    _t3, _none = _thread(raw=raw(b"Content-Type: application/pdf"))
+
+    output, _writes = _run()
+
+    assert f"attachment name not read: 1 ({unread.id})" in output
+
+
 def test_widget_referer_moves_to_postmark():
     """Only for widget messages: in other mail the header is the sender's."""
     raw = b"X-StMsg-Widget-Referer: https://example.com/contact\r\n" + _RAW
@@ -192,6 +230,33 @@ def test_widget_referer_moves_to_postmark():
     assert smtp.postmark is None
     assert unknown.postmark is None
     assert f"message widget-referer: 1 ({widget.id})" in output
+    # SMTP mail has no channel, nor has a message of a deleted widget channel.
+    assert f"widget-referer header kept: no channel: 1 ({unknown.id})" in output
+
+    output, _writes = _run("--apply")
+
+    assert "message widget-referer" not in output
+
+
+def test_a_date_and_a_sender_that_read_otherwise_are_reported():
+    raw = _RAW.replace(
+        b"From: Bob <bob@example.com>",
+        b"From: eve@example.com\r\nDate: Mon, 26 May 2025 20:13:44 +0200",
+    )
+    _thread_, message = _thread(
+        raw=raw, sent_at=datetime.datetime(2020, 1, 1, tzinfo=datetime.UTC)
+    )
+
+    output, _writes = _run()
+
+    assert f"differs, kept: date: 1 ({message.id})" in output
+    assert f"differs, kept: sender: 1 ({message.id})" in output
+
+
+@pytest.mark.parametrize("option", ["--limit", "--batch-size", "--concurrency"])
+def test_counts_must_be_positive(option):
+    with pytest.raises(CommandError, match=">= 1"):
+        _run(option, "0")
 
 
 def test_resume_from_starts_after_the_given_thread():
@@ -281,20 +346,75 @@ def test_a_dry_run_says_what_it_cannot_report():
     assert "only reported with --apply" in output
 
 
-def test_the_snippet_source_holds_no_attachment():
-    raw = (
-        b"From: bob@example.com\r\nMIME-Version: 1.0\r\n"
-        b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
-        b"--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n"
-        b"--b\r\nContent-Type: application/pdf\r\n"
-        b"Content-Disposition: attachment; filename=a.pdf\r\n\r\n"
-        + b"x" * 10_000
-        + b"\r\n--b--\r\n"
-    )
+@pytest.mark.parametrize(
+    "raw,snippet",
+    [
+        pytest.param(
+            b"From: bob@example.com\r\nMIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n"
+            b"--b\r\nContent-Type: application/pdf\r\n"
+            b"Content-Disposition: attachment; filename=a.pdf\r\n\r\n"
+            + b"x" * 10_000
+            + b"\r\n--b--\r\n",
+            "hello",
+            id="attachment",
+        ),
+        pytest.param(b"From: bob@example.com\r\n\r\n", "", id="empty-body"),
+    ],
+)
+def test_the_snippet_is_derived_again(raw, snippet):
+    thread, _message = _thread(raw=raw)
+    models.Thread.objects.filter(id=thread.id).update(snippet="old")
     parsed = parse_email(raw, extensions=True, body_values=False)
-    source = _snippet_source(parsed)
-    assert set(source) == {"preview", "textBody", "htmlBody"}
-    assert message_snippet(source) == message_snippet(parsed) == "hello"
+
+    output, _writes = _run("--apply")
+
+    thread.refresh_from_db()
+    assert thread.snippet == message_snippet(parsed) == snippet
+    assert f"thread snippet: 1 ({thread.id})" in output
+
+
+def test_an_unreadable_latest_message_keeps_the_snippet():
+    thread, message = _thread()
+    models.Thread.objects.filter(id=thread.id).update(snippet="old")
+
+    with patch.object(models.Blob, "get_content", side_effect=OSError("down")):
+        output, _writes = _run("--apply")
+
+    thread.refresh_from_db()
+    assert thread.snippet == "old"
+    assert f"unreadable blob: 1 ({message.id})" in output
+    assert "thread snippet" not in output
+
+
+def test_the_snippet_of_an_older_message_is_not_taken():
+    """The latest message did not parse: the one before it is not its
+    snippet."""
+    thread, _first = _thread()
+    latest = factories.MessageFactory(
+        thread=thread,
+        raw_mime=b"From: a@x\r\nX-Big: " + b"a" * 200_000 + b"\r\n\r\n",
+        is_sender=False,
+    )
+    thread.update_stats()
+    models.Thread.objects.filter(id=thread.id).update(snippet="old")
+
+    output, _writes = _run("--apply")
+
+    thread.refresh_from_db()
+    assert thread.snippet == "old"
+    assert f"unparseable: 1 ({latest.id})" in output
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf"])
+def test_sleep_must_be_a_number_of_seconds(value):
+    _thread()
+
+    with pytest.raises(CommandError, match="--sleep"):
+        _run("--apply", "--sleep", value)
+
+    assert models.Correspondent.objects.filter(name=_OLD_NAME).exists()
 
 
 def test_sleep_pauses_after_each_batch():

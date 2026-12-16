@@ -592,7 +592,15 @@ class TestSubmitValidation:
             ),
             (
                 b"Content-Type: multipart/mixed; boundary*0=a\r\n",
-                "A boundary is split into RFC 2231 pieces",
+                "A boundary is written in RFC 2231 form",
+            ),
+            (
+                b'Content-Type: multipart/mixed; boundary="a "\r\n',
+                "A boundary is not one readers agree on",
+            ),
+            (
+                b"Content-Type: multipart/mixed; boundary=a--\r\n",
+                "A delimiter line may be read otherwise",
             ),
             # dkimpy refuses the field: the message would go out unsigned.
             (

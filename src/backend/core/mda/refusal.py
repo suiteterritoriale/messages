@@ -16,12 +16,17 @@ _MALFORMED_HEADER_SECTION_DETAILS = {
 # splits at the first delimiter line, where other readers show one text part
 # or nothing. RFC 2047 §5 forbids an encoded word in a parameter, and rspamd
 # decodes a damaged one otherwise than other readers. RFC 2231 allows a
-# boundary in pieces, but no mailer splits one of at most 70 characters, and
-# readers join the pieces differently when one is missing or repeated.
+# boundary with a charset or in pieces, but no mailer writes one of at most
+# 70 ASCII characters that way, and readers apply the charset and join the
+# pieces differently. Readers also differ on a boundary that ends in a space
+# or holds a control, and on delimiter lines in another case, after the
+# closing one or after a lone CR. jmap_email shows none of these messages.
 _BOUNDARY_DETAILS = {
     "NoBoundaryInMultipartDefect": "A multipart has no boundary",
     "EncodedWordInBoundaryDefect": "A boundary holds an encoded word",
-    "BoundaryContinuationDefect": "A boundary is split into RFC 2231 pieces",
+    "Rfc2231BoundaryDefect": "A boundary is written in RFC 2231 form",
+    "InvalidBoundaryDefect": "A boundary is not one readers agree on",
+    "AmbiguousDelimiterDefect": "A delimiter line may be read otherwise",
 }
 
 # A NUL ends a value or a field name for some readers and not for others
@@ -33,6 +38,21 @@ _AMBIGUOUS_MIME_DETAILS = {
         "An attachment is named with two different extensions"
     ),
 }
+
+# rspamd reads the From domain of ``ceo@bank .test`` as ``bank .test``, whose
+# DMARC check cannot fail, where the reader is shown ``bank.test``. RFC 5322
+# §4 forbids sending this obsolete syntax, and RFC 9989 §4.4 leaves DMARC
+# undefined for a malformed From. With more than one address in From
+# (``ceo@bank.test, <>`` included), rspamd checks no DMARC at all, the
+# bypass RFC 9989 §11.5 describes.
+_FROM_DETAILS = {
+    "MalformedFromAddressDefect": "The From domain is not in its current form",
+    "MultipleFromAddressesDefect": "The From field holds more than one address",
+}
+
+# Read as one list by rspamd and jmap_email (RFC 5322 §4.5.3), and written
+# repeated by some mailers (Gnus) and mailing lists.
+_MERGED_ADDRESS_FIELDS = frozenset({"to", "cc", "bcc"})
 
 # RFC 2045 §3 allows one Content-Type and one Content-Transfer-Encoding per
 # message or part; RFC 6838 §4.3 makes a repeated parameter an error.
@@ -70,10 +90,15 @@ def header_refusal(
     - a header allowed once (From, Subject, ...) that is repeated, as Gmail
       does: a filter could check one From while the user is shown the
       other. Return-Path is one: only the delivering MTA writes it (RFC 5321
-      §4.4), and inbound we strip the sender's before adding ours;
+      §4.4), and inbound we strip the sender's before adding ours. To, Cc
+      and Bcc are not (``_MERGED_ADDRESS_FIELDS``);
     - a malformed header section (``_MALFORMED_HEADER_SECTION_DETAILS``);
-    - a multipart, at any depth, with an empty or no ``boundary``, or one
-      holding an encoded word or split into RFC 2231 pieces;
+    - a From domain not in its current RFC 5322 form, with white space, a
+      comment or a source route in it, a byte that is no UTF-8, or no
+      IDNA form of its own; a From field with more than one address;
+    - a multipart, at any depth, with an empty or no ``boundary``, one
+      holding an encoded word, written in RFC 2231 form or readers do not
+      agree on, or delimiter lines a reader may take otherwise;
     - a Content-Type, Content-Transfer-Encoding or boundary repeated with
       another value, at any depth;
     - a NUL in a MIME header, or an attachment named with two different
@@ -83,7 +108,11 @@ def header_refusal(
     parser cannot see it inbound, as we add our headers on top: the line
     would become part of our Received header.
     """
-    repeated = repeated_once_only_headers(parsed_email)
+    repeated = [
+        name
+        for name in repeated_once_only_headers(parsed_email)
+        if name not in _MERGED_ADDRESS_FIELDS
+    ]
     names = [header["name"].lower() for header in parsed_email.get("headers", [])]
     if names.count("return-path") > 1:
         repeated = sorted([*repeated, "return-path"])
@@ -103,6 +132,7 @@ def header_refusal(
         _defect_refusal(
             parsed_email, "malformed_headers", _MALFORMED_HEADER_SECTION_DETAILS
         )
+        or _defect_refusal(parsed_email, "malformed_headers", _FROM_DETAILS)
         or _defect_refusal(parsed_email, "malformed_headers", _BOUNDARY_DETAILS)
         or _defect_refusal(
             parsed_email, "duplicate_headers", _CONFLICTING_MIME_HEADER_DETAILS
@@ -128,7 +158,7 @@ def signing_refusal(parsed_email) -> dict[str, str] | None:
     """Refuse a message to sign with white space before a field's colon.
 
     We read ``From : x`` as a From field, as receivers must (RFC 5322
-    §4.5.8). dkimpy refuses such a field, and skips ``From : x`` as an mbox
+    §4.5). dkimpy refuses such a field, and skips ``From : x`` as an mbox
     line: the message would go out unsigned, or signed without its From.
     """
     return _defect_refusal(

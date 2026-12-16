@@ -136,6 +136,34 @@ class TestRspamdSpamCheck:
         assert call_args[0][0] == "http://rspamd:8010/_api/checkv2"
         assert call_args[1]["data"] == raw_data
 
+    @pytest.mark.parametrize(
+        ("reported", "logged"),
+        [
+            ("windows-1252", False),
+            ("Windows-1252", False),
+            (None, True),
+            ("shift_jis", True),
+            # An ICU converter name, as the reply once gave it.
+            ("ibm-5348_P100-1997", True),
+            (5, True),
+        ],
+    )
+    @patch("core.mda.spam.requests.post")
+    def test_call_rspamd_checks_its_fallback_charset(
+        self, mock_post, caplog, reported, logged
+    ):
+        """rspamd must read text with no usable charset as the app shows it."""
+        reply = {"action": "no action", "score": 0.0}
+        if reported is not None:
+            reply["fallback_charset"] = reported
+        mock_post.return_value = Mock(json=Mock(return_value=reply))
+
+        action, error, _ = call_rspamd(b"raw", {"rspamd_url": "http://rspamd"})
+
+        assert (action, error) == ("no action", None)
+        errors = [r for r in caplog.records if "fallback_charset" in r.getMessage()]
+        assert bool(errors) is logged
+
     @override_settings(SPAM_CONFIG={"rspamd_url": "http://rspamd:8010/_api"})
     @patch("core.mda.spam.requests.post")
     def test_check_spam_with_rspamd_not_spam(self, mock_post):

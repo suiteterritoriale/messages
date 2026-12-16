@@ -1,12 +1,11 @@
 """The top-level header section, read as DKIM verifiers read it.
 
-Python's email parser is only handed a header section read here first, in a
-form it reads the same way. It decides nothing about where a top-level field
-starts or ends:
+Where a field starts and ends is decided here; Python's email package only
+holds the fields read:
 
 - Lines end at CRLF or LF. A lone CR is text, as for dkimpy and OpenDKIM.
 - A field name may be followed by white space before its colon (RFC 5322
-  §4.5.8 obsolete syntax, which receivers must still read).
+  §4.5 obsolete syntax, which receivers must still read).
 - A line that is neither a field, a folded line nor an mbox ``From `` line
   ends the section and starts the body, as in Postfix and the stdlib.
 
@@ -16,7 +15,7 @@ differently.
 
 import re
 
-# RFC 5322 §3.6.8 ``field-name``, then the §4.5.8 obsolete white space.
+# RFC 5322 §3.6.8 ``field-name``, then the §4.5 obsolete white space.
 _FIELD_RE = re.compile(rb"([\x21-\x39\x3b-\x7e]+)[ \t]*:")
 _LONE_CR_RE = re.compile(rb"\r(?!\n)")
 
@@ -30,19 +29,25 @@ def _split_line_end(line: bytes) -> tuple[bytes, bytes]:
     return line, b""
 
 
-def read_header_section(raw: bytes) -> tuple[bytes, bytes, list[str]]:
-    """Return the header section of ``raw`` rewritten, the body, and the
-    defects.
+def stored_field(name: bytes, value: bytes) -> tuple[str, str]:
+    """A field as the stdlib's parser stores it under compat32
+    (``header_source_parse``): bytes past ASCII surrogate escaped, the
+    folds of the value kept, its leading white space and final line break
+    removed. ``value`` is what follows the colon, folded lines included."""
+    text = value.decode("ascii", "surrogateescape")
+    return name.decode("ascii"), text.lstrip(" \t\r\n").rstrip("\r\n")
 
-    Each field is written back as ``name:value``, the white space before
-    the colon gone and each lone CR turned into a space, so the stdlib
-    splits the section as it was read here. Skipped lines are left out.
+
+def read_header_section(raw: bytes) -> tuple[list[tuple[str, str]], bytes, list[str]]:
+    """Return the fields of the header section of ``raw`` (``stored_field``),
+    the body, and the defects.
+
+    A lone CR in a field is read as a space. Skipped lines are left out.
     The body is unchanged.
     """
-    out: list[bytes] = []
+    # The name of each field, and the lines of its value.
+    fields: list[tuple[bytes, list[bytes]]] = []
     defects: list[str] = []
-    changed = False
-    seen_field = False
     pos = 0
     size = len(raw)
     while pos < size:
@@ -51,7 +56,6 @@ def read_header_section(raw: bytes) -> tuple[bytes, bytes, list[str]]:
         line = raw[pos:end]
         content, line_end = _split_line_end(line)
         if not content:
-            out.append(line)
             pos = end
             break
         if b"\r" in content:
@@ -59,32 +63,25 @@ def read_header_section(raw: bytes) -> tuple[bytes, bytes, list[str]]:
             defects.append("LoneCarriageReturnInHeaderDefect")
             content = _LONE_CR_RE.sub(b" ", content)
             line = content + line_end
-            changed = True
         if content[:1] in b" \t":
-            if seen_field:
-                out.append(line)
+            if fields:
+                fields[-1][1].append(line)
             else:
                 # rspamd reads it as a field; the stdlib and dkimpy do not.
                 defects.append("FirstHeaderLineIsContinuationDefect")
-                changed = True
         elif (field := _FIELD_RE.match(content)) is not None:
             if field.end() != len(field.group(1)) + 1:
                 # dkimpy refuses the field, and skips ``From :`` as an mbox
                 # line: a signer would sign the message without it.
                 defects.append("WhiteSpaceBeforeColonDefect")
-            rewritten = field.group(1) + b":" + content[field.end() :] + line_end
-            changed = changed or rewritten != line
-            out.append(rewritten)
-            seen_field = True
+            fields.append((field.group(1), [content[field.end() :] + line_end]))
         elif content.startswith(b"From "):
             # An mbox envelope line: every reader skips it.
-            if seen_field:
+            if fields:
                 defects.append("MisplacedEnvelopeHeaderDefect")
-            changed = True
         else:
             defects.append("MissingHeaderBodySeparatorDefect")
-            out.append(b"\r\n" if line_end != b"\n" else b"\n")
-            changed = True
             break
         pos = end
-    return b"".join(out) if changed else raw[:pos], raw[pos:], defects
+    stored = [stored_field(name, b"".join(lines)) for name, lines in fields]
+    return stored, raw[pos:], defects

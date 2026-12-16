@@ -2579,7 +2579,7 @@ class TestPipelineRetry:
     ):
         """Past the 48h window a still-failing blocking webhook stops
         holding: the message is delivered (never dropped), stamped
-        ``X-StMsg-Processing-Failed``, and forced to the inbox so the
+        ``postmark["processing"]``, and forced to the inbox so the
         warning banner is actually seen."""
         mailbox = factories.MailboxFactory()
         raw_data = (
@@ -3412,8 +3412,8 @@ class TestFinalizeStepIsolation:
 @pytest.mark.django_db
 class TestDeferralDelivery:
     """When a blocking webhook fails persistently past ``DEFERRAL_MAX_AGE``,
-    the message is delivered anyway — stamped with the ``X-StMsg-Processing-
-    Failed`` marker, forced to the inbox (``is_spam=False``), and the
+    the message is delivered anyway, stamped ``postmark["processing"]``,
+    forced to the inbox (``is_spam=False``), and the
     autoreply is suppressed."""
 
     @patch("core.mda.autoreply.try_send_autoreply")

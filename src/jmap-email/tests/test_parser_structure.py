@@ -770,7 +770,8 @@ class TestRfc8621Conformance:
         from jmap_email import parse_email
 
         # ``form-data`` (or any other non-``inline``) must still flip
-        # hasAttachment per RFC 8621 §4.1.4.
+        # hasAttachment per RFC 8621 §4.1.4. A type not known is an
+        # attachment (RFC 2183 §2.8), as rspamd reads it.
         raw = (
             b"From: a@b.c\r\nTo: d@e.f\r\nSubject: s\r\n"
             b'Content-Type: multipart/mixed; boundary="X"\r\n'
@@ -787,7 +788,7 @@ class TestRfc8621Conformance:
             b"--X--\r\n"
         )
         parsed = parse_email(raw)
-        assert parsed["attachments"][0]["disposition"] == "form-data"
+        assert parsed["attachments"][0]["disposition"] == "attachment"
         assert parsed["hasAttachment"] is True
 
 
@@ -801,10 +802,11 @@ class TestBoundaryReuseDefence:
     of the encapsulated parts").
     """
 
-    def test_a_child_without_a_header_section_is_text(self):
+    def test_a_child_without_a_header_section_is_opaque(self):
         """The line break before a delimiter is the delimiter's, so the
-        child's header line has no empty line after it: rspamd reads it as
-        a text body, and the parts after it as the parent's."""
+        child's header line has no empty line after it: some readers take
+        it for a header section, others for a text body. It is an
+        attachment of unknown type, and the parts after it the parent's."""
         raw_email = (
             b'Content-Type: multipart/mixed; boundary="a"\r\n'
             b"\r\n"
@@ -817,9 +819,12 @@ class TestBoundaryReuseDefence:
             b"smuggled body\r\n"
         )
         content = _parse_message_content(_stdlib_message(raw_email))
-        assert [p["content"] for p in content["textBody"]] == [
-            'Content-Type: multipart/mixed; boundary="a"\r\n',
-            "smuggled body\r\n",
+        assert [p["content"] for p in content["textBody"]] == ["smuggled body\r\n"]
+        assert [(p["type"], p["content"]) for p in content["attachments"]] == [
+            (
+                "application/octet-stream",
+                b'Content-Type: multipart/mixed; boundary="a"\r\n',
+            )
         ]
 
     def test_same_boundary_at_two_levels_yields_no_body_parts(self):
