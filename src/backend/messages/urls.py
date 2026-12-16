@@ -17,6 +17,8 @@ from drf_spectacular.views import (
     SpectacularSwaggerView,
 )
 
+from core.api.jmap.views import JMAPSessionView
+
 logger = getLogger(__name__)
 
 
@@ -33,6 +35,11 @@ def heartbeat(request):
 urlpatterns = [
     path(f"{settings.ADMIN_URL}/", admin.site.urls),
     path("", include("core.urls")),
+    path(
+        ".well-known/jmap",
+        JMAPSessionView.as_view(),
+        name="well-known-jmap",
+    ),
     path(
         "__heartbeat__/",
         heartbeat,
