@@ -5,8 +5,8 @@ included, interprets the same way: a part's ``Content-Type`` and transfer
 encoding, how a multipart splits into parts, and each part's header
 section. Anything else is shown in a safe, reduced form: a part with a
 malformed header section or ``Content-Type`` becomes an attachment of
-unknown type, and a body that decoders would decode differently is left
-encoded. A line that a lenient parser might take for a delimiter when we
+unknown type, and a body that decoders would decode differently is not
+shown. A line that a lenient parser might take for a delimiter when we
 do not (see ``Lines``) marks the message as ambiguous, so it can be
 refused.
 """
@@ -65,9 +65,9 @@ _BOUNDARY = re.compile(r"[ !#-:<-\[\]-~]*[!#-:<-\[\]-~]")
 # past that it stops splitting.
 MAX_DELIMITERS = 100_000
 
-_TRANSFER_ENCODINGS = frozenset(
-    {"7bit", "8bit", "binary", "quoted-printable", "base64"}
-)
+# The encodings that leave the data as it is.
+IDENTITY_ENCODINGS = frozenset({"7bit", "8bit", "binary"})
+_TRANSFER_ENCODINGS = IDENTITY_ENCODINGS | {"quoted-printable", "base64"}
 
 
 class Param(NamedTuple):
@@ -343,10 +343,8 @@ def transfer_encoding(values: list[str]) -> str | None:
 # Base64 without what is not of its alphabet (RFC 2045 §6.8): groups of four,
 # the last padded.
 _BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
-_NOT_BASE64 = bytes(
-    set(range(256))
-    - set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
-)
+_BASE64_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+_NOT_BASE64 = bytes(set(range(256)) - set(_BASE64_CHARS))
 # A "=" that is not before two hex digits or a line break (RFC 2045 §6.7).
 _BAD_QP = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r?\n)")
 
@@ -357,6 +355,16 @@ def decode_base64(data: bytes) -> bytes | None:
     Characters outside the base64 alphabet are ignored first."""
     chars = data.translate(None, _NOT_BASE64)
     return binascii.a2b_base64(chars) if _BASE64.fullmatch(chars) else None
+
+
+def looks_base64(data: bytes) -> bool:
+    """Whether rspamd 4.3.3 decodes ``data`` with the base64 of the
+    multipart it is in: base64 characters, white space only at either end
+    of a line, and at least one character."""
+    return bool(data.translate(None, b" \t\r\n")) and all(
+        not line.strip(b" \t").translate(None, _BASE64_CHARS)
+        for line in re.split(rb"[\r\n]", data)
+    )
 
 
 def decode_quoted_printable(data: bytes) -> bytes | None:

@@ -35,7 +35,7 @@ name: Build and Push Container Image
         type: string
         required: false
         default: ""
-        description: "Path to the Dockerfile (defaults to <context>/Dockerfile). E.g. src/mta-in/Dockerfile.pymta."
+        description: "Path to the Dockerfile (defaults to <context>/Dockerfile)."
       build_contexts:
         type: string
         required: false

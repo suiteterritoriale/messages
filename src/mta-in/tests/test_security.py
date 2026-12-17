@@ -1,5 +1,4 @@
-"""Security / hardening tests, runnable against both the Postfix milter and
-the pure-Python pymta implementations.
+"""Security / hardening tests of pymta.
 
 These exercise the attack classes the inbound MTA is most exposed to on the
 public internet:
@@ -15,10 +14,6 @@ public internet:
 * Pipelined-command-before-banner (smuggling helper)
 * Hard error limit / command flood
 * Line-length cap
-
-Where the two implementations have different SMTP codes (Postfix uses some
-504/521 codes pymta uses 502 for), tests assert on the response *class*
-(2xx/4xx/5xx) instead of an exact code.
 """
 
 import logging
@@ -171,8 +166,8 @@ def test_smtp_smuggling_does_not_split_messages(mock_api_server, smuggle_bytes):
     separately-delivered envelope to an attacker-chosen recipient.
 
     Every variant here is a *malformed* terminator. A payload embedding a
-    genuine CRLF.CRLF is not a smuggling vector: both implementations end
-    DATA there and read what follows as a second transaction from the
+    genuine CRLF.CRLF is not a smuggling vector: SMTP servers end DATA
+    there and read what follows as a second transaction from the
     directly-connected client, which is ordinary submission.
     """
     mock_api_server.add_mailbox("victim@example.com")
@@ -234,9 +229,7 @@ def test_smtp_smuggling_does_not_split_messages(mock_api_server, smuggle_bytes):
 # ---------------------------------------------------------------------------
 
 
-def test_nul_byte_in_body_rejected(mock_api_server, mta_impl):
-    if mta_impl == "postfix":
-        pytest.skip("Postfix accepts and silently normalizes NUL bytes; pymta is stricter")
+def test_nul_byte_in_body_rejected(mock_api_server):
     mock_api_server.add_mailbox("test@example.com")
     s = _raw_session()
     try:
@@ -256,20 +249,17 @@ def test_nul_byte_in_body_rejected(mock_api_server, mta_impl):
 # ---------------------------------------------------------------------------
 
 
-def test_tab_in_address_rejected(mta_impl):
+def test_tab_in_address_rejected():
     s = _raw_session()
     try:
         _send_cmd(s, b"EHLO example.com\r\n")
         # TAB inside the address is a header-unfolding vector.
         resp = _send_cmd(s, b"MAIL FROM:<bad\taddr@example.com>\r\n")
-        assert resp[:1] in (b"4", b"5"), resp
         # A malformed address is permanently malformed, so pymta must say so.
         # Accepting 4xx here as well would have hidden the bug where a non-UTF-8
         # byte in an address produced 421 and the sender retried a message that
-        # could never be accepted. Postfix's milter path genuinely tempfails, so
-        # only the strict side is pinned.
-        if mta_impl == "pymta":
-            assert resp[:1] == b"5", resp
+        # could never be accepted.
+        assert resp[:1] == b"5", resp
     finally:
         s.close()
 
@@ -279,21 +269,16 @@ def test_tab_in_address_rejected(mta_impl):
 # ---------------------------------------------------------------------------
 
 
-def test_overlong_local_part_rejected(mta_impl):
+def test_overlong_local_part_rejected():
     s = _raw_session()
     try:
         _send_cmd(s, b"EHLO example.com\r\n")
         _send_cmd(s, b"MAIL FROM:<sender@example.com>\r\n")
         long_local = b"a" * 200
         resp = _send_cmd(s, b"RCPT TO:<" + long_local + b"@example.com>\r\n")
-        # 4xx (Postfix milter tempfail path) or 5xx (pymta strict reject) both
-        # satisfy the security requirement: the address must not be delivered.
-        assert resp[:1] in (b"4", b"5"), resp
-        # But an over-length local part can never become valid, so a deferral
-        # would have the sender retry until its queue expires. Pin pymta to a
-        # permanent answer; the Postfix milter tempfails by design.
-        if mta_impl == "pymta":
-            assert resp[:1] == b"5", resp
+        # An over-length local part can never become valid, so a deferral
+        # would have the sender retry until its queue expires.
+        assert resp[:1] == b"5", resp
     finally:
         s.close()
 
@@ -335,7 +320,7 @@ def test_rset_clears_envelope(mock_api_server, smtp_client):
 # ---------------------------------------------------------------------------
 
 
-def test_unknown_command_flood_does_not_hang(mta_impl):
+def test_unknown_command_flood_does_not_hang():
     s = _raw_session(timeout=10)
     try:
         for i in range(200):
@@ -396,13 +381,7 @@ def test_null_recipient_rejected(smtp_client):
 # ---------------------------------------------------------------------------
 
 
-def test_mail_without_helo_rejected(mta_impl):
-    # Postfix in our config has `smtpd_helo_required = no` (the Postfix
-    # default) so it accepts MAIL FROM without a prior HELO. pymta is strict
-    # by default. This is a documented behaviour gap, not a security bug —
-    # the MDA will reject malformed envelopes either way.
-    if mta_impl == "postfix":
-        pytest.skip("Postfix accepts MAIL FROM without HELO by default")
+def test_mail_without_helo_rejected():
     s = _raw_session()
     try:
         resp = _send_cmd(s, b"MAIL FROM:<a@b.com>\r\n")

@@ -1269,18 +1269,11 @@ Content-Disposition: attachment; filename="empty.bin"
         # The line break before a delimiter is the delimiter's, so the last
         # part has no empty line: some readers read it all as a body with no
         # header section, others as one. It is an attachment of unknown
-        # type, unnamed.
+        # type, unnamed and empty.
         assert [p["content"] for p in content["textBody"]] == ["Main body.\n"]
         assert [
             (a["type"], a["name"], a["content"]) for a in content["attachments"]
-        ] == [
-            (
-                "application/octet-stream",
-                None,
-                b"Content-Type: application/octet-stream\n"
-                b'Content-Disposition: attachment; filename="empty.bin"\n',
-            )
-        ]
+        ] == [("application/octet-stream", None, b"")]
 
     def test_binary_attachment_content(self):
         """Test parsing email with binary attachment content.
@@ -2220,7 +2213,7 @@ class TestParserSecurityRegressions:
         """gh-137687: stdlib's base64 body decoder stops at the first
         ``==`` padding token; AV scanners that don't behave the same
         will see different content. Stacked base64 segments are not
-        decoded: the attachment is the body as sent.
+        decoded: the attachment is empty.
 
         Source: https://github.com/python/cpython/issues/137687
         """
@@ -2240,7 +2233,7 @@ class TestParserSecurityRegressions:
         )
         parsed = parse_email(raw)
         assert len(parsed["attachments"]) == 1
-        assert parsed["attachments"][0]["content"] == body_b64 + b"\r\n"
+        assert parsed["attachments"][0]["content"] == b""
 
     def test_deeply_nested_multipart_bomb_does_not_recursion_error(self):
         """Defense against MIME bombs: 1000-level multipart nesting
@@ -4750,7 +4743,7 @@ class TestSubjectCleaning:
             ("=?utf-8?q?a=1B[31mb?=", "a?[31mb"),  # ESC
             ("=?utf-8?q?a=7Fb=C2=9Bc?=", "a?b?c"),  # DEL, CSI
             ("=?utf-8?q?a=00b?=", "a?b"),
-            ("via\x01gra", "via?gra"),
+            ("inv\x01oice", "inv?oice"),
             ("a\x7fb\u009bc", "a?b?c"),
             # Raw UTF-8 bidi controls, and encoded ones.
             ("invoice‮fdp.exe", "invoicefdp.exe"),
@@ -4986,7 +4979,7 @@ class TestTransferEncoding:
     """A body is decoded only under a name of RFC 2045 §6.1, written once or
     repeated as it is: rspamd also decodes ``base64;``, ``base64 (c)`` or
     the first name it knows of several (``rspamadm mime dump``), other
-    readers do not."""
+    readers do not. Under another name, the body is not shown."""
 
     @staticmethod
     def _body(encodings: bytes, body: bytes = b"aGVsbG8gd29ybGQ=") -> tuple[str, dict]:
@@ -5031,7 +5024,7 @@ class TestTransferEncoding:
     )
     def test_not_decoded(self, cte):
         value, parsed = self._body(b"Content-Transfer-Encoding: " + cte + b"\r\n")
-        assert value == "aGVsbG8gd29ybGQ="
+        assert value == ""
         # The header list keeps the value as it was sent.
         assert {"name": "Content-Transfer-Encoding", "value": cte.decode()} in (
             parsed["headers"]
@@ -5047,15 +5040,16 @@ class TestTransferEncoding:
         value, _ = self._body(
             b"Content-Transfer-Encoding: x-foo\r\nContent-Transfer-Encoding: base64\r\n"
         )
-        assert value == "aGVsbG8gd29ybGQ="
+        assert value == ""
 
     @pytest.mark.parametrize(
         "outer,child,nested,expected",
         [
-            # rspamd passes base64 on to a part without one, other readers
-            # do not (RFC 2045 §6.4 allows none on a multipart).
-            (b"base64", b"aGVsbG8gd29ybGQ=", False, "aGVsbG8gd29ybGQ="),
-            (b"base64", b"aGVsbG8gd29ybGQ=", True, "aGVsbG8gd29ybGQ="),
+            # rspamd passes base64 on to a part without one that looks like
+            # base64, other readers do not (RFC 2045 §6.4 allows none on a
+            # multipart): it is not shown.
+            (b"base64", b"aGVsbG8gd29ybGQ=", False, ""),
+            (b"base64", b"aGVsbG8gd29ybGQ=", True, ""),
             (b"quoted-printable", b"h=C3=A9", False, "h=C3=A9"),
             (b"7bit", b"aGVsbG8gd29ybGQ=", True, "aGVsbG8gd29ybGQ="),
         ],

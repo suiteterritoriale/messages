@@ -18,8 +18,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # policy-rc.d stops the postgresql and redis packages from starting a server:
 # a server killed at the end of a layer leaves a stale pid file in the image.
-# build-essential, zlib1g-dev and libmilter-dev compile the C extensions of the
-# lock files, as src/backend/Dockerfile and src/mta-in/Dockerfile do.
+# build-essential and zlib1g-dev compile the C extensions of the lock files, as
+# src/backend/Dockerfile and src/mta-in/Dockerfile do.
 RUN <<EOR
 set -eux
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
@@ -32,7 +32,6 @@ apt-get install -y --no-install-recommends \
     curl \
     git \
     libmagic1 \
-    libmilter-dev \
     libnss-myhostname \
     netcat-openbsd \
     openssl \
@@ -347,12 +346,12 @@ site="$(/opt/venv/mta-in/bin/python -c 'import site; print(site.getsitepackages(
 echo /src/src/mta-in/src > "$site/_mta_in.pth"
 /opt/venv/backend/bin/python -c \
     'import jmap_email; assert jmap_email.__file__.startswith("/src/"), jmap_email.__file__'
-/opt/venv/mta-in/bin/python -c 'import pymta, delivery_milter'
+/opt/venv/mta-in/bin/python -c 'import pymta'
 /opt/venv/jmap-email/bin/python -c 'import jmap_email'
 EOR
 
 # A throwaway certificate, so tests/test_smtp_protocol.py can exercise STARTTLS.
-# The runtime-dev stage of src/mta-in/Dockerfile.pymta builds the same thing.
+# The runtime-dev stage of src/mta-in/Dockerfile builds the same thing.
 RUN <<EOR
 set -eux
 mkdir -p /opt/pymta-certs
@@ -417,7 +416,6 @@ ENV DJANGO_SETTINGS_MODULE=messages.settings \
     MDA_API_TIMEOUT=2 \
     MTA_HOST=localhost \
     MTA_PORT=25 \
-    MTA_IMPL=pymta \
     MTA_METRICS_URL=http://localhost:9100/metrics \
     PYMTA_TLS_CERT_FILE=/opt/pymta-certs/pymta-test.crt \
     PYMTA_TLS_KEY_FILE=/opt/pymta-certs/pymta-test.key

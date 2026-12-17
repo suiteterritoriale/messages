@@ -1,18 +1,15 @@
 """
 RFC 5322 / MIME parser producing a JMAP Email object (RFC 8621 §4).
 
-Lenient by design: real-world inbound MIME comes from every MTA on the
-planet and routinely violates RFC 5322 / 5321 / 2045 / 2046 / 2047 / 2231.
-We split the MIME tree, decode Content-Transfer-Encoding and read charsets
-ourselves, showing only what every reader, the spam filter included, reads
-alike: where readers differ, a part is shown less (unnamed, as an
-attachment of unknown type, undecoded, or not at all). We read the header
+Conservative by design: we split the MIME tree, decode
+Content-Transfer-Encoding and read charsets ourselves, showing only what
+every reader, the spam filter included, reads alike. Where readers differ, a message is not
+refused here: a part is shown less (unnamed, as an attachment of unknown
+type, without its content, or not at all), with a defect. We read the header
 sections too; the stdlib ``compat32`` policy only holds the fields read
-and their parameters. Address fields are the
-exception: they have one reading or give no address (see "Address lists"
-below). Strict outbound
-composition is the composer's job (see ``composer.py`` and ``README.md``
-— strict compose, lenient parse).
+and their parameters. An address field has one reading or gives no
+address (see "Address lists" below). Outbound composition is the
+composer's job (``composer.py``).
 
 **Defense posture**: this parser must be hardened standalone. SMTP-in
 is not the only feed — EML uploads, mbox / PST / IMAP imports,
@@ -136,6 +133,9 @@ class _Part(Message):
         # of a leaf part as sent.
         self.transfer_encoding: str | None = None
         self.raw_body = b""
+        # A leaf whose body the spam filter may decode and we do not
+        # (``_fill``): it is not shown.
+        self.undecodable = False
         self.structure_defects: list[str] = []
         # Its ``Content-Disposition``, once read.
         self.disposition: dispositions.Disposition | None = None
@@ -200,6 +200,11 @@ def _content_type(part: _Part) -> multipart.MediaType | None:
     return read[0]
 
 
+def _names_multipart(part: _Part) -> bool:
+    """Whether a ``Content-Type`` of ``part`` mentions a multipart."""
+    return any("multipart" in v.lower() for v in _field_values(part, "content-type"))
+
+
 class _Tree:
     """The body a message's parts are cut from, the lines of it a reader
     may take as delimiters (found once, when there is a multipart), and how
@@ -213,25 +218,46 @@ class _Tree:
         self.lines: multipart.Lines | None = None
 
 
-def _fill(part: _Part, tree: _Tree, start: int, end: int, depth: int) -> None:
+def _fill(
+    part: _Part,
+    tree: _Tree,
+    start: int,
+    end: int,
+    depth: int,
+    inherited: bool = False,
+) -> None:
     """Give ``part`` its payload: the parts of ``tree.body[start:end]`` when
     it is multipart, else that text.
 
     A multipart part has no parts, its content not shown as an attachment
     or otherwise, past ``max_mime_nesting_depth`` or ``max_mime_parts``, or
     when its boundary does not read (``multipart.boundary``). A part whose
-    header section does not read (``multipart.part_section``) is an
-    attachment of unknown type, its header section included.
+    header section does not read (``multipart.part_section``) is an empty
+    attachment of unknown type.
+
+    A leaf is ``undecodable`` when rspamd may decode it and we do not: a
+    ``Content-Transfer-Encoding`` not read here, or none and data that looks
+    like base64 in a multipart whose encoding is base64 or not read here
+    (``inherited``), which rspamd then decodes it with. So is a part whose
+    ``Content-Type`` does not read and names a multipart: rspamd may split
+    it and scan its parts, decoded, not the part as sent.
     """
     encodings = _field_values(part, "content-transfer-encoding")
     if encodings:
         part.transfer_encoding = multipart.transfer_encoding(
             [_unfold(v) for v in encodings]
         )
+        inherited = part.transfer_encoding in (None, "base64")
     media = part.media = _content_type(part) if part.media is None else part.media
     if media is None or media.type != "multipart":
         data = part.raw_body = tree.body[start:end]
         part.set_payload(data.decode("ascii", "surrogateescape"))
+        part.undecodable = (
+            "MalformedPartHeaderDefect" in part.structure_defects
+            or (bool(encodings) and part.transfer_encoding is None)
+            or (not encodings and inherited and multipart.looks_base64(data))
+            or (media is multipart.OPAQUE and _names_multipart(part))
+        )
         return
     children: list[Message] = []
     # A list payload is how the stdlib holds parts; typeshed leaves it out.
@@ -292,7 +318,7 @@ def _fill(part: _Part, tree: _Tree, start: int, end: int, depth: int) -> None:
         if media.subtype == "digest":
             # RFC 2046 §5.1.5.
             child.set_default_type("message/rfc822")
-        _fill(child, tree, section.body_start, part_end, depth + 1)
+        _fill(child, tree, section.body_start, part_end, depth + 1, inherited)
         children.append(child)
 
 
@@ -1230,19 +1256,19 @@ def _collect_ambiguity_defects(
             defects.append("ConflictingTransferEncodingDefect")
 
     # An encoding not named as RFC 2045 §6.1 names it
-    # (``multipart.transfer_encoding``). We leave the body undecoded; lenient
-    # readers guess (base64 for "base64;" or "bas64", quoted-printable
-    # whenever the data contains "=").
+    # (``multipart.transfer_encoding``). The body is not shown: rspamd
+    # decodes "base64;" or "x-uuencode".
     transfer_encoding = cast(_Part, part).transfer_encoding
     if encodings and transfer_encoding is None:
         defects.append("UnrecognizedTransferEncodingDefect")
     if part.is_multipart():
-        # RFC 2045 §6.4. Some readers pass it on to the parts without one.
-        if transfer_encoding not in (None, "7bit", "8bit", "binary"):
+        # RFC 2045 §6.4. rspamd passes base64 on to the parts without one
+        # (``_fill``).
+        if transfer_encoding not in (None, *multipart.IDENTITY_ENCODINGS):
             defects.append("InvalidMultipartContentTransferEncodingDefect")
     else:
         # Damaged encoded data, which decoders read differently (RFC 2045
-        # §6.7, §6.8): we leave it encoded (``_decoded_part_body``).
+        # §6.7, §6.8): it is not shown (``_decoded_part_body``).
         raw_body = cast(_Part, part).raw_body
         if (
             transfer_encoding == "quoted-printable"
@@ -1373,22 +1399,21 @@ def _is_inline_media_type(content_type: str) -> bool:
     )
 
 
-def _decoded_part_body(part: Message) -> bytes:
-    """The body of the leaf part ``part``, decoded.
-
-    A body with no encoding of RFC 2045 §6.1, or damaged so that decoders
-    read it differently, is kept as it is: ``via=\\rJUNK\\ngra`` is
-    ``viagra`` to one decoder and ``viaJUNK\\ngra`` to another, which the
-    spam filter may be.
+def _decoded_part_body(part: Message) -> bytes | None:
+    """The body of the leaf part ``part``, decoded, or None when the spam
+    filter may have read it otherwise: ``_Part.undecodable``, or damaged
+    encoded data, which rspamd decodes anyway (``inv=\\rJUNK\\noice`` is
+    ``invJUNK\\noice`` to it, ``invoice`` to the stdlib, and its raw form
+    shows words it does not see).
     """
-    raw = cast(_Part, part).raw_body
-    encoding = cast(_Part, part).transfer_encoding
-    decoded = None
-    if encoding == "base64":
-        decoded = multipart.decode_base64(raw)
-    elif encoding == "quoted-printable":
-        decoded = multipart.decode_quoted_printable(raw)
-    return raw if decoded is None else decoded
+    leaf = cast(_Part, part)
+    if leaf.undecodable:
+        return None
+    if leaf.transfer_encoding == "base64":
+        return multipart.decode_base64(leaf.raw_body)
+    if leaf.transfer_encoding == "quoted-printable":
+        return multipart.decode_quoted_printable(leaf.raw_body)
+    return leaf.raw_body
 
 
 def _get_part_info(part: Message, options: ParseOptions) -> dict[str, Any]:
@@ -1423,8 +1448,10 @@ def _get_part_info(part: Message, options: ParseOptions) -> dict[str, Any]:
             cleaned = cleaned[1:-1].strip()
         content_id = cleaned or None
 
-    # Body bytes (or None for multipart parts / unrecoverable).
+    # Body bytes, None for a multipart part. One not read as the spam filter
+    # read it is withheld: no text, an empty attachment.
     body = None if part.is_multipart() else _decoded_part_body(part)
+    withheld = body is None and not part.is_multipart()
 
     # The label the text is read with, None when there is no reading it.
     charset_label = multipart.charset_param(media) if media else ""
@@ -1467,7 +1494,8 @@ def _get_part_info(part: Message, options: ParseOptions) -> dict[str, Any]:
         "disposition": read.type,
         "name": filename,
         "named": read.named,
-        "body": body,
+        "body": b"" if withheld else body,
+        "withheld": withheld,
         "charset": charset,
         "charset_label": charset_label,
         "content_id": content_id,
@@ -1510,8 +1538,9 @@ def _build_body_part_dict(
     """Build a JMAP ``EmailBodyPart`` for textBody/htmlBody arrays.
 
     Returns ``(part, encoding_problem)``. ``encoding_problem`` is True
-    when the text decode hit a missing-charset / wrong-charset fallback;
-    callers route it into ``bodyValues[partId].isEncodingProblem``.
+    when the body is withheld (``_decoded_part_body``) or its charset does
+    not read it (``_body_text``); callers route it into
+    ``bodyValues[partId].isEncodingProblem``.
 
     Per RFC 8621 §4.1.4: ``partId``, ``size``, ``name``, ``type``,
     ``charset``, ``disposition``, ``cid`` are first-class fields. We
@@ -1521,16 +1550,17 @@ def _build_body_part_dict(
     body = part_info["body"]
     part_type = part_info["type"]
 
-    encoding_problem = False
+    encoding_problem = part_info["withheld"]
     # Binary types (images, audio, video): base64-encode for JSON transport.
     if _is_inline_media_type(part_type):
         content = base64.b64encode(body).decode("ascii")
-        size = len(body)
+    elif encoding_problem:
+        content = ""
     else:
         content, encoding_problem = _body_text(
             body, part_info.get("charset_label"), options.fallback_codec
         )
-        size = len(body)
+    size = len(body)
 
     part = EmailBodyPart(
         partId=part_info["part_id"],
@@ -1554,6 +1584,8 @@ def _build_body_part_dict(
         # (UTF-16 labelled UTF-8) holds no word or link for its rules.
         content=content.replace("\x00", "\N{REPLACEMENT CHARACTER}"),
     )
+    if encoding_problem:
+        part["isEncodingProblem"] = True
     return part, encoding_problem
 
 
@@ -1566,7 +1598,7 @@ def _build_attachment_from_part_info(
     # ``"unnamed"`` here: a downstream consumer wanting a default can
     # synthesize one. The name is already sanitized (``_get_part_info``).
     body_bytes = part_info["body"] or b""
-    return {
+    part: EmailBodyPart = {
         "partId": part_info["part_id"],
         "blobId": None,
         "type": part_info["type"],
@@ -1585,6 +1617,9 @@ def _build_attachment_from_part_info(
         "content": body_bytes,
         "sha256": hashlib.sha256(body_bytes).hexdigest(),
     }
+    if part_info["withheld"]:
+        part["isEncodingProblem"] = True
+    return part
 
 
 def _build_body_structure(
@@ -2226,10 +2261,9 @@ def _build_body_values(
     to ``\\n`` (CR / CRLF / LF all collapse to LF).
 
     ``isTruncated`` is always ``false`` — we never truncate.
-    ``isEncodingProblem`` flips when the part's charset was missing or
-    unknown and the body decoder fell back to utf-8/replace; the
-    producer records that signal in ``encoding_problems`` keyed by
-    ``partId``.
+    ``isEncodingProblem`` is set when the body is not shown or its charset
+    does not read it (``_build_body_part_dict``); the producer records
+    that signal in ``encoding_problems`` keyed by ``partId``.
     """
     values: dict[str, dict[str, Any]] = {}
     for part in (*text_body, *html_body):

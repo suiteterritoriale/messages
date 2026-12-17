@@ -2,9 +2,9 @@
 RFC 5322 email composer using the Python stdlib email package.
 
 Composer is strict by design: it produces RFC 5322 / 5321 / 2047 / 2231
-compliant output from caller-controlled JMAP data. Lenient parsing of
-real-world inbound MIME lives in parser.py, which is intentionally separate.
-See README.md for the strict-compose / lenient-parse split.
+compliant output from caller-controlled JMAP data. Parsing inbound MIME
+lives in parser.py, which is intentionally separate. See "Compose and parse
+policies" in README.md.
 """
 # pylint: disable=too-many-lines
 

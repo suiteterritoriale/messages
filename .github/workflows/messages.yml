@@ -154,18 +154,6 @@ jobs:
       - name: Run Keycloak theme tests
         run: make test-keycloak-theme-ci
 
-  test-mta-in:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Create env files
-        run: make create-env-files
-      - name: Run mta-in (Postfix milter) tests
-        run: make test-mta-in
-
   test-mta-in-py:
     runs-on: ubuntu-latest
     steps:

@@ -10,7 +10,7 @@ import re
 import unicodedata
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from jmap_email import parse_email, repeated_once_only_headers
@@ -102,6 +102,7 @@ class TestSubjectFuzzing:
 class TestDisplayNameFuzzing:
     @settings(**FUZZ_SETTINGS)
     @given(text=hostile_text)
+    @example(text="\x00\x00\x00\x00\x00\N{REPLACEMENT CHARACTER}")
     def test_name_has_no_control_or_line_break(self, text):
         raw = f"From: a@x.example\r\nTo: {_b_word(text)} <b@x.example>\r\n\r\nb\r\n"
         parsed = parse_email(raw.encode())
@@ -109,7 +110,11 @@ class TestDisplayNameFuzzing:
         assert entry["email"] == "b@x.example"
         name = entry["name"] or ""
         assert not set(name) & (BIDI | CONTROLS | BREAKS)
-        assert name.count("?") >= sum(c in AS_QUESTION_MARK for c in text)
+        if "\N{REPLACEMENT CHARACTER}" in text:
+            # Kept as written (``_subject_oracle``).
+            assert name == _b_word(text)
+        else:
+            assert name.count("?") >= sum(c in AS_QUESTION_MARK for c in text)
 
 
 TYPE_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")

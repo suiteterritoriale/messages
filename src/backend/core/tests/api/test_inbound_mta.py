@@ -108,7 +108,7 @@ class TestReceivedHeader:
         assert "with ESMTPS tls ECDHE-RSA-AES256-SHA (TLSv1);" in header
 
     def test_the_reverse_name_is_shown_when_the_mta_has_one(self):
-        """The Postfix milter resolves it; pymta does not."""
+        """The removed Postfix image resolved it; pymta does not."""
         header = _received_header(
             {
                 "client_helo": "client.helo",
@@ -582,7 +582,7 @@ class TestMTAInboundEmail:
                 "A header line is not a header field",
             ),
             # rspamd ends the line at a lone CR; dkimpy and we do not. pymta
-            # turns it into CRLF, the deprecated Postfix image does not.
+            # turns it into CRLF; the removed Postfix image did not.
             (
                 b"From: a@x.example\r\nX-A: b\rX-B: c\r\n\r\nb\r\n",
                 "malformed_headers",

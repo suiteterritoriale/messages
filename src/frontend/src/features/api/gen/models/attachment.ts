@@ -24,4 +24,6 @@ export type Attachment = {
    * @nullable
    */
   readonly cid: string | null;
+  /** The content is withheld: it was not read as the spam filter read it, and the attachment downloads empty. */
+  readonly isEncodingProblem: boolean;
 };

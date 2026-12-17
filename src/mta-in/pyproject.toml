@@ -38,16 +38,6 @@ dependencies = [
 "Repository" = "https://github.com/suitenumerique/st-messages"
 
 [project.optional-dependencies]
-# pymilter is a C extension that needs libmilter-dev at install time. Keep it
-# behind an extra so the pure-Python pymta image can build without libmilter.
-postfix = [
-    "pymilter==1.0.5",
-    # Only src/api/mda.py uses requests, and only the milter imports that.
-    # Kept out of the base deps so the pymta image does not ship a second HTTP
-    # client (requests + urllib3 + charset_normalizer) that it never imports,
-    # on the process that faces port 25. pymta talks to the MDA over httpx.
-    "requests==2.34.2",
-]
 dev = [
     "pytest==9.1.1",
     "pytest-cov==7.1.0",
@@ -61,7 +51,6 @@ dev = [
     "ruff==0.17.1",
     "pip-audit==2.10.1",
     "pylint==4.1.3",
-    "types-requests==2.33.0.20261006",
 ]
 
 [tool.uv.build-backend]
@@ -103,19 +92,15 @@ select = [
 
 [tool.ruff.lint.isort]
 section-order = ["future","standard-library","django","third-party","mta","first-party","local-folder"]
-sections = { mta=["pymta", "api"], django=["django"] }
+sections = { mta=["pymta"], django=["django"] }
 extra-standard-library = ["tomllib"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/*" = ["S", "SLF", "C405", "PLR0913"]
-# The Postfix milter predates the pure-Python pymta module and intentionally
-# uses bare except + print for stdout-based logging in the libmilter
-# sync callback context.
-"src/delivery_milter.py" = ["BLE001", "T201"]
 
 # The pymta test run (make test-mta-in-py) fails under 100% of lines and
-# branches. The threshold is on that command, not here: the fuzz run and the
-# Postfix image run the same directory and cover other things.
+# branches. The threshold is on that command, not here: the fuzz run runs the
+# same directory and covers other things.
 [tool.coverage.run]
 source = ["pymta"]
 branch = true

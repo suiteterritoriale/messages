@@ -28,26 +28,9 @@ jobs:
       image_name: "python-uv"
       context: "deploy/python-uv"
 
-  docker-publish-mta-in:
-    needs: docker-publish-python-uv
-    uses: ./.github/workflows/docker-publish.yml
-    permissions:
-      contents: read
-      packages: write
-      attestations: write
-      id-token: write
-    secrets: inherit
-    with:
-      image_name: "mta-in"
-      context: "src/mta-in"
-      target: runtime-prod
-      build_args: |
-        PYTHON_UV_IMAGE=${{ needs.docker-publish-python-uv.outputs.image_ref }}
-
-  # Pure-Python inbound MTA (pymta), built from Dockerfile.pymta. Published as
-  # the distroless image, the one `make test-mta-in-py-e2e` runs. The
-  # `runtime-prod` target of the same Dockerfile adds a shell and is not
-  # published.
+  # Inbound MTA (pymta). Published as the distroless image, the one
+  # `make test-mta-in-py-e2e` runs. The `runtime-prod` target of the same
+  # Dockerfile adds a shell and is not published.
   docker-publish-mta-in-py:
     needs: docker-publish-python-uv
     uses: ./.github/workflows/docker-publish.yml
@@ -60,7 +43,6 @@ jobs:
     with:
       image_name: "mta-in-py"
       context: "src/mta-in"
-      dockerfile: "src/mta-in/Dockerfile.pymta"
       target: runtime-distroless-prod
       build_args: |
         PYTHON_UV_IMAGE=${{ needs.docker-publish-python-uv.outputs.image_ref }}

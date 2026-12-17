@@ -85,7 +85,7 @@ services:
   mta-in:
     extends:
       file: ../../compose.yaml
-      service: mta-in
+      service: mta-in-py
     env_file:
       - ../../deploy/env/mta-in.defaults
       - ../../deploy/env/mta-in.e2e

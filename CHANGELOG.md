@@ -63,6 +63,11 @@ and this project adheres to
   the parser now reads otherwise. With `--apply` it updates the subjects,
   attachment flags, contact names and thread fields derived from them,
   writing only what changed. Authentication and spam verdicts are kept
+- Tell when part of a message is not shown because it could not be read as
+  the spam filter read it: a warning banner on the message, a notice in place
+  of the body part, and the attachment marked not available instead of a
+  0-byte download. The API flags such parts and attachments with
+  `isEncodingProblem`
 
 ### Changed
 
@@ -147,8 +152,8 @@ and this project adheres to
 - Use the container IP as Host in the backend healthcheck
 - The published `mta-in-py` image is now the distroless build
   (`runtime-distroless-prod`): no shell, and no `EXEC_CMD` / `EXEC_CMD_ONLY`
-  modes. Build the `runtime-prod` target of `Dockerfile.pymta` for an image
-  with a shell
+  modes. Build the `runtime-prod` target of `src/mta-in/Dockerfile` for an
+  image with a shell
 - pymta: `PYMTA_SMTP_BIND_HOST` takes several addresses, comma-separated.
   `::` is IPv6 only: use `0.0.0.0,::` for both families
 - pymta: the image's healthcheck is `python -m pymta.healthcheck`, which waits
@@ -184,6 +189,14 @@ and this project adheres to
   records" button and the Scaleway provider). `DNS_DEFAULT_PROVIDER` and
   `DNS_SCALEWAY_*` now only log a warning. Messages checks DNS, it no longer
   writes it
+- The Postfix + milter inbound MTA: the `mta-in` image is no longer built or
+  published. Run `mta-in-py`, which reads `MAX_INCOMING_EMAIL_SIZE`,
+  `MYHOSTNAME`, `ENABLE_PROXY_PROTOCOL` and `STARTTLS_CHAIN_FILES` when
+  their `PYMTA_*` names are unset (see `src/mta-in/README.md`). The MDA
+  still takes the deliveries of the mta-in images up to 0.10.0. For
+  development, `make test-mta-in` and `make lint-mta-in` are gone, and
+  `deploy/env/mta-in-py.local` is no longer read: move its lines to
+  `deploy/env/mta-in.local`
 
 ### Fixed
 
@@ -273,8 +286,7 @@ and this project adheres to
   API refuses such a message too. RFC 5322 §4.1 still lets a lone CR into an
   unstructured header as obsolete syntax, but no SMTP client may send one
   (RFC 5321 §2.3.8). pymta never passes one on, as it writes a CRLF in its
-  place: only mail through the Postfix image and the submit API is refused
-  for it
+  place: it is the submit API that refuses it
 - Refuse inbound and submitted mail whose From domain is not in its current
   RFC 5322 form: white space or a comment between its dots (`bank .test`,
   obsolete syntax no sender may write), a source route, a byte that is no
@@ -287,10 +299,21 @@ and this project adheres to
   address (`ceo@bank.test, x@evil.test`, or `ceo@bank.test, <>`): rspamd
   checks no DMARC on it, the bypass RFC 9989 §11.5 describes. pymta answers
   `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
-- Refuse inbound and submitted mail holding a multipart, at any depth, with
-  an empty or no boundary (RFC 2046 §5.1.1). rspamd splits it at its first
-  `--` line, other readers show one text part or nothing. pymta answers
-  `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
+- Refuse inbound and submitted mail holding a multipart, at any depth, that
+  readers split differently. An empty or no boundary (RFC 2046 §5.1.1):
+  rspamd splits it at its first `--` line, other readers show one text part
+  or nothing. A boundary holding an encoded word, which RFC 2047 §5 forbids
+  and rspamd decodes otherwise than the app when damaged, or written in
+  RFC 2231 form (`boundary*=`, `boundary*0`, `boundary*1`): RFC 2231 allows
+  it, but no mailer writes a boundary of at most 70 ASCII characters that
+  way, and readers apply its charset and join its pieces differently. A
+  boundary ending in a space or in `--`, or holding a quote, a backslash, a
+  `;` or a non-ASCII character. A line rspamd splits at and other readers do
+  not: the boundary in another case, a delimiter after the closing one or
+  after a lone CR, or more than 100 000 lines starting with `--`. pymta
+  answers `550 5.7.1 Message not RFC 5322 compliant: malformed headers`. A
+  boundary with a control character is not refused: the multipart is shown
+  as one unnamed attachment
 - Refuse inbound and submitted mail repeating a Content-Type, a
   Content-Transfer-Encoding or a boundary with another value, at any depth
   (RFC 2045, RFC 6838 §4.3): receivers would read its body in different
@@ -304,16 +327,11 @@ and this project adheres to
   may check one name while the user saves the other. The names are compared
   decoded, so Thunderbird's RFC 2047 `name` and RFC 2231 `filename*` agree.
   pymta answers `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
+  for the names. It refuses a NUL anywhere in a message itself, as before,
+  with `554 5.6.0 NUL byte in message body`
 - Refuse a submitted message with white space before a header's colon
   (`From : x`): dkimpy, which signs it, refuses the field, or skips
   `From : x` as an mbox line and signs the message without its From
-- Refuse inbound and submitted mail whose multipart boundary holds an
-  encoded word, which RFC 2047 §5 forbids and rspamd decodes otherwise than
-  the app when damaged, or is written in RFC 2231 form (`boundary*=`,
-  `boundary*0`, `boundary*1`). RFC 2231 allows it, but no mailer writes a
-  boundary of at most 70 ASCII characters that way, and readers apply its
-  charset and join its pieces differently.
-  pymta answers `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
 - `X-StMsg-*` headers in stored messages are no longer read: the verdicts
   come from `postmark` only. Inbound mail keeps a sender's `X-StMsg-*`
   headers, which now have no effect. The widget's Referer moves to
@@ -345,15 +363,10 @@ and this project adheres to
   Elsewhere the app shows less: a part whose Content-Type or header
   section readers read otherwise is an unnamed attachment of unknown
   type; a body whose transfer encoding is not written as RFC 2045 writes
-  it, or whose base64 or quoted-printable is damaged, is shown as it is.
-  Before, `via=\rJUNK\ngra` in quoted-printable was shown as "viagra"
-  while rspamd scanned "viaJUNK". uuencoded bodies are no longer decoded
-- Refuse inbound and submitted mail holding a multipart whose boundary
-  readers read otherwise (a final space, a control, a quote, a backslash
-  or a `;`), or a line rspamd splits at and other readers do not (the
-  boundary in another case, a delimiter after the closing one, a
-  boundary ending in `--`). pymta answers
-  `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
+  it, or whose base64 or quoted-printable is damaged, is not shown: no
+  text, or an empty attachment. Before, `inv=\rJUNK\noice` in
+  quoted-printable was shown as "invoice" while rspamd scanned "invJUNK".
+  uuencoded bodies are no longer decoded
 - Read charsets and encoded words only where the app reads each ASCII
   character as rspamd does, with ICU. A text part in another charset, such
   as `unicode_escape`, is shown empty and flagged as an encoding problem;
@@ -374,7 +387,7 @@ and this project adheres to
   scanned with another
 - Subjects and display names are kept on one line, without bidi
   overrides. Their other control characters are shown as `?`: removed,
-  `via\x01gra` was shown as "viagra" while rspamd scanned "via?gra".
+  `inv\x01oice` was shown as "invoice" while rspamd scanned "inv?oice".
   Applies to mail received from now on, and to stored mail with
   `reparse_messages --apply`
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML

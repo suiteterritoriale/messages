@@ -26,8 +26,8 @@ describe("AttachmentList", () => {
     let container: HTMLDivElement;
     let root: Root;
 
-    const render = (spamReport?: "message" | "thread" | null) => {
-        act(() => root.render(<AttachmentList attachments={[ATTACHMENT]} spamReport={spamReport} />));
+    const render = (spamReport?: "message" | "thread" | null, attachment: Attachment = ATTACHMENT) => {
+        act(() => root.render(<AttachmentList attachments={[attachment]} spamReport={spamReport} />));
     };
 
     beforeEach(() => {
@@ -45,8 +45,21 @@ describe("AttachmentList", () => {
     it("lets a regular attachment be previewed and downloaded", () => {
         render();
 
-        expect(attachmentItem).toHaveBeenCalledWith(expect.objectContaining({ canDownload: true, canPreview: true }));
+        expect(attachmentItem).toHaveBeenCalledWith(expect.objectContaining({
+            canDownload: true, canPreview: true, variant: "default", errorMessage: undefined,
+        }));
         expect(container.textContent).not.toContain("reported as spam");
+    });
+
+    it("marks a withheld attachment as not available", () => {
+        render(null, { ...ATTACHMENT, size: 0, isEncodingProblem: true });
+
+        expect(attachmentItem).toHaveBeenCalledWith(expect.objectContaining({
+            canDownload: false,
+            canPreview: false,
+            variant: "error",
+            errorMessage: "Not available: this file could not be read safely.",
+        }));
     });
 
     it.each([

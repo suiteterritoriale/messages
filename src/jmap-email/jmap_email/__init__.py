@@ -1,9 +1,9 @@
 """jmap-email: a strict-JMAP RFC 8621 Email object library.
 
 Parse raw RFC 5322 bytes into a JMAP Email object dict, compose
-JMAP Email object dicts into strict RFC 5322 bytes. Zero runtime
-dependencies. Hardened against the documented CVE / research
-attack classes — see the README.
+JMAP Email object dicts into strict RFC 5322 bytes. One runtime
+dependency, ``idna``. Hardened against the documented CVE / research
+attack classes: see the README.
 
 Quick start::
 

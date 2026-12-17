@@ -96,6 +96,11 @@ class EmailBodyPart(TypedDict, total=False):
       text parts' content moves to ``bodyValues`` per spec).
     - ``sha256`` — hex digest of the part's decoded bytes. Present on
       attachment-class parts only. Useful for dedup / blob storage.
+    - ``isEncodingProblem`` — ``True`` on a part of ``textBody``,
+      ``htmlBody`` or ``attachments`` whose content is not shown as the
+      spam filter read it: withheld (empty), or text whose charset does
+      not read it. Absent otherwise. A text part has the same flag in
+      ``bodyValues``.
     """
 
     partId: Required[str | None]
@@ -113,6 +118,7 @@ class EmailBodyPart(TypedDict, total=False):
     # Project extensions — see class docstring.
     content: NotRequired[str | bytes]
     sha256: NotRequired[str]
+    isEncodingProblem: NotRequired[bool]
 
 
 class Attachment(TypedDict, total=False):

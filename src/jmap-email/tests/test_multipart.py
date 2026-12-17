@@ -677,6 +677,27 @@ class TestDecodeBase64:
         assert multipart.decode_base64(data) is None
 
 
+class TestLooksBase64:
+    """As ``rspamd_mime_data_looks_base64`` in rspamd 4.3.3."""
+
+    @pytest.mark.parametrize(
+        ("data", "looks"),
+        [
+            (b"aGk=", True),
+            (b"Invoice\r\nPayNow\r\n", True),
+            (b"  aGk=  \r\n\tbG8=\t\n\n", True),
+            (b"a=b=c", True),
+            (b"aGk= bG8=", False),
+            (b"aGk=\r\nb-8=", False),
+            (b"\xc3\xa9", False),
+            (b"", False),
+            (b" \t\r\n", False),
+        ],
+    )
+    def test_looks_base64(self, data, looks):
+        assert multipart.looks_base64(data) is looks
+
+
 class TestDecodeQuotedPrintable:
     @pytest.mark.parametrize(
         ("data", "decoded"),
@@ -702,12 +723,12 @@ class TestDecodeQuotedPrintable:
             b"a=",
             b"a=4",
             b"a==41",
-            b"via=\rJUNK",
+            b"inv=\rJUNK",
             b"a= \r\nb",
             b"a=ZZ",
             # A soft line break with a lone CR.
             b"a=\r\nb=\nc=\rd",
-            b"via=\rJUNK\ngra",
+            b"inv=\rJUNK\noice",
             b"a=\r",
             b"a===41",
             b"=4=41",

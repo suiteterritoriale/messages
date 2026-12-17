@@ -2596,6 +2596,19 @@ class Message(BaseModel):
         self.get_parsed_data()
         return self._parse_failed
 
+    def has_encoding_problem(self) -> bool:
+        """True when a body part or attachment is not shown as the spam filter
+        read it (the parser's ``isEncodingProblem``): withheld because its
+        encoding is damaged or read otherwise by other readers, or text in a
+        charset that does not read it.
+        """
+        parsed = self.get_parsed_data()
+        return any(
+            part.get("isEncodingProblem")
+            for field in ("textBody", "htmlBody", "attachments")
+            for part in parsed.get(field) or []
+        )
+
     def discard_parsed_data(self) -> None:
         """Drop the cached parse so a bulk reader can reclaim its memory.
 
@@ -2655,6 +2668,10 @@ class Message(BaseModel):
             # channel because it needs the same banner: every field the UI
             # would render is empty.
             result["unreadable"] = "true"
+        if self.has_encoding_problem():
+            # Same channel for the same reason: a part renders blank (or, for
+            # text read in the fallback charset, possibly garbled).
+            result["encoding-problem"] = "true"
         if postmark.get("itip-reply"):
             # Trust result of the sender of an inbound iTIP REPLY. It does not
             # tell that a task applies the reply.

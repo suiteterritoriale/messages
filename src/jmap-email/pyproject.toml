@@ -1,7 +1,7 @@
 [project]
 name = "jmap-email"
 version = "0.4.0"
-description = "A strict-JMAP RFC 8621 Email object library for Python 3.14+ with tolerant MIME parsing, strict address parsing and strict-by-design composition. One runtime dependency: idna (UTS 46 domain encoding)."
+description = "A strict-JMAP RFC 8621 Email object library for Python 3.14+ with MIME parsing that shows only what the spam filter reads alike, strict address parsing and strict-by-design composition. One runtime dependency: idna (UTS 46 domain encoding)."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "ANCT", email = "contact@suite.anct.gouv.fr" }]
@@ -66,7 +66,7 @@ include = [
     "jmap_email/py.typed",
     "tests/**/*.py",
     "examples/**/*.py",
-    "README.md",
+    "/README.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
@@ -131,6 +131,10 @@ select = [
 
 # CLI examples use print() for output and assert for self-checking.
 "examples/**" = ["T20", "S101"]
+
+# The rspamd comparison prints a report, reads the parser's internals and
+# draws messages from a seeded generator.
+"tools/**" = ["T20", "SLF", "S311"]
 
 # ──────────────────────────── ty (PEP 561 typecheck) ────────────────────────────
 # Static typecheck via Astral's ``ty`` — single Rust binary, no Node,

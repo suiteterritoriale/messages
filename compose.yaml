@@ -435,37 +435,6 @@ services:
     user: "${DOCKER_USER:-1000}"
     working_dir: /app
 
-  mta-in:
-    build:
-      context: src/mta-in
-      target: runtime-prod
-    env_file:
-      - deploy/env/mta-in.defaults
-      - deploy/env/mta-in.local
-    ports:
-      - "8910:25"
-    depends_on:
-      - backend-dev
-
-  mta-in-test:
-    profiles:
-      - tools
-    build:
-      context: src/mta-in
-      target: runtime-dev
-    env_file:
-      - deploy/env/mta-in.defaults
-      - deploy/env/mta-in.local
-    environment:
-      - EXEC_CMD=true
-      - MDA_API_BASE_URL=http://localhost:8000/api/mail/
-      - MTA_HOST=localhost
-      - MTA_PORT=25
-      - MTA_IMPL=postfix
-    command: pytest -vvs tests/
-    volumes:
-      - ./src/mta-in:/app
-
   mta-in-uv:
     profiles:
       - tools
@@ -476,16 +445,11 @@ services:
       target: uv
     pull_policy: build
 
-  # ---- Pure-Python (pymta) inbound MTA -----------------------------------
-  # Runs side-by-side with the Postfix-based `mta-in` service on a different
-  # host port (8920 vs 8910). Both implementations share the same MDA
-  # contract, env vars, and test suite. Toggle which one is the public-facing
-  # MTA at the edge by switching the upstream pool.
+  # ---- Inbound MTA (pymta) -------------------------------------------------
 
   mta-in-py:
     build:
       context: src/mta-in
-      dockerfile: Dockerfile.pymta
       target: runtime-distroless-prod
       args:
         DOCKER_USER: ${DOCKER_USER:-65532}
@@ -493,8 +457,6 @@ services:
     env_file:
       - deploy/env/mta-in.defaults
       - deploy/env/mta-in.local
-      - deploy/env/mta-in-py.defaults
-      - deploy/env/mta-in-py.local
     ports:
       - "8920:25"
       - "9120:9100"  # Prometheus metrics
@@ -517,7 +479,6 @@ services:
       - tools
     build:
       context: src/mta-in
-      dockerfile: Dockerfile.pymta
       target: runtime-dev
       args:
         DOCKER_USER: ${DOCKER_USER:-65532}
@@ -529,14 +490,11 @@ services:
     env_file:
       - deploy/env/mta-in.defaults
       - deploy/env/mta-in.local
-      - deploy/env/mta-in-py.defaults
-      - deploy/env/mta-in-py.local
     environment:
       - EXEC_CMD=true
       - MDA_API_BASE_URL=http://localhost:8000/api/mail/
       - MTA_HOST=localhost
       - MTA_PORT=25
-      - MTA_IMPL=pymta
       - MTA_METRICS_URL=http://localhost:9100/metrics
       # Self-signed cert baked into the runtime-dev stage, so STARTTLS is
       # advertised and tests/test_smtp_protocol.py can exercise the TLS path.
