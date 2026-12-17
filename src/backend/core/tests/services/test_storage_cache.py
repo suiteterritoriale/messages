@@ -30,21 +30,21 @@ def _mailbox_with_message(**flags):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
     thread = factories.ThreadFactory()
     factories.ThreadAccessFactory(
         mailbox=mailbox, thread=thread, role=models.ThreadAccessRoleChoices.EDITOR
     )
     factories.MessageFactory(
-        thread=thread, sender=contact, raw_mime=b"x" * 500, **flags
+        thread=thread, sender=correspondent, raw_mime=b"x" * 500, **flags
     )
-    return user, mailbox, contact
+    return user, mailbox, correspondent
 
 
 def test_get_caches_until_invalidated(settings):
     """The cached getter holds a value until explicitly invalidated."""
     settings.STORAGE_USAGE_CACHE_TTL = 60
-    user, mailbox, contact = _mailbox_with_message()
+    user, mailbox, correspondent = _mailbox_with_message()
 
     first = get_mailbox_storage_used(mailbox)
     assert first == compute_mailbox_storage_used(mailbox)
@@ -54,7 +54,7 @@ def test_get_caches_until_invalidated(settings):
     factories.ThreadAccessFactory(
         mailbox=mailbox, thread=thread, role=models.ThreadAccessRoleChoices.EDITOR
     )
-    factories.MessageFactory(thread=thread, sender=contact, raw_mime=b"y" * 5000)
+    factories.MessageFactory(thread=thread, sender=correspondent, raw_mime=b"y" * 5000)
     live = compute_mailbox_storage_used(mailbox)
     assert live > first
     assert get_mailbox_storage_used(mailbox) == first  # still cached, stale
@@ -66,14 +66,14 @@ def test_get_caches_until_invalidated(settings):
 def test_ttl_zero_disables_cache(settings):
     """TTL=0 bypasses the cache and always recomputes."""
     settings.STORAGE_USAGE_CACHE_TTL = 0
-    user, mailbox, contact = _mailbox_with_message()
+    user, mailbox, correspondent = _mailbox_with_message()
 
     first = get_mailbox_storage_used(mailbox)
     thread = factories.ThreadFactory()
     factories.ThreadAccessFactory(
         mailbox=mailbox, thread=thread, role=models.ThreadAccessRoleChoices.EDITOR
     )
-    factories.MessageFactory(thread=thread, sender=contact, raw_mime=b"z" * 5000)
+    factories.MessageFactory(thread=thread, sender=correspondent, raw_mime=b"z" * 5000)
 
     assert get_mailbox_storage_used(mailbox) > first  # no caching
 
@@ -82,7 +82,7 @@ def test_empty_trashbin_invalidates_cache(settings):
     """Emptying the trashbin drops the cached usage so the gauge updates."""
     settings.STORAGE_USAGE_CACHE_TTL = 60
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
-    user, mailbox, contact = _mailbox_with_message(is_trashed=True)
+    user, mailbox, correspondent = _mailbox_with_message(is_trashed=True)
 
     before = get_mailbox_storage_used(mailbox)  # primes the cache
     assert before > 0
@@ -98,7 +98,7 @@ def test_empty_trashbin_invalidates_cache(settings):
 def test_empty_trashbin_marks_entitlements_stale(settings):
     """The entitlements carry the usage too, so emptying marks them stale."""
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
-    user, mailbox, _contact = _mailbox_with_message(is_trashed=True)
+    user, mailbox, _correspondent = _mailbox_with_message(is_trashed=True)
 
     with patch("core.services.trashbin.invalidate_mailbox_entitlements") as invalidate:
         empty_trashbin(mailbox, "trashed", user)

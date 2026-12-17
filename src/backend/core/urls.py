@@ -5,6 +5,11 @@ from django.urls import include, path
 
 from rest_framework.routers import DefaultRouter
 
+from core.api.viewsets.address_book import (
+    AddressBookContactsView,
+    AddressBookGroupMembersView,
+    AddressBookSearchView,
+)
 from core.api.viewsets.blob import BlobViewSet
 from core.api.viewsets.calendar import (
     CalendarAddEventView,
@@ -14,7 +19,7 @@ from core.api.viewsets.calendar import (
 )
 from core.api.viewsets.channel import ChannelViewSet, UserChannelViewSet
 from core.api.viewsets.config import ConfigView
-from core.api.viewsets.contacts import ContactViewSet
+from core.api.viewsets.contacts import CorrespondentViewSet
 from core.api.viewsets.draft import DraftMessageView
 from core.api.viewsets.drive import DriveAPIView
 from core.api.viewsets.flag import ChangeFlagView
@@ -69,7 +74,7 @@ router.register("users/me/channels", UserChannelViewSet, basename="user-channels
 router.register("users", UserViewSet, basename="users")
 router.register("messages", MessageViewSet, basename="messages")
 router.register("blob", BlobViewSet, basename="blob")
-router.register("contacts", ContactViewSet, basename="contacts")
+router.register("contacts", CorrespondentViewSet, basename="contacts")
 router.register("threads", ThreadViewSet, basename="threads")
 router.register("labels", LabelViewSet, basename="labels")
 router.register("mailboxes", MailboxViewSet, basename="mailboxes")
@@ -269,6 +274,21 @@ urlpatterns = [
         f"api/{settings.API_VERSION}/flag/",
         ChangeFlagView.as_view(),
         name="change-flag",
+    ),
+    path(
+        f"api/{settings.API_VERSION}/address-book/search/",
+        AddressBookSearchView.as_view(),
+        name="address-book-search",
+    ),
+    path(
+        f"api/{settings.API_VERSION}/address-book/groups/<uuid:group_id>/members/",
+        AddressBookGroupMembersView.as_view(),
+        name="address-book-group-members",
+    ),
+    path(
+        f"api/{settings.API_VERSION}/address-book/contacts/",
+        AddressBookContactsView.as_view(),
+        name="address-book-contacts",
     ),
     path(
         f"api/{settings.API_VERSION}/draft/",

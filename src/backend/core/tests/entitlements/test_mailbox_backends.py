@@ -104,12 +104,12 @@ class TestLocalMailboxEntitlements:
         """storage_used aggregates message overhead across the mailbox threads."""
         overhead = 1024
         mailbox = factories.MailboxFactory()
-        contact = factories.ContactFactory(mailbox=mailbox)
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
         )
-        factories.MessageFactory(thread=thread, sender=contact)
+        factories.MessageFactory(thread=thread, sender=correspondent)
 
         backend = LocalEntitlementsBackend(mailbox_storage_limit=10_000)
         with override_settings(METRICS_STORAGE_USED_OVERHEAD_BY_MESSAGE=overhead):

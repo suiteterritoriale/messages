@@ -72,7 +72,7 @@ def _message(subject="Quarterly report", sender_name="Alice", sender_email=None)
     factories.ThreadAccessFactory(
         mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
     )
-    sender = factories.ContactFactory(
+    sender = factories.CorrespondentFactory(
         name=sender_name,
         email=sender_email or "alice@example.com",
         mailbox=mailbox,

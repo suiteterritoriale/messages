@@ -221,7 +221,7 @@ def index_message_task(self, message_id):
         # Get the message
         message = (
             models.Message.objects.select_related("thread", "sender")
-            .prefetch_related("recipients__contact")
+            .prefetch_related("recipients__correspondent")
             .get(id=message_id)
         )
 

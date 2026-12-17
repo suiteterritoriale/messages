@@ -16,7 +16,7 @@ from core.enums import (
 from core.factories import (
     AttachmentFactory,
     BlobFactory,
-    ContactFactory,
+    CorrespondentFactory,
     MailboxAccessFactory,
     MailboxFactory,
     MailDomainFactory,
@@ -1002,8 +1002,10 @@ class TestMailDomainStorageUsedMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
-        msg = MessageFactory(thread=thread, sender=contact, raw_mime=b"mime" * 100)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
+        msg = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"mime" * 100
+        )
 
         response = api_client.get(url, **correctly_configured_header)
         result = response.json()["results"][0]
@@ -1032,9 +1034,13 @@ class TestMailDomainStorageUsedMetrics:
         ThreadAccessFactory(
             mailbox=mailbox_b, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox_a)
-        msg1 = MessageFactory(thread=thread, sender=contact, raw_mime=b"msg1" * 100)
-        msg2 = MessageFactory(thread=thread, sender=contact, raw_mime=b"msg2" * 100)
+        correspondent = CorrespondentFactory(mailbox=mailbox_a)
+        msg1 = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"msg1" * 100
+        )
+        msg2 = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"msg2" * 100
+        )
 
         response = api_client.get(url, **correctly_configured_header)
         result = response.json()["results"][0]
@@ -1062,11 +1068,13 @@ class TestMailDomainStorageUsedMetrics:
         ThreadAccessFactory(
             mailbox=mailbox_b, thread=thread, role=ThreadAccessRoleChoices.VIEWER
         )
-        contact = ContactFactory(mailbox=mailbox_a)
-        message = MessageFactory(thread=thread, sender=contact, raw_mime=b"m" * 200)
+        correspondent = CorrespondentFactory(mailbox=mailbox_a)
+        message = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"m" * 200
+        )
         draft_blob = BlobFactory(mailbox=mailbox_a, content=b"draft body" * 50)
         MessageFactory(
-            thread=thread, sender=contact, is_draft=True, draft_blob=draft_blob
+            thread=thread, sender=correspondent, is_draft=True, draft_blob=draft_blob
         )
 
         response = api_client.get(url, **correctly_configured_header)
@@ -1099,16 +1107,20 @@ class TestMailDomainStorageUsedMetrics:
         ThreadAccessFactory(
             mailbox=mailbox_a, thread=thread_a, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact_a = ContactFactory(mailbox=mailbox_a)
-        msg_a = MessageFactory(thread=thread_a, sender=contact_a, raw_mime=b"a" * 200)
+        correspondent_a = CorrespondentFactory(mailbox=mailbox_a)
+        msg_a = MessageFactory(
+            thread=thread_a, sender=correspondent_a, raw_mime=b"a" * 200
+        )
 
         # mailbox_b's thread
         thread_b = ThreadFactory()
         ThreadAccessFactory(
             mailbox=mailbox_b, thread=thread_b, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact_b = ContactFactory(mailbox=mailbox_b)
-        msg_b = MessageFactory(thread=thread_b, sender=contact_b, raw_mime=b"b" * 300)
+        correspondent_b = CorrespondentFactory(mailbox=mailbox_b)
+        msg_b = MessageFactory(
+            thread=thread_b, sender=correspondent_b, raw_mime=b"b" * 300
+        )
 
         response = api_client.get(url, **correctly_configured_header)
         result = response.json()["results"][0]
@@ -1135,16 +1147,18 @@ class TestMailDomainStorageUsedMetrics:
         ThreadAccessFactory(
             mailbox=mailbox_a, thread=thread_a, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact_a = ContactFactory(mailbox=mailbox_a)
-        msg_a = MessageFactory(thread=thread_a, sender=contact_a, raw_mime=b"aa" * 100)
+        correspondent_a = CorrespondentFactory(mailbox=mailbox_a)
+        msg_a = MessageFactory(
+            thread=thread_a, sender=correspondent_a, raw_mime=b"aa" * 100
+        )
 
         thread_b = ThreadFactory()
         ThreadAccessFactory(
             mailbox=mailbox_b, thread=thread_b, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact_b = ContactFactory(mailbox=mailbox_b)
-        MessageFactory(thread=thread_b, sender=contact_b)
-        MessageFactory(thread=thread_b, sender=contact_b)
+        correspondent_b = CorrespondentFactory(mailbox=mailbox_b)
+        MessageFactory(thread=thread_b, sender=correspondent_b)
+        MessageFactory(thread=thread_b, sender=correspondent_b)
 
         response = api_client.get(url, **correctly_configured_header)
         results = response.json()["results"]
@@ -1169,16 +1183,18 @@ class TestMailDomainStorageUsedMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
 
         # Message with MIME blob
-        msg = MessageFactory(thread=thread, sender=contact, raw_mime=b"mime" * 100)
+        msg = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"mime" * 100
+        )
 
         # Draft with draft_blob
         draft_blob = BlobFactory(mailbox=mailbox, content=b"draft" * 50)
         draft = MessageFactory(
             thread=thread,
-            sender=contact,
+            sender=correspondent,
             is_draft=True,
             draft_blob=draft_blob,
         )
@@ -1212,8 +1228,10 @@ class TestMailDomainStorageUsedMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
-        msg = MessageFactory(thread=thread, sender=contact, raw_mime=b"mime" * 100)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
+        msg = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"mime" * 100
+        )
 
         # Domain-level signature template
         sig = MessageTemplateFactory(
@@ -1253,16 +1271,16 @@ class TestMailDomainStorageUsedMetrics:
         ThreadAccessFactory(
             mailbox=mailbox1, thread=thread1, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact1 = ContactFactory(mailbox=mailbox1)
-        MessageFactory(thread=thread1, sender=contact1)
+        correspondent1 = CorrespondentFactory(mailbox=mailbox1)
+        MessageFactory(thread=thread1, sender=correspondent1)
 
         thread2 = ThreadFactory()
         ThreadAccessFactory(
             mailbox=mailbox2, thread=thread2, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact2 = ContactFactory(mailbox=mailbox2)
-        MessageFactory(thread=thread2, sender=contact2)
-        MessageFactory(thread=thread2, sender=contact2)
+        correspondent2 = CorrespondentFactory(mailbox=mailbox2)
+        MessageFactory(thread=thread2, sender=correspondent2)
+        MessageFactory(thread=thread2, sender=correspondent2)
 
         response = api_client.get(
             url_with_siret_query_param, **correctly_configured_header
@@ -1292,11 +1310,15 @@ class TestMailDomainStorageUsedMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
 
         same_content = b"x" * 500
-        msg1 = MessageFactory(thread=thread, sender=contact, raw_mime=same_content)
-        msg2 = MessageFactory(thread=thread, sender=contact, raw_mime=same_content)
+        msg1 = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=same_content
+        )
+        msg2 = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=same_content
+        )
 
         assert msg1.blob.size_compressed == msg2.blob.size_compressed
         assert msg1.blob.pk == msg2.blob.pk  # one Blob row, two Messages FK it
@@ -1351,8 +1373,10 @@ class TestMailDomainUsersMetricsPagination:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
-        return MessageFactory(thread=thread, sender=contact, raw_mime=b"mime" * 100)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
+        return MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"mime" * 100
+        )
 
     @pytest.mark.django_db
     def test_pages_cover_all_groups_once(

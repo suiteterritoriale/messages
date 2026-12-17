@@ -13,7 +13,7 @@ from rest_framework import status
 
 from core import enums
 from core.factories import (
-    ContactFactory,
+    CorrespondentFactory,
     LabelFactory,
     MailboxAccessFactory,
     MailboxFactory,
@@ -36,13 +36,13 @@ def _get_split_url(thread_id):
 def _create_thread_with_messages(mailbox, count=3, **thread_kwargs):
     """Helper to create a thread with ordered messages."""
     thread = ThreadFactory(**thread_kwargs)
-    contact = ContactFactory(mailbox=mailbox)
+    correspondent = CorrespondentFactory(mailbox=mailbox)
     now = timezone.now()
     messages = []
     for i in range(count):
         msg = MessageFactory(
             thread=thread,
-            sender=contact,
+            sender=correspondent,
             created_at=now + timedelta(minutes=i),
         )
         messages.append(msg)
@@ -209,12 +209,12 @@ def test_split_thread_at_draft_message(api_client):
 
     mailbox = MailboxFactory()
     thread = ThreadFactory()
-    contact = ContactFactory(mailbox=mailbox)
+    correspondent = CorrespondentFactory(mailbox=mailbox)
     now = timezone.now()
-    MessageFactory(thread=thread, sender=contact, created_at=now)
+    MessageFactory(thread=thread, sender=correspondent, created_at=now)
     draft_msg = MessageFactory(
         thread=thread,
-        sender=contact,
+        sender=correspondent,
         created_at=now + timedelta(minutes=1),
         is_draft=True,
     )
@@ -441,19 +441,19 @@ def test_split_thread_parent_references_fixed(api_client):
 
     mailbox = MailboxFactory()
     thread = ThreadFactory()
-    contact = ContactFactory(mailbox=mailbox)
+    correspondent = CorrespondentFactory(mailbox=mailbox)
     now = timezone.now()
 
-    msg1 = MessageFactory(thread=thread, sender=contact, created_at=now)
+    msg1 = MessageFactory(thread=thread, sender=correspondent, created_at=now)
     msg2 = MessageFactory(
         thread=thread,
-        sender=contact,
+        sender=correspondent,
         created_at=now + timedelta(minutes=1),
         parent=msg1,
     )
     msg3 = MessageFactory(
         thread=thread,
-        sender=contact,
+        sender=correspondent,
         created_at=now + timedelta(minutes=2),
         parent=msg2,
     )
@@ -480,13 +480,13 @@ def test_split_thread_stats_snippet_updated(api_client):
     api_client.force_authenticate(user=user)
 
     mailbox = MailboxFactory()
-    contact = ContactFactory(mailbox=mailbox)
+    correspondent = CorrespondentFactory(mailbox=mailbox)
     thread = ThreadFactory()
     now = timezone.now()
     messages = [
         MessageFactory(
             thread=thread,
-            sender=contact,
+            sender=correspondent,
             created_at=now + timedelta(minutes=i),
             raw_mime=(
                 b"From: a@example.com\r\nSubject: t\r\n\r\nBody " + str(i + 1).encode()
@@ -544,13 +544,15 @@ def test_split_thread_subject_inherited(api_client):
 
     mailbox = MailboxFactory()
     thread = ThreadFactory(subject="Original Subject")
-    contact = ContactFactory(mailbox=mailbox)
+    correspondent = CorrespondentFactory(mailbox=mailbox)
     now = timezone.now()
 
-    MessageFactory(thread=thread, sender=contact, created_at=now, subject="First msg")
+    MessageFactory(
+        thread=thread, sender=correspondent, created_at=now, subject="First msg"
+    )
     msg2 = MessageFactory(
         thread=thread,
-        sender=contact,
+        sender=correspondent,
         created_at=now + timedelta(minutes=1),
         subject="Second msg subject",
     )
@@ -571,13 +573,15 @@ def test_split_thread_subject_fallback_to_original(api_client):
 
     mailbox = MailboxFactory()
     thread = ThreadFactory(subject="Original Subject")
-    contact = ContactFactory(mailbox=mailbox)
+    correspondent = CorrespondentFactory(mailbox=mailbox)
     now = timezone.now()
 
-    MessageFactory(thread=thread, sender=contact, created_at=now, subject="First msg")
+    MessageFactory(
+        thread=thread, sender=correspondent, created_at=now, subject="First msg"
+    )
     msg2 = MessageFactory(
         thread=thread,
-        sender=contact,
+        sender=correspondent,
         created_at=now + timedelta(minutes=1),
         subject=None,
     )

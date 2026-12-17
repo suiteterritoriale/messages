@@ -182,14 +182,14 @@ class Command(BaseCommand):
             },
         )
 
-        # Create or get contact
-        contact, _ = models.Contact.objects.get_or_create(
+        # Create or get correspondent
+        correspondent, _ = models.Correspondent.objects.get_or_create(
             email=email,
             mailbox=mailbox,
             defaults={"name": full_name},
         )
-        if not mailbox.contact:
-            mailbox.contact = contact
+        if not mailbox.own_correspondent:
+            mailbox.own_correspondent = correspondent
             mailbox.save()
 
         # Give the user admin access to their own mailbox
@@ -240,14 +240,14 @@ class Command(BaseCommand):
             },
         )
 
-        # Create or get contact for the shared mailbox
-        contact, _ = models.Contact.objects.get_or_create(
+        # Create or get correspondent for the shared mailbox
+        correspondent, _ = models.Correspondent.objects.get_or_create(
             email=email,
             mailbox=mailbox,
             defaults={"name": mailbox_name},
         )
-        if not mailbox.contact:
-            mailbox.contact = contact
+        if not mailbox.own_correspondent:
+            mailbox.own_correspondent = correspondent
             mailbox.save()
 
         return mailbox
@@ -279,8 +279,8 @@ class Command(BaseCommand):
             )
             return
 
-        # Create the sender contact
-        sender_contact, _ = models.Contact.objects.get_or_create(
+        # Create the sender correspondent
+        sender_correspondent, _ = models.Correspondent.objects.get_or_create(
             email=str(mailbox),
             mailbox=mailbox,
             defaults={"name": f"User E2E {browser}"},
@@ -308,7 +308,7 @@ class Command(BaseCommand):
         self.stdout.write("  Creating thread with delivery failure...")
         self._create_thread_with_message(
             mailbox=mailbox,
-            sender_contact=sender_contact,
+            sender_correspondent=sender_correspondent,
             subject="Test message with delivery failure",
             recipients=[
                 (
@@ -339,7 +339,7 @@ class Command(BaseCommand):
         self.stdout.write("  Creating thread with pending delivery...")
         self._create_thread_with_message(
             mailbox=mailbox,
-            sender_contact=sender_contact,
+            sender_correspondent=sender_correspondent,
             subject="Test message with pending delivery",
             recipients=[
                 (
@@ -411,7 +411,7 @@ class Command(BaseCommand):
             )
 
         for subject in inbox_subjects:
-            sender_contact, _ = models.Contact.objects.get_or_create(
+            sender_correspondent, _ = models.Correspondent.objects.get_or_create(
                 email=f"external.{browser}@external.invalid",
                 mailbox=mailbox,
                 defaults={"name": f"External Sender {browser}"},
@@ -425,7 +425,7 @@ class Command(BaseCommand):
             )
             models.Message.objects.create(
                 thread=thread,
-                sender=sender_contact,
+                sender=sender_correspondent,
                 subject=subject,
                 is_sender=False,
                 is_draft=False,
@@ -456,7 +456,7 @@ class Command(BaseCommand):
 
     def _create_partially_flagged_thread(self, mailbox, browser, subject, **flags):
         """Create a thread with a live message and one carrying ``flags``."""
-        sender_contact, _ = models.Contact.objects.get_or_create(
+        sender_correspondent, _ = models.Correspondent.objects.get_or_create(
             email=f"external.{browser}@external.invalid",
             mailbox=mailbox,
             defaults={"name": f"External Sender {browser}"},
@@ -470,7 +470,7 @@ class Command(BaseCommand):
         for message_flags in ({}, flags):
             models.Message.objects.create(
                 thread=thread,
-                sender=sender_contact,
+                sender=sender_correspondent,
                 subject=subject,
                 is_sender=False,
                 is_draft=False,
@@ -501,13 +501,15 @@ class Command(BaseCommand):
         # (the test is the one that reports it as spam).
         deliver_inbound_message(recipient, parse_email(raw), raw, is_import=True)
 
-    def _create_thread_with_message(self, mailbox, sender_contact, subject, recipients):
+    def _create_thread_with_message(
+        self, mailbox, sender_correspondent, subject, recipients
+    ):
         """
         Create a thread with a message and recipients.
 
         Args:
             mailbox: The mailbox that owns the thread
-            sender_contact: The sender contact
+            sender_correspondent: The sender correspondent
             subject: The thread/message subject
             recipients: List of tuples (email, name, status, message, extra_fields)
 
@@ -524,7 +526,7 @@ class Command(BaseCommand):
 
         message = models.Message.objects.create(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             subject=subject,
             is_sender=True,
             is_draft=False,
@@ -532,14 +534,14 @@ class Command(BaseCommand):
         )
 
         for email, name, status, delivery_message, extra_fields in recipients:
-            contact, _ = models.Contact.objects.get_or_create(
+            correspondent, _ = models.Correspondent.objects.get_or_create(
                 email=email,
                 mailbox=mailbox,
                 defaults={"name": name},
             )
             recipient_data = {
                 "message": message,
-                "contact": contact,
+                "correspondent": correspondent,
                 "delivery_status": status,
                 "delivery_message": delivery_message,
                 **extra_fields,
@@ -583,14 +585,14 @@ class Command(BaseCommand):
         )
 
         # Create an external sender message so the thread appears in inbox
-        sender_contact, _ = models.Contact.objects.get_or_create(
+        sender_correspondent, _ = models.Correspondent.objects.get_or_create(
             email="external@external.invalid",
             mailbox=shared_mailbox,
             defaults={"name": "External Sender"},
         )
         models.Message.objects.create(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             subject=subject,
             is_sender=False,
             is_draft=False,

@@ -577,6 +577,7 @@ without redeploying the frontend (the flag is pulled from
 | `MAX_OUTGOING_BODY_SIZE` | `5242880` | Maximum size in bytes for outgoing email body (text + HTML) (5MB) | Optional |
 | `MAX_TEMPLATE_IMAGE_SIZE` | `2097152` | Maximum size in bytes for images embedded in templates and signatures (2MB) | Optional |
 | `MAX_RECIPIENTS_PER_MESSAGE` | `500` | Maximum number of recipients per message (to + cc + bcc) | Optional |
+| `VISIBLE_RECIPIENTS_WARNING_THRESHOLD` | `50` | Past this many addresses in To and Cc, which every recipient sees, the composer suggests moving them to Bcc. Nothing is moved without the user. Set to `0` to never warn. | Optional |
 | `MAX_THREAD_EVENT_EDIT_DELAY` | `3600` | Time window in seconds during which a ThreadEvent (internal comment) can still be edited or deleted after creation. Set to `0` to disable the restriction. | Optional |
 | `MESSAGES_ALLOW_INTERNAL_DELIVERY` | `True` | Deliver mailbox-to-mailbox mail through the internal inbound pipeline (fast path). Set `False` to force same-instance mail out through the external MTA so it passes the same scanning/archiving as outbound. | Optional |
 | `MESSAGES_MAILBOX_LOCALPART_DENYLIST_PERSONAL` | `[]` | Local parts rejected for personal mailboxes (case-insensitive exact match). | Optional |
@@ -701,6 +702,27 @@ Files saved to Drive go through Drive's upload screening
 `FILE_MIMETYPE_ALLOWED`…) and storage quota: an attachment Drive refuses
 (e.g. `.html` or extension-less files with the default allowlist) cannot
 be saved there.
+
+#### Contacts
+
+Recipient suggestions from the address book of the user (people and groups),
+and an "Add to contacts" button on addresses. See [contacts.md](contacts.md).
+
+| Variable | Default | Description | Required |
+|----------|---------|-------------|----------|
+| `CONTACTS_BASE_URL` | None | Base URL of the Contacts instance. The integration is off while unset, or without `OIDC_STORE_ACCESS_TOKEN` (and `OIDC_STORE_REFRESH_TOKEN` past the first token): Messages calls Contacts with the access token of the user's session. | Optional |
+| `CONTACTS_CHANNEL_ID` | None | Id of the Contacts channel that reports who users write to (scope `interactions:write`). Without a channel, nothing is reported. | Optional |
+| `CONTACTS_CHANNEL_API_KEY` | None | API key of the Contacts channel. Supports `_FILE`. | Optional |
+| `CONTACTS_FRONTEND_URL` | None | URL of the Contacts app, where the user opens the full card of a contact (`<url>/contacts/<id>`). Without it, no link to Contacts is shown. Can differ from `CONTACTS_BASE_URL`, which the backend calls. | Optional |
+| `CONTACTS_TIMEOUT` | `2.0` | Timeout in seconds of a call to Contacts. The recipient field waits for it while the user types. | Optional |
+| `CONTACTS_UNAVAILABLE_COOLDOWN` | `30` | Seconds during which Contacts is no longer called once it keeps failing (timeouts, errors). The mailbox's own suggestions still show. | Optional |
+
+The integration needs on the Contacts instance:
+
+| Contacts variable | Value | Why |
+|-------------------|-------|-----|
+| `OIDC_RS_ALLOWED_AUDIENCES` | Must include the OIDC client id of Messages | Contacts rejects tokens issued to other audiences. |
+| `OIDC_RS_CREATE_USER` | `True` | Without it, a user who never opened Contacts gets only the mailbox's suggestions, and their reports are dropped. |
 
 ### Identity Provider (Keycloak)
 

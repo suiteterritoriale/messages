@@ -12,7 +12,7 @@ from rest_framework.test import APIClient
 
 from core import enums, models
 from core.factories import (
-    ContactFactory,
+    CorrespondentFactory,
     MailboxAccessFactory,
     MailboxFactory,
     MessageFactory,
@@ -115,10 +115,10 @@ def fixture_create_test_thread(test_mailbox, wait_for_indexing):
         subject="Test Subject", content="Test content for search", mailbox=None
     ):
         """Create a thread with a message containing the given subject and content."""
-        contact1 = ContactFactory(
+        correspondent1 = CorrespondentFactory(
             name="John Doe", email="john@example.com", mailbox=mailbox or test_mailbox
         )
-        contact2 = ContactFactory(
+        correspondent2 = CorrespondentFactory(
             name="Jane Smith", email="jane@example.com", mailbox=mailbox or test_mailbox
         )
 
@@ -128,10 +128,10 @@ def fixture_create_test_thread(test_mailbox, wait_for_indexing):
         message = MessageFactory(
             thread=thread,
             subject=subject,
-            sender=contact1,
+            sender=correspondent1,
             raw_mime=(
-                f"From: {contact1.email}\r\n"
-                f"To: {contact2.email}\r\n"
+                f"From: {correspondent1.email}\r\n"
+                f"To: {correspondent2.email}\r\n"
                 f"Subject: {subject}\r\n"
                 f"Content-Type: text/plain\r\n\r\n"
                 f"{content}"
@@ -139,7 +139,9 @@ def fixture_create_test_thread(test_mailbox, wait_for_indexing):
         )
 
         MessageRecipientFactory(
-            message=message, contact=contact2, type=enums.MessageRecipientTypeChoices.TO
+            message=message,
+            correspondent=correspondent2,
+            type=enums.MessageRecipientTypeChoices.TO,
         )
 
         # Recompute denormalized thread stats the way production does after a
@@ -303,16 +305,16 @@ class TestSearchE2E:
             subject="Delete Probe", content="Keep me"
         )
 
-        contact = ContactFactory(
+        correspondent = CorrespondentFactory(
             name="Carol", email="carol@example.com", mailbox=test_mailbox
         )
         deleted_message = MessageFactory(
             thread=thread,
             subject="Doomed",
-            sender=contact,
+            sender=correspondent,
             raw_mime=(
-                f"From: {contact.email}\r\n"
-                f"To: {contact.email}\r\n"
+                f"From: {correspondent.email}\r\n"
+                f"To: {correspondent.email}\r\n"
                 f"Subject: Doomed\r\n"
                 f"Content-Type: text/plain\r\n\r\n"
                 f"This message will be deleted"
@@ -320,7 +322,7 @@ class TestSearchE2E:
         )
         MessageRecipientFactory(
             message=deleted_message,
-            contact=contact,
+            correspondent=correspondent,
             type=enums.MessageRecipientTypeChoices.TO,
         )
         # Keep the thread's denormalized stats consistent with its messages,
@@ -376,16 +378,16 @@ class TestSearchE2E:
             subject="Cascade Probe", content="First message"
         )
 
-        contact = ContactFactory(
+        correspondent = CorrespondentFactory(
             name="Dave", email="dave@example.com", mailbox=test_mailbox
         )
         second_message = MessageFactory(
             thread=thread,
             subject="Cascade Probe",
-            sender=contact,
+            sender=correspondent,
             raw_mime=(
-                f"From: {contact.email}\r\n"
-                f"To: {contact.email}\r\n"
+                f"From: {correspondent.email}\r\n"
+                f"To: {correspondent.email}\r\n"
                 f"Subject: Cascade Probe\r\n"
                 f"Content-Type: text/plain\r\n\r\n"
                 f"Second message"
@@ -393,7 +395,7 @@ class TestSearchE2E:
         )
         MessageRecipientFactory(
             message=second_message,
-            contact=contact,
+            correspondent=correspondent,
             type=enums.MessageRecipientTypeChoices.TO,
         )
         # Keep the thread's denormalized stats consistent with its messages,

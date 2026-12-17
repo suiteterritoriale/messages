@@ -250,14 +250,14 @@ class TestAdminMailDomainImportsFilters:
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert "status" in response.data
 
-    def test_search_matches_the_local_part_or_the_contact_name(
+    def test_search_matches_the_local_part_or_the_correspondent_name(
         self, api_client, domain
     ):
         by_address = _make_import(
             factories.MailboxFactory(domain=domain, local_part="compta")
         )
         named = factories.MailboxFactory(domain=domain, local_part="j.martin")
-        named.contact = factories.ContactFactory(
+        named.own_correspondent = factories.CorrespondentFactory(
             mailbox=named, email=str(named), name="Jeanne Comptable"
         )
         named.save()
@@ -430,7 +430,7 @@ class TestAdminMailDomainImportsSerialization:
         assert response.data["results"][0]["created_by"] is None
 
     def test_query_count_does_not_grow_with_the_rows(self, api_client, domain):
-        """Mailbox, domain, contact and launcher come with the runs."""
+        """Mailbox, domain, correspondent and launcher come with the runs."""
         _make_import(factories.MailboxFactory(domain=domain), factories.UserFactory())
         with CaptureQueriesContext(connection) as one_row:
             api_client.get(_list_url(domain))

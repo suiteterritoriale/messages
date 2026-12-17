@@ -189,11 +189,11 @@ def sync_mailbox_to_keycloak_user(mailbox):
             else:
                 user_attributes[key] = [str(value)]
 
-        # Get contact name if available
+        # Get correspondent name if available
         first_name = ""
         last_name = ""
-        if mailbox.contact and mailbox.contact.name:
-            name_parts = mailbox.contact.name.split(" ", 1)
+        if mailbox.own_correspondent and mailbox.own_correspondent.name:
+            name_parts = mailbox.own_correspondent.name.split(" ", 1)
             first_name = name_parts[0]
             if len(name_parts) > 1:
                 last_name = name_parts[1]

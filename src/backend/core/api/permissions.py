@@ -284,13 +284,13 @@ def _user_can_edit_mailbox(user, mailbox_id):
     ).exists()
 
 
-class IsAllowedToChangeContactSuggestion(IsAuthenticated):
-    """Permission to hide a contact from the recipient suggestions of a
+class IsAllowedToChangeCorrespondentSuggestion(IsAuthenticated):
+    """Permission to hide a correspondent from the recipient suggestions of a
     mailbox, or to show it again: an editor role or above on that mailbox.
 
     The mailbox is the one given by ``mailbox_id``, else the one owning the
-    contact: unlike ``HasWriteAccessToMailbox``, it may only be known from
-    the contact. Hiding stands for every user of the mailbox.
+    correspondent: unlike ``HasWriteAccessToMailbox``, it may only be known from
+    the correspondent. Hiding stands for every user of the mailbox.
     """
 
     def has_object_permission(self, request, view, obj):

@@ -43,17 +43,19 @@ def render_url(mailbox_id, template_id):
 
 def _create_draft_with_recipient(mailbox, recipient_name):
     """Create a draft owned by the mailbox with a single TO recipient."""
-    sender_contact = factories.ContactFactory(
+    sender_correspondent = factories.CorrespondentFactory(
         name="Sender", email="sender@example.com", mailbox=mailbox
     )
     draft = factories.MessageFactory(
-        sender=sender_contact, thread=factories.ThreadFactory(), is_draft=True
+        sender=sender_correspondent, thread=factories.ThreadFactory(), is_draft=True
     )
-    recipient = factories.ContactFactory(
+    recipient = factories.CorrespondentFactory(
         name=recipient_name, email="recipient@example.com", mailbox=mailbox
     )
     factories.MessageRecipientFactory(
-        message=draft, contact=recipient, type=enums.MessageRecipientTypeChoices.TO
+        message=draft,
+        correspondent=recipient,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
     return draft
 

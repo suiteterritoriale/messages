@@ -116,15 +116,15 @@ class MailboxViewSet(
             id=self.get_object().id
         )
 
-        # Add filters for local part and contact name if provided
+        # Add filters for local part and correspondent name if provided
         if query := request.query_params.get("q", ""):
             queryset = queryset.filter(
                 Q(local_part__unaccent__icontains=query)
-                | Q(contact__name__unaccent__icontains=query)
+                | Q(own_correspondent__name__unaccent__icontains=query)
             )  # exclude context mailbox
 
-        # Order by contact name if available, otherwise by email
-        queryset = queryset.order_by("contact__name", "local_part", "domain")
+        # Order by correspondent name if available, otherwise by email
+        queryset = queryset.order_by("own_correspondent__name", "local_part", "domain")
 
         serializer = serializers.MailboxLightSerializer(queryset, many=True)
         return Response(serializer.data)

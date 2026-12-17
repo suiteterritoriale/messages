@@ -1814,16 +1814,16 @@ class TestInternalDeliveryWebhooks:
             thread=thread,
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
-        sender_contact = factories.ContactFactory(mailbox=sender_mailbox)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=sender_mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="Internal hello",
         )
         raw_mime = (
-            f"From: {sender_contact.email}\r\n"
+            f"From: {sender_correspondent.email}\r\n"
             f"To: {recipient_email}\r\n"
             "Subject: Internal hello\r\n"
             "Message-ID: <internal-1@example.com>\r\n\r\nbody"
@@ -1834,12 +1834,12 @@ class TestInternalDeliveryWebhooks:
             content_type="message/rfc822",
         )
         message.save()
-        recipient_contact = factories.ContactFactory(
+        recipient_correspondent = factories.CorrespondentFactory(
             mailbox=sender_mailbox, email=recipient_email
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=recipient_contact,
+            correspondent=recipient_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
         return message

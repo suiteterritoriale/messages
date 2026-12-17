@@ -12,11 +12,13 @@ pytestmark = pytest.mark.django_db
 class TestResolveplaceholderValues:
     """Tests for MessageTemplate.resolve_placeholder_values()."""
 
-    def test_resolve_placeholder_name_from_mailbox_contact(self):
-        """When a mailbox has a contact, the name should come from the contact."""
+    def test_resolve_placeholder_name_from_mailbox_correspondent(self):
+        """When a mailbox has a correspondent, the name should come from the correspondent."""
         mailbox = factories.MailboxFactory()
-        contact = factories.ContactFactory(name="Mairie de Brigny", mailbox=mailbox)
-        mailbox.contact = contact
+        correspondent = factories.CorrespondentFactory(
+            name="Mairie de Brigny", mailbox=mailbox
+        )
+        mailbox.own_correspondent = correspondent
         mailbox.save()
 
         user = factories.UserFactory(full_name="John Doe")
@@ -27,7 +29,7 @@ class TestResolveplaceholderValues:
         assert result["name"] == "Mairie de Brigny"
 
     def test_resolve_placeholder_name_fallback_to_user_full_name(self):
-        """When mailbox has no contact, the name should fallback to user's full_name."""
+        """When mailbox has no correspondent, the name should fallback to user's full_name."""
         mailbox = factories.MailboxFactory()
         user = factories.UserFactory(full_name="John Doe")
 
@@ -44,8 +46,10 @@ class TestResolveplaceholderValues:
     def test_resolve_placeholder_user_name_from_user(self):
         """user_name resolves to the user's full_name, independent of the mailbox."""
         mailbox = factories.MailboxFactory()
-        contact = factories.ContactFactory(name="Mairie de Brigny", mailbox=mailbox)
-        mailbox.contact = contact
+        correspondent = factories.CorrespondentFactory(
+            name="Mairie de Brigny", mailbox=mailbox
+        )
+        mailbox.own_correspondent = correspondent
         mailbox.save()
         user = factories.UserFactory(full_name="John Doe")
 
@@ -94,22 +98,24 @@ class TestResolveplaceholderValues:
         """recipient_name should be resolved from TO recipients of the message."""
         mailbox = factories.MailboxFactory()
         message = factories.MessageFactory(
-            sender=factories.ContactFactory(mailbox=mailbox)
+            sender=factories.CorrespondentFactory(mailbox=mailbox)
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=factories.ContactFactory(name="Alice", mailbox=mailbox),
+            correspondent=factories.CorrespondentFactory(name="Alice", mailbox=mailbox),
             type=models.MessageRecipientTypeChoices.TO,
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=factories.ContactFactory(name="Bob", mailbox=mailbox),
+            correspondent=factories.CorrespondentFactory(name="Bob", mailbox=mailbox),
             type=models.MessageRecipientTypeChoices.TO,
         )
         # CC recipients should be excluded
         factories.MessageRecipientFactory(
             message=message,
-            contact=factories.ContactFactory(name="Charlie", mailbox=mailbox),
+            correspondent=factories.CorrespondentFactory(
+                name="Charlie", mailbox=mailbox
+            ),
             type=models.MessageRecipientTypeChoices.CC,
         )
 
@@ -177,11 +183,13 @@ class TestRenderTemplate:
 
         assert result["text_body"] == "<b>Alice & Co.</b>"
 
-    def test_render_template_with_mailbox_contact_name(self):
-        """When mailbox has a contact, the contact name should be used."""
+    def test_render_template_with_mailbox_correspondent_name(self):
+        """When mailbox has a correspondent, the correspondent name should be used."""
         mailbox = factories.MailboxFactory()
-        contact = factories.ContactFactory(name="Mairie de Brigny", mailbox=mailbox)
-        mailbox.contact = contact
+        correspondent = factories.CorrespondentFactory(
+            name="Mairie de Brigny", mailbox=mailbox
+        )
+        mailbox.own_correspondent = correspondent
         mailbox.save()
         user = factories.UserFactory(full_name="John Doe")
         template = factories.MessageTemplateFactory(
@@ -200,11 +208,13 @@ class TestRenderTemplate:
         mailbox = factories.MailboxFactory()
         user = factories.UserFactory(full_name="John Doe")
         message = factories.MessageFactory(
-            sender=factories.ContactFactory(mailbox=mailbox)
+            sender=factories.CorrespondentFactory(mailbox=mailbox)
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=factories.ContactFactory(name="Jane Smith", mailbox=mailbox),
+            correspondent=factories.CorrespondentFactory(
+                name="Jane Smith", mailbox=mailbox
+            ),
             type=models.MessageRecipientTypeChoices.TO,
         )
         template = factories.MessageTemplateFactory(

@@ -207,7 +207,7 @@ export function useContactsList<
 }
 
 /**
- * ViewSet for Contact model.
+ * ViewSet for Correspondent model.
  */
 export type contactsRetrieveResponse200 = {
   data: Contact;
@@ -386,7 +386,7 @@ export function useContactsRetrieve<
 /**
  * Hide a contact from the recipient suggestions of a mailbox, or show it
 again. Requires an editor role or above on that mailbox (see
-``IsAllowedToChangeContactSuggestion``).
+``IsAllowedToChangeCorrespondentSuggestion``).
 
 The mailbox is the one owning the contact, or the one given by
 ``mailbox_id``, which also lists the addresses of its domain. These are

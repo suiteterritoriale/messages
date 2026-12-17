@@ -18,7 +18,7 @@ from core.mda.addresses import (
     split_address,
 )
 from core.models import (
-    Contact,
+    Correspondent,
     DuplicateEmailError,
     Mailbox,
     MailboxAccess,
@@ -253,16 +253,16 @@ class OIDCAuthenticationBackend(LaSuiteOIDCAuthenticationBackend):
             mailbox_access.role = MailboxRoleChoices.ADMIN
             mailbox_access.save()
 
-        # The mailbox's own contact is an address we own, so it carries the
+        # The mailbox's own correspondent is an address we own, so it carries the
         # folded form rather than whatever casing the IdP happened to send.
         email = str(mailbox)
-        contact, _ = Contact.objects.get_or_create(
+        correspondent, _ = Correspondent.objects.get_or_create(
             email=email,
             mailbox=mailbox,
             defaults={"name": user.full_name or local_part},
         )
-        mailbox.contact = contact
+        mailbox.own_correspondent = correspondent
         mailbox.save()
-        # if not created and contact.mailbox != mailbox:
-        #     contact.mailbox = mailbox
-        #     contact.save()
+        # if not created and correspondent.mailbox != mailbox:
+        #     correspondent.mailbox = mailbox
+        #     correspondent.save()

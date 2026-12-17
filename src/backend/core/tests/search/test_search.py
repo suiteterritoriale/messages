@@ -422,7 +422,7 @@ class TestSearchIndexBuildMessageDoc:
         """Test that pre-fetched recipients are used without extra queries."""
         thread = ThreadFactory()
         message = MessageFactory(thread=thread)
-        recipients = list(message.recipients.select_related("contact").all())
+        recipients = list(message.recipients.select_related("correspondent").all())
 
         doc = _build_message_doc(message, ["mb-1"], recipients=recipients)
 

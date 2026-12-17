@@ -407,12 +407,12 @@ class TestDeliverInboundMessage:
     def test_basic_delivery_new_thread(
         self, mock_find_thread, target_mailbox, sample_parsed_email, raw_email_data
     ):
-        """Test successful delivery creating a new thread and contacts."""
+        """Test successful delivery creating a new thread and correspondents."""
         mock_find_thread.return_value = None  # Simulate no existing thread found
         recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
 
         assert models.Thread.objects.count() == 0
-        assert models.Contact.objects.count() == 0
+        assert models.Correspondent.objects.count() == 0
         assert models.Message.objects.count() == 0
 
         success = deliver_inbound_message(
@@ -424,8 +424,8 @@ class TestDeliverInboundMessage:
 
         assert models.Thread.objects.count() == 1
         assert models.Message.objects.count() == 1
-        # Sender + Recipient contacts created associated with the target mailbox
-        assert models.Contact.objects.count() == 2
+        # Sender + Recipient correspondents created associated with the target mailbox
+        assert models.Correspondent.objects.count() == 2
 
         thread = models.Thread.objects.first()
         access = thread.accesses.first()
@@ -448,9 +448,9 @@ class TestDeliverInboundMessage:
         assert message.recipients.count() == 1
         msg_recipient = message.recipients.first()
         assert msg_recipient.type == models.MessageRecipientTypeChoices.TO
-        assert msg_recipient.contact.email == "recipient@deliver.test"
-        assert msg_recipient.contact.name == "Recipient Name"
-        assert msg_recipient.contact.mailbox == target_mailbox
+        assert msg_recipient.correspondent.email == "recipient@deliver.test"
+        assert msg_recipient.correspondent.name == "Recipient Name"
+        assert msg_recipient.correspondent.mailbox == target_mailbox
 
     def test_divergent_envelope_rcpt_recorded_in_postmark(self, target_mailbox):
         """Regression: the divergence check must see the *envelope* RCPT TO,
@@ -598,22 +598,22 @@ class TestDeliverInboundMessage:
         ).exists()
         assert models.Message.objects.count() == 0
 
-    def test_contact_creation(
+    def test_correspondent_creation(
         self, target_mailbox, sample_parsed_email, raw_email_data
     ):
-        """Test that sender and recipient contacts are created correctly."""
+        """Test that sender and recipient correspondents are created correctly."""
         recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
         sample_parsed_email["to"] = [{"name": "Test Recip", "email": recipient_addr}]
         sample_parsed_email["cc"] = [{"name": "CC Contact", "email": "cc@example.com"}]
         sender_email = sample_parsed_email["from"][0]["email"]
 
-        assert not models.Contact.objects.filter(
+        assert not models.Correspondent.objects.filter(
             email=sender_email, mailbox=target_mailbox
         ).exists()
-        assert not models.Contact.objects.filter(
+        assert not models.Correspondent.objects.filter(
             email=recipient_addr, mailbox=target_mailbox
         ).exists()
-        assert not models.Contact.objects.filter(
+        assert not models.Correspondent.objects.filter(
             email="cc@example.com", mailbox=target_mailbox
         ).exists()
 
@@ -622,13 +622,13 @@ class TestDeliverInboundMessage:
         )
 
         assert success is True
-        assert models.Contact.objects.filter(
+        assert models.Correspondent.objects.filter(
             email=sender_email, mailbox=target_mailbox
         ).exists()
-        assert models.Contact.objects.filter(
+        assert models.Correspondent.objects.filter(
             email=recipient_addr, mailbox=target_mailbox
         ).exists()
-        assert models.Contact.objects.filter(
+        assert models.Correspondent.objects.filter(
             email="cc@example.com", mailbox=target_mailbox
         ).exists()
         assert models.MessageRecipient.objects.count() == 2  # TO and CC
@@ -652,7 +652,7 @@ class TestDeliverInboundMessage:
         fallback_sender_email = f"invalid-sender@{target_mailbox.domain.name}"
         assert message.sender.email == fallback_sender_email
         assert message.sender.name == "Invalid Sender Address"
-        assert models.Contact.objects.filter(
+        assert models.Correspondent.objects.filter(
             email=fallback_sender_email, mailbox=target_mailbox
         ).exists()
 
@@ -671,7 +671,7 @@ class TestDeliverInboundMessage:
         fallback_sender_email = f"unknown-sender@{target_mailbox.domain.name}"
         assert message.sender.email == fallback_sender_email
         assert message.sender.name == "Unknown Sender"
-        assert models.Contact.objects.filter(
+        assert models.Correspondent.objects.filter(
             email=fallback_sender_email, mailbox=target_mailbox
         ).exists()
 
@@ -697,10 +697,12 @@ class TestDeliverInboundMessage:
         assert message is not None
         # Only the valid recipient should have a MessageRecipient link
         assert message.recipients.count() == 1
-        assert message.recipients.first().contact.email == recipient_addr
-        # Check contacts were not created for invalid emails
-        assert not models.Contact.objects.filter(email="bad-email").exists()
-        assert not models.Contact.objects.filter(email="@no-localpart.com").exists()
+        assert message.recipients.first().correspondent.email == recipient_addr
+        # Check correspondents were not created for invalid emails
+        assert not models.Correspondent.objects.filter(email="bad-email").exists()
+        assert not models.Correspondent.objects.filter(
+            email="@no-localpart.com"
+        ).exists()
 
     def test_email_exchange_single_thread(self):
         """Test a multi-step email exchange results in one thread per mailbox."""
@@ -1103,23 +1105,25 @@ class TestDeliverInboundMessage:
         assert to_recipients.count() == 1
         assert cc_recipients.count() == 1
 
-        # Both should reference the same contact
-        assert to_recipients.first().contact.email == "duplicate@test.com"
-        assert cc_recipients.first().contact.email == "duplicate@test.com"
-        assert to_recipients.first().contact == cc_recipients.first().contact
+        # Both should reference the same correspondent
+        assert to_recipients.first().correspondent.email == "duplicate@test.com"
+        assert cc_recipients.first().correspondent.email == "duplicate@test.com"
+        assert (
+            to_recipients.first().correspondent == cc_recipients.first().correspondent
+        )
 
         # Verify no error/warning logs about recipient creation failures
         # With get_or_create, duplicates are handled silently without logging errors
-        # With create(), we would see "Validation error creating recipient contact/link" logs
+        # With create(), we would see "Validation error creating recipient correspondent/link" logs
         warning_calls = [
             call
             for call in mock_logger.warning.call_args_list
-            if "recipient contact/link" in str(call).lower()
+            if "recipient correspondent/link" in str(call).lower()
         ]
         error_calls = [
             call
             for call in mock_logger.error.call_args_list
-            if "recipient contact/link" in str(call).lower()
+            if "recipient correspondent/link" in str(call).lower()
         ]
         assert not warning_calls, (
             f"Expected no warning logs for recipient creation, but got: {warning_calls}"

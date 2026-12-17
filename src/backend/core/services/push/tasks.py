@@ -89,7 +89,7 @@ def send_push_for_message(self, message_id: str):
     dispatches one :func:`send_push_notification` task **per user** who has
     devices. This task is the *orchestrator*: it does the
     per-recipient DB work once (channels, deep-link mailboxes — a handful of
-    batched queries) and dispatches; it never contacts a gateway itself, so a
+    batched queries) and dispatches; it never correspondents a gateway itself, so a
     flaky provider can't stall recipient resolution. Never raises: a push
     problem can't disrupt anything upstream.
 

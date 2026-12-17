@@ -190,6 +190,13 @@ class Base(Configuration):
     MAX_RECIPIENTS_PER_MESSAGE = values.PositiveIntegerValue(
         500, environ_name="MAX_RECIPIENTS_PER_MESSAGE", environ_prefix=None
     )
+    # Past this many addresses in To and Cc, which every recipient sees, the
+    # composer suggests Bcc. 0 never warns.
+    VISIBLE_RECIPIENTS_WARNING_THRESHOLD = values.PositiveIntegerValue(
+        50,
+        environ_name="VISIBLE_RECIPIENTS_WARNING_THRESHOLD",
+        environ_prefix=None,
+    )
 
     # Thread events
     # Time window (in seconds) during which a ThreadEvent can be edited or
@@ -1155,6 +1162,9 @@ class Base(Configuration):
             environ_name="SPECTACULAR_SETTINGS_ENABLE_DJANGO_DEPLOY_CHECK",
         ),
         "COMPONENT_SPLIT_REQUEST": True,
+        "ENUM_NAME_OVERRIDES": {
+            "AddressBookEntryKindEnum": "core.enums.AddressBookEntryKindChoices",
+        },
         # OTHER SETTINGS
         "SWAGGER_UI_DIST": "SIDECAR",  # shorthand to use the sidecar instead
         "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
@@ -1638,6 +1648,39 @@ class Base(Configuration):
         "api_url": "/api/v1.0",
         "preview_url": "/media/preview/item",
     }
+
+    # 2. Contacts - https://github.com/suiteterritoriale/contacts
+    # The address book of the user: searched for recipients, with its
+    # groups, and added to. Off while CONTACTS_BASE_URL is unset. Called as
+    # the user, with the access token of their session: needs
+    # OIDC_STORE_ACCESS_TOKEN.
+    CONTACTS_BASE_URL = values.Value(
+        None, environ_name="CONTACTS_BASE_URL", environ_prefix=None
+    )
+    # The Contacts channel (interactions:write) that reports who users write
+    # to: they are sent from a worker, which has no session to take a token
+    # from.
+    CONTACTS_CHANNEL_ID = values.Value(
+        None, environ_name="CONTACTS_CHANNEL_ID", environ_prefix=None
+    )
+    CONTACTS_CHANNEL_API_KEY = SecretFileValue(
+        None, environ_name="CONTACTS_CHANNEL_API_KEY", environ_prefix=None
+    )
+    # The Contacts app, where the user opens the full card of a contact
+    # (<url>/contacts/<id>). Can differ from CONTACTS_BASE_URL, which
+    # Messages' backend calls.
+    CONTACTS_FRONTEND_URL = values.Value(
+        None, environ_name="CONTACTS_FRONTEND_URL", environ_prefix=None
+    )
+    # Short: the recipient field waits for it while the user types.
+    CONTACTS_TIMEOUT = values.FloatValue(
+        2.0, environ_name="CONTACTS_TIMEOUT", environ_prefix=None
+    )
+    # How long Contacts is left alone once it keeps failing, so that the
+    # recipient field does not wait for it on every keystroke.
+    CONTACTS_UNAVAILABLE_COOLDOWN = values.PositiveIntegerValue(
+        30, environ_name="CONTACTS_UNAVAILABLE_COOLDOWN", environ_prefix=None
+    )
 
     # pylint: disable=invalid-name
     def __init__(self, *args, **kwargs):

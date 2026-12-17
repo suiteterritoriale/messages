@@ -4,15 +4,17 @@ Rows are forced into their unfolded shape with ``queryset.update()``, which
 bypasses ``save()``/``full_clean()`` — the only way to reproduce data written
 before the models started folding.
 
-The migration functions are called with the live app registry: their only
-use of ``apps`` is ``get_model``, whose signature is the same either way,
-and the fields they touch have not changed shape since 0035.
+The migration functions are called with the models as they stood after
+0035, read from the migration graph: the live ones have been renamed since
+(Contact became Correspondent, Mailbox.contact became Mailbox.own_correspondent), while their
+tables kept the columns these functions touch.
 """
 # pylint: disable=redefined-outer-name,unused-argument
 
+import functools
 import importlib
 
-from django.apps import apps
+from django.db.migrations.loader import MigrationLoader
 
 import pytest
 
@@ -24,6 +26,13 @@ from core.tests.mda.test_addresses import KELVIN_SIGN
 migration = importlib.import_module("core.migrations.0035_address_normalization")
 
 pytestmark = pytest.mark.django_db
+
+
+@functools.cache
+def historical_apps():
+    """The app registry as migration 0035 left it."""
+    loader = MigrationLoader(None, ignore_no_migrations=True)
+    return loader.project_state(("core", "0035_address_normalization")).apps
 
 
 def force(queryset, **values):
@@ -39,41 +48,45 @@ class TestFoldMailboxes:
         mailbox = factories.MailboxFactory(local_part="placeholder", domain=domain)
         force(models.Mailbox.objects.filter(pk=mailbox.pk), local_part="John.DOE")
 
-        migration.fold_mailboxes(apps, None)
+        migration.fold_mailboxes(historical_apps(), None)
 
         mailbox.refresh_from_db()
         assert mailbox.local_part == "john.doe"
 
-    def test_identity_contact_follows_the_mailbox(self):
-        """The mailbox's own contact is the From header of everything it sends."""
+    def test_identity_correspondent_follows_the_mailbox(self):
+        """The mailbox's own correspondent is the From header of everything it sends."""
         domain = factories.MailDomainFactory(name="example.com")
         mailbox = factories.MailboxFactory(local_part="placeholder", domain=domain)
-        contact = factories.ContactFactory(
+        correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email="John.DOE@example.com"
         )
-        mailbox.contact = contact
+        mailbox.own_correspondent = correspondent
         mailbox.save()
         force(models.Mailbox.objects.filter(pk=mailbox.pk), local_part="John.DOE")
 
-        migration.fold_mailboxes(apps, None)
+        migration.fold_mailboxes(historical_apps(), None)
 
-        contact.refresh_from_db()
-        assert contact.email == "john.doe@example.com"
+        correspondent.refresh_from_db()
+        assert correspondent.email == "john.doe@example.com"
 
-    def test_identity_contact_repoints_to_an_existing_twin(self):
-        """Contact has unique_together (email, mailbox): reuse, do not collide."""
+    def test_identity_correspondent_repoints_to_an_existing_twin(self):
+        """Correspondent has unique_together (email, mailbox): reuse, do not collide."""
         domain = factories.MailDomainFactory(name="example.com")
         mailbox = factories.MailboxFactory(local_part="placeholder", domain=domain)
-        old = factories.ContactFactory(mailbox=mailbox, email="John.DOE@example.com")
-        twin = factories.ContactFactory(mailbox=mailbox, email="john.doe@example.com")
-        mailbox.contact = old
+        old = factories.CorrespondentFactory(
+            mailbox=mailbox, email="John.DOE@example.com"
+        )
+        twin = factories.CorrespondentFactory(
+            mailbox=mailbox, email="john.doe@example.com"
+        )
+        mailbox.own_correspondent = old
         mailbox.save()
         force(models.Mailbox.objects.filter(pk=mailbox.pk), local_part="John.DOE")
 
-        migration.fold_mailboxes(apps, None)
+        migration.fold_mailboxes(historical_apps(), None)
 
         mailbox.refresh_from_db()
-        assert mailbox.contact_id == twin.pk
+        assert mailbox.own_correspondent_id == twin.pk
         old.refresh_from_db()
         assert old.email == "John.DOE@example.com"
 
@@ -84,7 +97,7 @@ class TestFoldMailboxes:
         upper = factories.MailboxFactory(local_part="placeholder", domain=domain)
         force(models.Mailbox.objects.filter(pk=upper.pk), local_part="John.Doe")
 
-        migration.fold_mailboxes(apps, None)
+        migration.fold_mailboxes(historical_apps(), None)
 
         upper.refresh_from_db()
         lower.refresh_from_db()
@@ -96,8 +109,8 @@ class TestFoldMailboxes:
         mailbox = factories.MailboxFactory(local_part="placeholder", domain=domain)
         force(models.Mailbox.objects.filter(pk=mailbox.pk), local_part="John.DOE")
 
-        migration.fold_mailboxes(apps, None)
-        migration.fold_mailboxes(apps, None)
+        migration.fold_mailboxes(historical_apps(), None)
+        migration.fold_mailboxes(historical_apps(), None)
 
         mailbox.refresh_from_db()
         assert mailbox.local_part == "john.doe"
@@ -110,7 +123,7 @@ class TestFoldMailboxes:
             models.Mailbox.objects.filter(pk=mailbox.pk), local_part=f"nic{KELVIN_SIGN}"
         )
 
-        migration.fold_mailboxes(apps, None)
+        migration.fold_mailboxes(historical_apps(), None)
 
         mailbox.refresh_from_db()
         assert mailbox.local_part == f"nic{KELVIN_SIGN}"
@@ -123,7 +136,7 @@ class TestFoldMailDomains:
         domain = factories.MailDomainFactory(name="placeholder.example")
         force(models.MailDomain.objects.filter(pk=domain.pk), name="EXAMPLE.COM")
 
-        migration.fold_maildomains(apps, None)
+        migration.fold_maildomains(historical_apps(), None)
 
         domain.refresh_from_db()
         assert domain.name == "example.com"
@@ -133,7 +146,7 @@ class TestFoldMailDomains:
         upper = factories.MailDomainFactory(name="placeholder.example")
         force(models.MailDomain.objects.filter(pk=upper.pk), name="EXAMPLE.COM")
 
-        migration.fold_maildomains(apps, None)
+        migration.fold_maildomains(historical_apps(), None)
 
         upper.refresh_from_db()
         assert upper.name == "EXAMPLE.COM"
@@ -148,7 +161,7 @@ class TestFoldUsers:
         user = factories.UserFactory(email="placeholder@example.com")
         force(models.User.objects.filter(pk=user.pk), email="John.DOE@EXAMPLE.COM")
 
-        migration.fold_users(apps, None)
+        migration.fold_users(historical_apps(), None)
 
         user.refresh_from_db()
         assert user.email == "john.doe@example.com"
@@ -166,7 +179,7 @@ class TestFoldUsers:
         force(models.User.objects.filter(pk=first.pk), email="Dup@Example.com")
         force(models.User.objects.filter(pk=second.pk), email="DUP@example.com")
 
-        migration.fold_users(apps, None)
+        migration.fold_users(historical_apps(), None)
 
         first.refresh_from_db()
         second.refresh_from_db()
@@ -200,7 +213,7 @@ class TestFoldUsers:
         for user, email in order:
             force(models.User.objects.filter(pk=user.pk), email=email)
 
-        migration.fold_users(apps, None)
+        migration.fold_users(historical_apps(), None)
 
         stays.refresh_from_db()
         moves.refresh_from_db()
@@ -217,7 +230,7 @@ class TestFoldUsers:
         user = factories.UserFactory(email="placeholder@example.com")
         force(models.User.objects.filter(pk=user.pk), email="Solo@Example.com")
 
-        migration.fold_users(apps, None)
+        migration.fold_users(historical_apps(), None)
 
         user.refresh_from_db()
         assert user.email == "solo@example.com"
@@ -271,7 +284,7 @@ class TestFoldUsers:
             admin_email="Admin@EXAMPLE.COM",
         )
 
-        migration.fold_users(apps, None)
+        migration.fold_users(historical_apps(), None)
 
         user.refresh_from_db()
         assert user.admin_email == "admin@example.com"
@@ -284,7 +297,7 @@ class TestFoldUsers:
             admin_email="Admin@example.com",
         )
 
-        migration.fold_users(apps, None)
+        migration.fold_users(historical_apps(), None)
 
         upper.refresh_from_db()
         assert upper.admin_email == "Admin@example.com"
@@ -298,7 +311,7 @@ class TestFoldUsers:
             email=f"nic{KELVIN_SIGN}@example.com",
         )
 
-        migration.fold_users(apps, None)
+        migration.fold_users(historical_apps(), None)
 
         user.refresh_from_db()
         assert user.email == f"nic{KELVIN_SIGN}@example.com"

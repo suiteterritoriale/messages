@@ -426,7 +426,7 @@ class TestApiDraftMessageWithSignature:
         )
 
         # Create a draft message
-        sender = factories.ContactFactory(mailbox=mailbox)
+        sender = factories.CorrespondentFactory(mailbox=mailbox)
         # create a message in the thread
         draft_message = factories.MessageFactory(
             thread=thread,
@@ -501,7 +501,7 @@ class TestApiDraftMessageWithSignature:
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
 
-        sender = factories.ContactFactory(mailbox=mailbox)
+        sender = factories.CorrespondentFactory(mailbox=mailbox)
         draft_message = factories.MessageFactory(
             sender=sender,
             is_draft=True,
@@ -574,7 +574,7 @@ class TestApiDraftMessageWithSignature:
             thread=thread,
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
-        sender = factories.ContactFactory(mailbox=mailbox)
+        sender = factories.CorrespondentFactory(mailbox=mailbox)
         draft_message = factories.MessageFactory(
             sender=sender,
             is_draft=True,
