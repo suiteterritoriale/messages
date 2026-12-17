@@ -75,6 +75,7 @@ def test_api_config(is_authenticated):
         "FEATURE_THREAD_SPLIT": True,
         "FEATURE_THREAD_SNIPPET": True,
         "FEATURE_MAILDOMAIN_MANAGE_TOTP": False,
+        "FEATURE_MAILDOMAIN_REFUSED_RECIPIENTS": False,
         "SCHEMA_CUSTOM_ATTRIBUTES_USER": {},
         "SCHEMA_CUSTOM_ATTRIBUTES_MAILDOMAIN": {},
         "MAX_OUTGOING_ATTACHMENT_SIZE": 20971520,
@@ -198,6 +199,25 @@ def test_api_config_totp_flag_is_effective_not_raw():
     response = APIClient().get("/api/v1.0/config/")
     assert response.status_code == HTTP_200_OK
     assert response.json()["FEATURE_MAILDOMAIN_MANAGE_TOTP"] is False
+
+
+@override_settings(MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS=30)
+def test_api_config_refused_recipients_flag_needs_redis():
+    """A retention is not enough: nothing is recorded without Redis."""
+    response = APIClient().get("/api/v1.0/config/")
+    assert response.status_code == HTTP_200_OK
+    assert response.json()["FEATURE_MAILDOMAIN_REFUSED_RECIPIENTS"] is False
+
+
+@pytest.mark.redis
+@pytest.mark.usefixtures("redis_cache")
+def test_api_config_refused_recipients_flag_with_a_retention(settings):
+    """Recorded with Redis and a retention."""
+    settings.MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS = 30
+
+    response = APIClient().get("/api/v1.0/config/")
+    assert response.status_code == HTTP_200_OK
+    assert response.json()["FEATURE_MAILDOMAIN_REFUSED_RECIPIENTS"] is True
 
 
 def test_api_config_service_message_disabled():

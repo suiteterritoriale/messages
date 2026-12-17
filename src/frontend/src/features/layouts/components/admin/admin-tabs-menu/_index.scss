@@ -1,0 +1,36 @@
+.admin-tabs-menu {
+    margin-bottom: var(--c--globals--spacings--lg);
+
+    & > .c__dropdown-menu-trigger {
+        width: 100%;
+    }
+
+    &__trigger {
+        justify-content: space-between;
+    }
+
+    &__current {
+        display: flex;
+        align-items: center;
+        gap: var(--c--globals--spacings--xs);
+        min-width: 0;
+    }
+
+    &__current-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+}
+
+// The menu spans the screen, less the 16px the popover keeps from each edge
+// (its container padding). The popover takes no class of its own: it is found
+// by the icons the menu gives its items.
+.react-aria-Popover:has(.admin-tabs-menu__icon) {
+    width: calc(100vw - 32px);
+
+    .c__dropdown-menu {
+        width: 100%;
+        max-width: none;
+    }
+}

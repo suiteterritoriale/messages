@@ -12,6 +12,7 @@ from rest_framework.permissions import AllowAny
 from core.ai.utils import is_ai_enabled, is_ai_summary_enabled, is_auto_labels_enabled
 from core.enums import ServiceMessageVariantChoices
 from core.models import SiteConfiguration
+from core.services import refused_recipients
 from core.services.identity.keycloak import is_mandatory_totp_enabled
 
 
@@ -159,6 +160,12 @@ CONFIG_ENTRIES = (
         "FEATURE_MAILDOMAIN_MANAGE_TOTP",
         {"type": "boolean"},
         getter=is_mandatory_totp_enabled,
+    ),
+    # Effective too: the recording also needs Redis as the default cache.
+    ConfigEntry(
+        "FEATURE_MAILDOMAIN_REFUSED_RECIPIENTS",
+        {"type": "boolean"},
+        getter=refused_recipients.is_enabled,
     ),
     ConfigEntry(
         "TRASHBIN_CUTOFF_DAYS",

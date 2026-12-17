@@ -202,6 +202,34 @@ def test_web_push_subject_must_be_mailto_or_https():
     assert "RFC 8292" in str(excinfo.value)
 
 
+def test_refused_recipients_retention_of_a_year_passes_validation():
+    """366 days is the most allowed."""
+
+    class TestSettings(Base):
+        """Fake test settings."""
+
+        MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS = 366
+
+    # Does not raise.
+    TestSettings().post_setup()
+
+
+def test_refused_recipients_retention_above_a_year_is_rejected():
+    """Each recorded refusal would clear that many past days."""
+
+    class TestSettings(Base):
+        """Fake test settings."""
+
+        MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS = 367
+
+    with pytest.raises(ValueError) as excinfo:
+        TestSettings().post_setup()
+
+    assert str(excinfo.value) == (
+        "MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS=367 is above 366."
+    )
+
+
 def _trashbin_allow_empty():
     """Declare TRASHBIN_ALLOW_EMPTY as the settings do, reading the env."""
     return StrEnumValue(

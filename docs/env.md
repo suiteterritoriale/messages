@@ -140,6 +140,8 @@ of each implementation (Postfix + milter, and the pure-Python pymta).
 | Variable | Default | Description | Required |
 |----------|---------|-------------|----------|
 | `MESSAGES_ACCEPT_ALL_EMAILS` | `False` | Accept emails to any domain | Optional |
+| `MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS` | `0` | Sliding window, in UTC days (at most 366), over which recipients refused at RCPT time are listed in the domain admin panel and their attempts counted. `0` disables the recording and hides the panel: set it, for instance to `30`, to turn them on. Requires Redis as the default cache. The sender address, client IP, HELO and reverse DNS of the last attempt are kept with each address and shown to the domain admins: personal data to cover in your privacy notice. | Optional |
+| `MESSAGES_REFUSED_RECIPIENTS_MAX_PER_DOMAIN` | `300` | Most refused recipients kept per domain; the least recently refused are dropped first, so a robot trying many addresses pushes out the others (block its IPs at the MTA if needed). Each domain with refusals uses at most about this number × 3 KB of Redis memory with a 30-day retention (× 20 KB with 366 days), plus 50 KB for its list, and usually far less. This Redis also holds the sessions: size it for every domain of the instance. `0` disables the recording. | Optional |
 
 ### DKIM Configuration
 

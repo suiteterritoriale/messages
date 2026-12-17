@@ -37,6 +37,8 @@
 
   &__breadcrumbs {
     flex: 1;
+    // Let the breadcrumbs scroll rather than push the actions out of the page.
+    min-width: 0;
   }
 
   &__actions {
@@ -98,8 +100,20 @@
   .admin-page {
     padding: var(--c--globals--spacings--sm);
 
-    &__tabs {
+    // The breadcrumbs and the actions no longer fit side by side.
+    &__header {
       flex-direction: column;
+      align-items: stretch;
+      gap: var(--c--globals--spacings--sm);
+    }
+
+    &__breadcrumbs {
+      flex: none;
+    }
+
+    &__actions {
+      align-self: flex-start;
+      margin-left: 0;
     }
   }
 }

@@ -4,7 +4,7 @@
 .compose-window {
     display: flex;
     flex-direction: column;
-    width: 510px;
+    width: 550px;
     max-width: calc(100vw - var(--c--globals--spacings--base));
     // Sized by its content (the composer imposes its minimum), capped so the
     // tab never towers over the mailbox; past the cap the body scrolls.
