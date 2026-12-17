@@ -206,7 +206,10 @@ def read(disposition_fields: list[str], type_fields: list[str]) -> Disposition:
         inline = disposition is not None and disposition.type == "inline"
         kind = "inline" if inline else "attachment"
         filename = _name(disposition, b"filename")
-    if filename == "" and type_fields:
+    if len(type_fields) > 1:
+        # At most one Content-Type, even when the name is not in it.
+        filename = None
+    elif filename == "" and type_fields:
         filename = _name(_field(type_fields, _CONTENT_TYPE), b"name")
     return Disposition(kind, filename or None, named)
 

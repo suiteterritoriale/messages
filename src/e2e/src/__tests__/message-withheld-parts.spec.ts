@@ -47,6 +47,18 @@ test.describe("Withheld message parts", () => {
     await expect(page.locator(".calendar-invite")).toHaveCount(0);
   });
 
+  test("should not forward withheld attachments", async ({ page }) => {
+    await openThread(page, "Withheld parts thread");
+    await page.getByRole("button", { name: "Forward", exact: true }).last().click();
+
+    const form = page.locator(".message-form");
+    await expect(form.getByText("2 attachments could not be read safely and are not forwarded.")).toBeVisible();
+    await expect(form.locator(".attachment-item", { hasText: "readable.pdf" })).toBeVisible();
+    for (const name of ["withheld.pdf", "invite.ics"]) {
+      await expect(form.locator(".attachment-item", { hasText: name })).toHaveCount(0);
+    }
+  });
+
   test("should announce a withheld part among plain text parts", async ({ page }) => {
     await openThread(page, "Withheld plain text thread");
 

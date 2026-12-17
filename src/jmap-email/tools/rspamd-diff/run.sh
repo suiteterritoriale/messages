@@ -13,7 +13,7 @@ docker run --rm \
     -v "$here/jmapdiff.lua:/usr/share/rspamd/lualib/rspamadm/jmapdiff.lua:ro" \
     -v "$msgdir:/msgs:ro" \
     --entrypoint sh "$image" \
-    -c 'cd /msgs && ls | grep "\.eml$" | sed "s#^#/msgs/#" | xargs -n 500 rspamadm jmapdiff 2>/dev/null' \
+    -c 'find /msgs -maxdepth 1 -type f -name "*.eml" -print0 | xargs -0 -n 500 rspamadm jmapdiff' \
     > "$out"
 
 "${PYTHON:-python3}" "$here/compare.py" "$out" "$msgdir"

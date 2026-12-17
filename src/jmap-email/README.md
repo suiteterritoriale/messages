@@ -160,6 +160,7 @@ hand you a parse without telling you, so each construct also lands in
 | `Rfc2231BoundaryDefect` | a `boundary*` parameter: a `boundary` in RFC 2231 form (`boundary*=`, `boundary*0`, `boundary*1`...) | readers apply its charset (`boundary*=iso-8859-1''%E9` is `é` to rspamd) and join its pieces differently; no mailer writes a boundary of ASCII characters this way. The multipart is not split |
 | `InvalidBoundaryDefect` | a `boundary` ending in a space, or holding a quote, a backslash, a `;` or a non-ASCII character | readers drop the final space or keep it, end the value at the `;`: the multipart is not split. A boundary with a control character or a byte that is not UTF-8 is a `MalformedContentTypeDefect` instead |
 | `AmbiguousDelimiterDefect` | a line a lenient reader takes for a delimiter and we do not: of the boundary in another case, after the closing delimiter, after a lone CR, past 100 000 `--` lines; or a boundary ending in `--` | rspamd 4.3.3 splits there, the stdlib does not: no part of the message is shown |
+| `BoundaryReuseAmbiguousStructure` | a nested multipart declares the boundary of a multipart around it (RFC 2046 §5.1.1) | readers give its delimiter lines to one or the other: no part of the message is shown |
 | `InvalidMultipartContentTransferEncodingDefect` | a multipart whose `Content-Transfer-Encoding` is not 7bit, 8bit or binary (RFC 2045 §6.4) | with base64, rspamd decodes its parts that have none as base64 when they look like base64, other readers show them as they are. We do not show those parts |
 | `InvalidQuotedPrintableDefect` | a `=` not before two hex digits or a line break (RFC 2045 §6.7) | decoders differ: `inv=\rJUNK\noice` is `invoice` for the stdlib, `invJUNK\noice` for rspamd, and the raw form breaks words and links where rspamd does not. We do not show the body |
 | `InvalidBase64Defect` | base64 that is not whole groups, padded at the end only, once what is not of its alphabet is removed (RFC 2045 §6.8) | decoders stop, skip or go on at the padding; mailing lists that append a footer cause it too. rspamd decodes it anyway, to garbage. We do not show the body |
@@ -276,8 +277,9 @@ Where readers may differ, it shows less:
 The defects of a multipart not split, or of a message shown without its
 parts (`NoBoundaryInMultipartDefect`, `Rfc2231BoundaryDefect`,
 `EncodedWordInBoundaryDefect`, `InvalidBoundaryDefect`,
-`AmbiguousDelimiterDefect`), are worth refusing the message for, so its
-sender learns it was not read.
+`AmbiguousDelimiterDefect`, `BoundaryReuseAmbiguousStructure`), are worth
+refusing the message for, so its sender learns it was not read. With
+`body_structure=True`, `bodyStructure` then lists no part either.
 
 By default, a multipart deeper than 31 levels is kept without parts, as
 rspamd keeps it; past `max_mime_parts` (1000 by default) the next parts
@@ -706,7 +708,9 @@ attributions, forwarded-header blocks — are left to the application layer.
 read only from headers every reader reads alike, rspamd included, so the
 file saved is the file it checked: the `filename` of the
 `Content-Disposition` field, else the `name` of the `Content-Type` field.
-Anything else gives `null`, and the part stays an attachment:
+Anything else gives `null`. The part is routed as a named one: an
+attachment, except a first text part without `Content-Disposition:
+attachment`, which RFC 8621 shows as body named or not. The cases:
 
 - more than one of either field, or one not written as RFC 2045 writes
   it (`filename=my file.pdf`, a comment, a tab, raw bytes outside quotes);
@@ -858,8 +862,9 @@ Other rules:
 - In names, as in subjects, a control other than white space is a `?`,
   each run of line breaks and tabs is one space, and the bidi
   embeddings, overrides and isolates are removed.
-  `UNSAFE_NAME_CHARACTERS` lists the characters a name never holds, to
-  clean names stored before.
+  `clean_display_name` applies this to a name already decoded, to clean
+  names stored before; `UNSAFE_NAME_CHARACTERS` lists the characters a
+  name never holds.
 - `parse_address` refuses anything but exactly one mailbox, groups
   included, so `parse_address(v)[1]` is an address or `""`.
 

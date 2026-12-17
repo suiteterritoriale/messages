@@ -59,15 +59,13 @@ and this project adheres to
 - `MESSAGES_DKIM_VERIFY_MIN_RSA_KEY_SIZE` sets the minimum RSA key length a
   DKIM signature or ARC seal needs to be trusted (default 1024, 2048
   recommended)
-- `manage.py reparse_messages` reparses stored messages and reports what
-  the parser now reads otherwise. With `--apply` it updates the subjects,
-  attachment flags, contact names and thread fields derived from them,
-  writing only what changed. Authentication and spam verdicts are kept
+- `manage.py reparse_messages` brings subjects, attachment flags, contact
+  names and thread fields up to date with the parser (dry run unless
+  `--apply`), and reports what it leaves as is
 - Tell when part of a message is not shown because it could not be read as
-  the spam filter read it: a warning banner on the message, a notice in place
-  of the body part, and the attachment marked not available instead of a
-  0-byte download. The API flags such parts and attachments with
-  `isEncodingProblem`
+  the spam filter read it: a banner, a notice in place of the part, and an
+  attachment marked not available and not forwarded. The API flags them
+  with `isEncodingProblem`
 
 ### Changed
 
@@ -133,22 +131,14 @@ and this project adheres to
   6 and the other npm dependencies in the Keycloak theme
 - Bump the Maven dependencies of the bulk-role-membership Keycloak extension
 - Bump @gouvfr-lasuite/ui-components to 1.3.0
-- Bump libpff-python to 20261030. The PST import now reads each message's
-  recipient table: mail imported without transport headers, such as sent
-  items, gets its To, Cc and Bcc
-- The PST import takes the From of a message without transport headers from
-  the mailbox it was sent on behalf of, and adds a Sender when a delegate
-  sent it. It no longer uses the item's creator or last modifier as sender
-- The PST import resolves the Exchange X.500 and IMCEA addresses for which
-  the archive holds an SMTP address, takes the internet address out of a
-  Lotus Notes one, reads the one-off EntryIDs of senders
-  and recipients without an address property, and reads names, addresses
-  and attachment filenames of ANSI archives in the message's codepage
-- The PST import keeps a body stored only as RTF as a `message.rtf`
-  attachment, imports the messages stored at the top of the archive, skips
-  the items libpff does not read as messages, and logs a warning for each
-  folder, message or attachment it cannot read. A PST import the upgrade
-  interrupts starts again from its first message: the plan changed
+- PST import: libpff-python 20261030 reads the recipients of mail without
+  transport headers (sent items); the sender is the mailbox sent on behalf
+  of, never the item's creator; Exchange, IMCEA and Lotus Notes addresses
+  are resolved; ANSI archives are read in their codepage; an RTF-only body
+  is kept as `message.rtf`; messages at the top of the archive are
+  imported. An import the upgrade interrupts starts again from its first
+  message. Do not roll back while one runs: the previous version would
+  misread its position and skip messages
 - Use the container IP as Host in the backend healthcheck
 - The published `mta-in-py` image is now the distroless build
   (`runtime-distroless-prod`): no shell, and no `EXEC_CMD` / `EXEC_CMD_ONLY`
@@ -176,27 +166,23 @@ and this project adheres to
 
 ### Removed
 
-- `manage.py backfill_thread_snippets`: `reparse_messages --apply` rebuilds
-  the snippets, and takes its `--before`, `--max-blob-size` and `--sleep`
-  options. Its `--reset` has no counterpart, as `reparse_messages` rewrites
-  stale snippets in place
+- `manage.py backfill_thread_snippets`: use `reparse_messages --apply`
 - `manage.py backfill_postmark`: run it to completion on the previous
-  version before upgrading. Messages it did not reach lose their
-  sender-auth and processing banners
+  version before upgrading, or messages it did not reach lose their
+  sender-auth and processing banners. It counted a message whose blob it
+  could not read (logged `Failed to load blob content`) as done: set their
+  `postmark` to NULL and run it again
 - The DSFR theme jar `dsfr-2.3.4.jar`. A realm that selected the `DSFR` theme
   must select `lst-dsfr` once after the upgrade
 - Automated DNS provisioning (`dns_provision` command, the admin "Provision DNS
   records" button and the Scaleway provider). `DNS_DEFAULT_PROVIDER` and
   `DNS_SCALEWAY_*` now only log a warning. Messages checks DNS, it no longer
   writes it
-- The Postfix + milter inbound MTA: the `mta-in` image is no longer built or
-  published. Run `mta-in-py`, which reads `MAX_INCOMING_EMAIL_SIZE`,
-  `MYHOSTNAME`, `ENABLE_PROXY_PROTOCOL` and `STARTTLS_CHAIN_FILES` when
-  their `PYMTA_*` names are unset (see `src/mta-in/README.md`). The MDA
-  still takes the deliveries of the mta-in images up to 0.10.0. For
-  development, `make test-mta-in` and `make lint-mta-in` are gone, and
-  `deploy/env/mta-in-py.local` is no longer read: move its lines to
-  `deploy/env/mta-in.local`
+- The Postfix inbound MTA image `mta-in`: run `mta-in-py`, which reads the
+  Postfix image's variables when its `PYMTA_*` ones are unset (see
+  `src/mta-in/README.md`). Move the lines of `deploy/env/mta-in-py.local`
+  to `deploy/env/mta-in.local`. The `make *-mta-in-py` targets are now
+  `*-mta-in`
 
 ### Fixed
 
@@ -253,143 +239,65 @@ and this project adheres to
 
 ### Security
 
-- Read every address field with the strict jmap-email parser: text in
-  display-name position never becomes an address, and a message without
-  exactly one From address is never shown as verified (RFC 9989 §11.5)
-- The PST import takes addresses only from the transport headers and the
-  MAPI address properties, never from a display name. libpff-python
-  20231205 could not read the recipient table, so To, Cc and Bcc came from
-  Outlook's display strings: a name holding an "@" became an address, and
-  one that was not a valid address, such as `Houston Outage Report@ENRON`,
-  failed the message. The sender no longer falls back to its display name
-  or to the archive's name. A From header naming a mailbox next to other
-  entries (`victim@bank.example, <attacker@x`) gives the unknown sender, as
-  in the MBOX and EML imports
-- The PST import decompresses RTF bodies itself: libpff allocated the size
-  the archive claims before reading it, and could return memory it never
-  wrote. A body larger than `MAX_INCOMING_EMAIL_SIZE` fails the message
+- Read every address field with the strict jmap-email parser: a display
+  name never becomes an address, and a message without exactly one From
+  address is never shown as verified (RFC 9989 §11.5)
+- The PST import takes addresses only from transport headers and MAPI
+  address properties, never from a display name, and decompresses RTF
+  bodies itself (libpff could return memory it never wrote)
 - Never show a contact name holding an "@", in the app or in push
-  notifications: the address is shown instead. Threads updated from now on
-  store that address in `sender_names` in place of the name
-- Refuse inbound mail that repeats a header RFC 5322 allows once (From,
-  Subject, ...), as Gmail does: pymta answers
-  `550 5.7.1 Message not RFC 5322 compliant: duplicate headers`. The submit
-  API refuses such a message too. Imported mail is kept. A repeated To, Cc
-  or Bcc is accepted, unlike at Gmail: rspamd and the app read it as one
-  list, and some mailers and mailing lists write one. `Return-Path`
-  counts as such a header: inbound, the sender's copy is stripped before
-  ours is added, and a message still holding one after that is refused
-- Refuse inbound mail whose header section rspamd reads otherwise than the
-  app and DKIM verifiers: a first line that is folded or a line that is not a
-  header, neither of which RFC 5322 allows, or a lone CR. pymta answers
-  `550 5.7.1 Message not RFC 5322 compliant: malformed headers`. The submit
-  API refuses such a message too. RFC 5322 §4.1 still lets a lone CR into an
-  unstructured header as obsolete syntax, but no SMTP client may send one
-  (RFC 5321 §2.3.8). pymta never passes one on, as it writes a CRLF in its
-  place: it is the submit API that refuses it
-- Refuse inbound and submitted mail whose From domain is not in its current
-  RFC 5322 form: white space or a comment between its dots (`bank .test`,
-  obsolete syntax no sender may write), a source route, a byte that is no
-  UTF-8, or a non-ASCII domain that IDNA maps to another (`bank.test` with
-  a zero-width space before the dot). rspamd checked DMARC on a domain
-  that cannot fail while the user was shown `bank.test`. Valid IDN domains
-  are accepted.
-  pymta answers `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
-- Refuse inbound and submitted mail whose From field holds more than one
-  address (`ceo@bank.test, x@evil.test`, or `ceo@bank.test, <>`): rspamd
-  checks no DMARC on it, the bypass RFC 9989 §11.5 describes. pymta answers
-  `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
-- Refuse inbound and submitted mail holding a multipart, at any depth, that
-  readers split differently. An empty or no boundary (RFC 2046 §5.1.1):
-  rspamd splits it at its first `--` line, other readers show one text part
-  or nothing. A boundary holding an encoded word, which RFC 2047 §5 forbids
-  and rspamd decodes otherwise than the app when damaged, or written in
-  RFC 2231 form (`boundary*=`, `boundary*0`, `boundary*1`): RFC 2231 allows
-  it, but no mailer writes a boundary of at most 70 ASCII characters that
-  way, and readers apply its charset and join its pieces differently. A
-  boundary ending in a space or in `--`, or holding a quote, a backslash, a
-  `;` or a non-ASCII character. A line rspamd splits at and other readers do
-  not: the boundary in another case, a delimiter after the closing one or
-  after a lone CR, or more than 100 000 lines starting with `--`. pymta
-  answers `550 5.7.1 Message not RFC 5322 compliant: malformed headers`. A
-  boundary with a control character is not refused: the multipart is shown
-  as one unnamed attachment
-- Refuse inbound and submitted mail repeating a Content-Type, a
-  Content-Transfer-Encoding or a boundary with another value, at any depth
-  (RFC 2045, RFC 6838 §4.3): receivers would read its body in different
-  ways. pymta answers
-  `550 5.7.1 Message not RFC 5322 compliant: duplicate headers`. The submit
-  API also refuses a repeat of the same value; inbound, the app reads it as
-  rspamd does
-- Refuse inbound and submitted mail with a NUL in a MIME header, or an
-  attachment named with two different extensions (`filename="a.pdf"` and
-  `filename*=''a.exe`): readers end a value at a NUL or drop it, and rspamd
-  may check one name while the user saves the other. The names are compared
-  decoded, so Thunderbird's RFC 2047 `name` and RFC 2231 `filename*` agree.
-  pymta answers `550 5.7.1 Message not RFC 5322 compliant: malformed headers`
-  for the names. It refuses a NUL anywhere in a message itself, as before,
-  with `554 5.6.0 NUL byte in message body`
+  notifications: the address is shown instead
+- Refuse inbound and submitted mail that rspamd may read otherwise than the
+  app, with `550 5.7.1 Message not RFC 5322 compliant: duplicate headers`
+  (or `malformed headers`). Imported mail is kept. Refused:
+  - a header RFC 5322 allows once, repeated (a repeated To, Cc or Bcc is
+    read as one list); a Content-Type, Content-Transfer-Encoding or
+    boundary repeated with another value (the submit API refuses any
+    repeat);
+  - a folded first line, a line that is not a header, a lone CR (only the
+    submit API sees one: pymta writes a CRLF in its place);
+  - a From with more than one address, or whose domain is not in its
+    current form (`bank .test`, a source route, a byte that is not UTF-8,
+    a domain IDNA maps to another);
+  - a multipart readers split differently, at any depth: no boundary, one
+    holding an encoded word or written in RFC 2231 form, one ending in a
+    space or `--` or holding a quote, a backslash, a `;` or a non-ASCII
+    character, delimiter lines readers do not agree on, a nested multipart
+    reusing an enclosing boundary. A boundary with a control character is
+    not refused: the multipart is one unnamed attachment;
+  - a NUL in a MIME header (pymta still refuses a NUL anywhere with
+    `554 5.6.0`), an attachment named with two different extensions.
 - Refuse a submitted message with white space before a header's colon
-  (`From : x`): dkimpy, which signs it, refuses the field, or skips
-  `From : x` as an mbox line and signs the message without its From
-- `X-StMsg-*` headers in stored messages are no longer read: the verdicts
-  come from `postmark` only. Inbound mail keeps a sender's `X-StMsg-*`
-  headers, which now have no effect. The widget's Referer moves to
-  `postmark`: `reparse_messages --apply` moves it there for messages
-  received from the widget before the upgrade. A run stops after `--limit`
-  threads (10000 by default) and prints a `--resume-from` cursor: run it
-  again with that cursor until it reports 0 threads, as a run without one
-  starts again from the first thread. Run it once the inbound
-  queue holds no message queued before the upgrade, or run it again once it
-  does. A message whose widget channel was deleted keeps its Referer as a
-  header: it cannot be told from mail received over SMTP, where the header
-  is the sender's. Both are reported as `widget-referer header kept`
-- Read headers written with white space before the colon (`Subject : x`,
-  RFC 822 syntax). The app ended the headers there, and dropped `From :x`;
-  a forged `Return-Path :` is now stripped like a `Return-Path:`
-- Merge repeated To, Cc and Bcc headers into one list, as RFC 5322 asks
-- Name attachments only from headers every reader, rspamd 4.3.3 included,
-  reads alike, so the attachment saved is the one rspamd checked: one
-  Content-Disposition and one Content-Type, written as RFC 2045 writes
-  them, the name written once in a charset where a dot is never part of
-  another character. Any other attachment is unnamed
-  (`filename=my file.pdf`, UTF-7 or ISO-2022-KR names). A name whose
-  extension sanitizing changes has its dots made `_`
-- Show as an attachment a part whose Content-Disposition is not `inline`
-  or `attachment` (`form-data`), does not read, or is repeated. rspamd
-  does not scan such a text part as text, and the app showed it inline
-- Split and decode the MIME parts only where every reader, rspamd 4.3.3
-  included, does it alike, so what the app shows is what rspamd scanned.
-  Elsewhere the app shows less: a part whose Content-Type or header
-  section readers read otherwise is an unnamed attachment of unknown
-  type; a body whose transfer encoding is not written as RFC 2045 writes
-  it, or whose base64 or quoted-printable is damaged, is not shown: no
-  text, or an empty attachment. Before, `inv=\rJUNK\noice` in
-  quoted-printable was shown as "invoice" while rspamd scanned "invJUNK".
-  uuencoded bodies are no longer decoded
-- Read charsets and encoded words only where the app reads each ASCII
-  character as rspamd does, with ICU. A text part in another charset, such
-  as `unicode_escape`, is shown empty and flagged as an encoding problem;
-  one not valid UTF-8 without a charset is read in windows-1252, as the
-  MPA's rspamd reads it. An encoded word in another charset is shown as
-  written. In a header, a raw byte
-  that is not UTF-8 is shown as U+FFFD, as rspamd reads it: one such byte
-  no longer has the whole header read as Latin-1
-- The MPA image rebuilds Debian's ICU 76 with the upstream fix for
-  ICU-23165, a null pointer read in the ISO-2022-CN-CNS converter
-- The MPA image builds rspamd 4.3.3 from source instead of installing
-  rspamd.com's package, with an `options.fallback_charset` setting: the
-  charset rspamd decodes a text part with when it claims UTF-8 (or has no
-  charset, or an unknown one) but is not valid UTF-8, instead of guessing.
-  The `/checkv2` reply names it in `fallback_charset`. The
-  development configuration sets it to windows-1252, the charset the app
-  reads such text in: the backend logs an error for each message rspamd
-  scanned with another
-- Subjects and display names are kept on one line, without bidi
-  overrides. Their other control characters are shown as `?`: removed,
-  `inv\x01oice` was shown as "invoice" while rspamd scanned "inv?oice".
-  Applies to mail received from now on, and to stored mail with
-  `reparse_messages --apply`
+  (`From : x`), which dkimpy signs otherwise
+- `X-StMsg-*` headers in stored messages are no longer read: verdicts come
+  from `postmark` only, and the widget's Referer moves there. After the
+  upgrade, once the inbound queue holds nothing queued before it, run
+  `reparse_messages --apply`, then again with each `--resume-from` it
+  prints until it reports 0 threads. Stop the previous version's workers
+  first: one that delivers a widget message queued by this version drops
+  its Referer
+- Read headers written with white space before the colon (`Subject : x`):
+  the app ended the headers there
+- Show what rspamd 4.3.3 scanned, and less where readers disagree:
+  - an attachment is named only from one Content-Disposition and one
+    Content-Type written as RFC 2045 writes them, in a charset where a dot
+    is never part of another character; otherwise it is unnamed;
+  - a part with a Content-Disposition other than `inline` or `attachment`
+    is an attachment;
+  - a part whose headers readers read otherwise is an unnamed attachment;
+    a body whose transfer encoding is not written as RFC 2045 writes it,
+    or whose base64 or quoted-printable is damaged, is not shown.
+    uuencode is no longer decoded;
+  - text is read only in charsets Python reads as ICU does, else not
+    shown; text that is not valid UTF-8 is read in windows-1252; a raw
+    byte in a header that is not UTF-8 is U+FFFD;
+  - subjects and display names are on one line, without bidi controls,
+    their other controls shown as `?`. `reparse_messages --apply` applies
+    this to stored mail
+- The MPA image rebuilds ICU 76 with the fix for ICU-23165, and builds
+  rspamd 4.3.3 with an `options.fallback_charset` setting (windows-1252 in
+  development), so it reads text that is not valid UTF-8 as the app does.
+  A stock rspamd still works: see `docs/spam.md`
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML
   redirect binding signature bypass) and CVE-2026-107889 (stored XSS on the
   login page)
@@ -512,11 +420,10 @@ and this project adheres to
 
 ### Fixed
 
-- Keep the sender and the recipients whose display name is longer than 255
-  characters, with the name cut, and store a message whose Message-ID is
-  longer than a line instead of retrying it until abandoned
-- An attachment's type is two MIME tokens or `application/octet-stream`: a
-  type holding a line break made its download fail
+- Keep senders and recipients whose display name is longer than 255
+  characters, and store a message with a Message-ID longer than a line
+  instead of retrying it until abandoned
+- An attachment type holding a line break made its download fail
 - Fix a draft update / send race that could re-send an already delivered
   email, and keep the autosave out of the send window
 - Add the channel to messages sent through the submit API #794

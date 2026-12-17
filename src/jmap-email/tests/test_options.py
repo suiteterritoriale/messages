@@ -229,6 +229,13 @@ class TestCustomOptionsOnParseEmail:
         assert parse_email(raw, options=tight) is None
         assert parse_email(raw) is not None  # unchanged under the default
 
+    def test_header_cap_counts_the_wire_octets(self):
+        """A byte that is not UTF-8 is one octet, not the three of its U+FFFD."""
+        raw = b"From: a@b.c\r\nSubject: abc\xe9\r\n\r\nbody\r\n"
+        parsed = parse_email(raw, options=ParseOptions(max_header_value_bytes=5))
+        assert parsed is not None
+        assert parsed["subject"] == "abc\N{REPLACEMENT CHARACTER}"
+
 
 class TestPreviewCap:
     """``max_preview_chars`` bounds the server-set ``preview`` excerpt."""
@@ -315,6 +322,13 @@ class TestCustomOptionsOnParseAddresses:
         )
         assert [a["email"] for a in parsed["to"]] == ["é@x.example"]
         assert "AddressListTruncatedDefect" in parsed["_ext"]["defects"]
+
+    def test_address_cap_counts_the_wire_octets(self):
+        """Two To fields that fit on the wire, a byte that is not UTF-8 in
+        the first: it counts as one octet, not three."""
+        raw = b"From: a@b.c\r\nTo: \xe9 <a@x.example>\r\nTo: b@x.example\r\n\r\nx\r\n"
+        parsed = parse_email(raw, options=ParseOptions(max_address_list_bytes=26))
+        assert [a["email"] for a in parsed["to"]] == ["a@x.example", "b@x.example"]
 
 
 class TestNoCrossCallContamination:

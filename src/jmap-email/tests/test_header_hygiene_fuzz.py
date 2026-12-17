@@ -52,10 +52,7 @@ def _b_word(text: str) -> str:
 def _subject_oracle(text: str) -> str:
     """One space per run of breaks and the spaces around it, the other
     controls as "?", no bidi control. Character by character, not by
-    regex. A word giving U+FFFD, which a bad byte also gives, is kept as
-    written."""
-    if "\N{REPLACEMENT CHARACTER}" in text:
-        return _b_word(text)
+    regex."""
     out: list[str] = []
     i = 0
     while i < len(text):
@@ -110,11 +107,7 @@ class TestDisplayNameFuzzing:
         assert entry["email"] == "b@x.example"
         name = entry["name"] or ""
         assert not set(name) & (BIDI | CONTROLS | BREAKS)
-        if "\N{REPLACEMENT CHARACTER}" in text:
-            # Kept as written (``_subject_oracle``).
-            assert name == _b_word(text)
-        else:
-            assert name.count("?") >= sum(c in AS_QUESTION_MARK for c in text)
+        assert name.count("?") >= sum(c in AS_QUESTION_MARK for c in text)
 
 
 TYPE_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")

@@ -31,6 +31,11 @@ class TestNames:
             (b"application/pdf", [b'attachment; filename="a\\\\b"'], "a\\b"),
             (b"application/pdf", [b'attachment; filename="a\\"b.pdf"'], 'a"b.pdf'),
             (b"application/pdf", [b'attachment; filename="\xc3\xa9.pdf"'], "\xe9.pdf"),
+            (
+                b"application/pdf",
+                [b'attachment; filename="a\xef\xbf\xbd.pdf"'],
+                "a\N{REPLACEMENT CHARACTER}.pdf",
+            ),
             # RFC 2231.
             (b"application/pdf", [b"attachment; filename*=utf-8''a%41"], "aA"),
             (
@@ -156,6 +161,14 @@ class TestNames:
     def test_without_content_type(self):
         assert _read(b"", b"attachment; filename=a.pdf").filename == "a.pdf"
         assert _read(b"").filename is None
+
+    def test_two_content_types(self):
+        """The rule holds when the name is in Content-Disposition."""
+        disposition = dispositions.read(
+            ["attachment; filename=report.pdf"],
+            ["application/pdf", "application/pdf"],
+        )
+        assert disposition.filename is None
 
 
 class TestUnnamed:

@@ -13,6 +13,7 @@ import pytest
 from jmap_email import parse_email
 
 from core import factories, models
+from core.management.commands.reparse_messages import Command
 from core.mda.utils import message_snippet
 
 pytestmark = pytest.mark.django_db
@@ -104,6 +105,63 @@ def test_apply_writes_what_differs_and_only_once():
 
     assert writes == []
     assert "subject" not in output
+
+
+def test_a_correspondent_name_reads_as_the_parser_gives_it():
+    """A control is "?", as rspamd showed it, not deleted; a line break is a
+    space."""
+    correspondent = factories.CorrespondentFactory(email="c@example.com", name="ok")
+    models.Correspondent.objects.filter(id=correspondent.id).update(
+        name="inv\x01oice\r\nx"
+    )
+
+    _run("--apply")
+
+    correspondent.refresh_from_db()
+    assert correspondent.name == "inv?oice x"
+
+
+def test_a_correspondent_with_an_address_now_refused_is_reported_not_fatal():
+    """Saving the correspondent would validate its address and stop the run."""
+    correspondent = factories.CorrespondentFactory(email="c@example.com", name="ok")
+    models.Correspondent.objects.filter(id=correspondent.id).update(
+        email="=?utf-8?q?c?=@example.com", name=f"Carol{_RLO}"
+    )
+    _thread()
+
+    output, _writes = _run("--apply")
+
+    assert f"correspondent email no longer valid: 1 ({correspondent.id})" in output
+    correspondent.refresh_from_db()
+    assert correspondent.name == "Carol"
+    assert models.Message.objects.get().subject == "invoicefdp.exe"
+
+
+def test_a_message_split_away_during_the_run_is_left_to_the_next():
+    """Renamed with the thread it is in, so not under a thread it left."""
+    thread, message = _thread()
+    other = factories.ThreadFactory(subject=_OLD_SUBJECT)
+    check = Command._check  # pylint: disable=protected-access
+
+    def check_then_split(*args):
+        fields = check(*args)
+        models.Message.objects.filter(id=message.id).update(thread=other)
+        return fields
+
+    with patch.object(Command, "_check", staticmethod(check_then_split)):
+        output, _writes = _run("--apply")
+
+    assert f"moved to another thread, kept: 1 ({message.id})" in output
+    message.refresh_from_db()
+    assert message.subject == _OLD_SUBJECT
+
+    _run("--apply")
+
+    message.refresh_from_db()
+    other.refresh_from_db()
+    assert message.subject == other.subject == "invoicefdp.exe"
+    thread.refresh_from_db()
+    assert thread.subject == "invoicefdp.exe"
 
 
 def test_a_thread_subject_set_on_purpose_is_kept():

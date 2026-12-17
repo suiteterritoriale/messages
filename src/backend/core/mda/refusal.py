@@ -21,14 +21,18 @@ _MALFORMED_HEADER_SECTION_DETAILS = {
 # pieces differently. Readers also differ on a boundary that ends in a space
 # or "--", or holds a quote, a backslash, a ";" or a non-ASCII character, and
 # on delimiter lines in another case, after the closing one or after a lone
-# CR. jmap_email shows none of these messages.
+# CR, and on a nested multipart that reuses an enclosing boundary. jmap_email
+# shows none of these messages.
 _BOUNDARY_DETAILS = {
     "NoBoundaryInMultipartDefect": "A multipart has no boundary",
     "EncodedWordInBoundaryDefect": "A boundary holds an encoded word",
     "Rfc2231BoundaryDefect": "A boundary is written in RFC 2231 form",
     "InvalidBoundaryDefect": "A boundary is not one readers agree on",
     "AmbiguousDelimiterDefect": "A delimiter line may be read otherwise",
+    "BoundaryReuseAmbiguousStructure": "A nested multipart reuses a boundary",
 }
+# A multipart of a stored message shown without its parts.
+WITHHELD_STRUCTURE_DEFECTS = frozenset(_BOUNDARY_DETAILS)
 
 # A NUL ends a value or a field name for some readers and not for others
 # (Inbox Invasion, CCS '24). An attachment named with two extensions is

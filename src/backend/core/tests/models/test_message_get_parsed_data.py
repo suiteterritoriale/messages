@@ -190,6 +190,8 @@ class TestEncodingProblem:
             # Not UTF-8 though it says so: read in the fallback charset.
             (b"Content-Type: text/plain; charset=utf-8\r\n\r\ncaf\xe9\r\n", True),
             (b"Content-Type: text/plain; charset=utf-8\r\n\r\ncaf\xc3\xa9\r\n", False),
+            # A delimiter in another case: no part is shown.
+            (b"\r\nshown\r\n--B\r\n\r\nscanned apart\r\n", True),
         ],
     )
     def test_marker(self, part, flagged):

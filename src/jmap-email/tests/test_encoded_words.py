@@ -29,6 +29,8 @@ class TestDecode:
             # Encoded white space is kept; NEL too.
             (b"=?utf-8?Q?a=09b=0Ac?=", "a\tb\nc"),
             (b"=?utf-8?Q?a=C2=85b?=", "a\x85b"),
+            # A U+FFFD the sender wrote.
+            (b"=?utf-8?q?a=EF=BF=BDb?=", "a\N{REPLACEMENT CHARACTER}b"),
             # Raw bytes outside words are UTF-8.
             (b"caf\xc3\xa9", "caf\xe9"),
             (b"caf\xe9", "caf\N{REPLACEMENT CHARACTER}"),

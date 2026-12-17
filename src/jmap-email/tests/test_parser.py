@@ -445,6 +445,7 @@ class TestDateParsing:
             assert parsed is not None
             assert parsed["textBody"], f"body dropped for charset={charset}"
             assert parsed["bodyValues"]["1"]["isEncodingProblem"]
+            assert parsed["bodyValues"]["1"]["value"] == ""
             assert "secret body text" not in parsed["preview"]
 
     def test_out_of_range_date_does_not_lose_the_message(self):
@@ -2219,7 +2220,9 @@ class TestParserSecurityRegressions:
         """
         # Two valid base64 segments separated by newline. A bug would
         # truncate at the first ``==`` padding.
-        first = base64.b64encode(b"PART_ONE").rstrip(b"=") + b"=="
+        first = base64.b64encode(b"part")
+        assert first.endswith(b"==")
+        assert base64.b64decode(first, validate=True) == b"part"
         second = base64.b64encode(b"PART_TWO")
         body_b64 = first + b"\r\n" + second
         raw = (
@@ -5637,3 +5640,21 @@ class TestAttachmentContent:
         )
         parsed = _parse(raw)
         assert parsed["attachments"][0]["content"] == b"\\ud800\xff"
+
+
+class TestCleanDisplayName:
+    @pytest.mark.parametrize(
+        ("name", "clean"),
+        [
+            ("inv\x01oice", "inv?oice"),
+            ("a\r\n b\tc", "a b c"),
+            ("a b", "a b"),
+            ("Bob‮", "Bob"),
+            (" Bob ", "Bob"),
+        ],
+    )
+    def test_as_the_parser_gives_it(self, name, clean):
+        assert parser_module.clean_display_name(name) == clean
+        word = "=?utf-8?b?" + base64.b64encode(name.encode()).decode() + "?="
+        parsed = parse_email(f"From: {word} <a@x.example>\r\n\r\nx\r\n".encode())
+        assert parsed["from"][0]["name"] == clean
