@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Tooltip } from "@/features/ui/components/tooltip";
-import { IconType, IconSize, UserAvatar } from "@gouvfr-lasuite/ui-components";
+import { IconType, IconSize } from "@gouvfr-lasuite/ui-components";
 import { MessageDeliveryStatusChoices, MessageRecipient } from "@/features/api/gen/models";
 import { Badge } from "@/features/ui/components/badge";
 import { ContactChip, ContactChipDeliveryStatus, ContactChipDeliveryAction } from "@/features/ui/components/contact-chip";
@@ -11,6 +11,7 @@ import { ThreadMessageHeaderProps } from "./types";
 import ThreadMessageActions from "./thread-message-actions";
 import ThreadMessageRecipients from "./thread-message-recipients";
 import { ThreadMessageBanners } from "./thread-message-banners";
+import { ThreadMessageSenderAvatar } from "./thread-message-sender-avatar";
 import { useAuth } from "@/features/auth";
 import { Edit, Error as ErrorIcon } from "@gouvfr-lasuite/ui-components/icons";
 import { Icon } from "@/features/ui/components/icon";
@@ -134,7 +135,11 @@ const ThreadMessageHeader = ({
                 <div className="thread-message__header-content">
                     <div className="thread-message__header-content-avatar">
                         {message.is_unread && <span className="thread-message__read-indicator" aria-hidden="true" />}
-                        <UserAvatar fullName={message.sender.name || message.sender.email} />
+                        <ThreadMessageSenderAvatar
+                            sender={message.sender}
+                            // A photo would vouch for a sender whose address may be forged.
+                            withPhoto={!isUserSender && !isForgedSender && !isUnverifiedSender}
+                        />
                     </div>
                     <div className="thread-message__header-content-info">
                         <div className="thread-message__header-rows">

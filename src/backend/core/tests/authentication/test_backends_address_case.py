@@ -130,12 +130,12 @@ class TestAutojoinMailbox:
 
         assert models.Mailbox.objects.filter(domain=domain).count() == 1
 
-    def test_mailbox_contact_carries_the_folded_address(self, login, domain):
-        """The mailbox's own contact becomes its From header; keep it canonical."""
+    def test_mailbox_correspondent_carries_the_folded_address(self, login, domain):
+        """The mailbox's own correspondent becomes its From header; keep it canonical."""
         login(sub="sub-1", email="John.Doe@Example.com")
 
         mailbox = models.Mailbox.objects.get(domain=domain)
-        assert mailbox.contact.email == "john.doe@example.com"
+        assert mailbox.own_correspondent.email == "john.doe@example.com"
 
     def test_kelvin_sign_claim_logs_in_without_joining_the_mailbox(self, login, domain):
         """``nicK@`` (U+212A) must not reach ``nick@`` — and must not 500.

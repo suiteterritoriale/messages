@@ -140,23 +140,23 @@ def _create_test_mailboxes(
         domain=to_maildomain,
     )
 
-    # Create contacts for the mailboxes if they don't exist
-    from_contact, _ = models.Contact.objects.get_or_create(
+    # Create correspondents for the mailboxes if they don't exist
+    from_correspondent, _ = models.Correspondent.objects.get_or_create(
         email=str(from_mailbox), mailbox=from_mailbox, defaults={"name": from_local}
     )
 
-    to_contact, _ = models.Contact.objects.get_or_create(
+    to_correspondent, _ = models.Correspondent.objects.get_or_create(
         email=str(to_mailbox), mailbox=to_mailbox, defaults={"name": to_local}
     )
 
-    # Link contacts to mailboxes if not already linked
-    if not from_mailbox.contact:
-        from_mailbox.contact = from_contact
-        from_mailbox.save(update_fields=["contact"])
+    # Link correspondents to mailboxes if not already linked
+    if not from_mailbox.own_correspondent:
+        from_mailbox.own_correspondent = from_correspondent
+        from_mailbox.save(update_fields=["own_correspondent"])
 
-    if not to_mailbox.contact:
-        to_mailbox.contact = to_contact
-        to_mailbox.save(update_fields=["contact"])
+    if not to_mailbox.own_correspondent:
+        to_mailbox.own_correspondent = to_correspondent
+        to_mailbox.save(update_fields=["own_correspondent"])
 
     return from_mailbox, to_mailbox
 
@@ -257,7 +257,7 @@ def run_selfcheck() -> SelfCheckResult:
     }
 
     # Get configuration. Both addresses are ours, so fold them once here:
-    # everything downstream (mailbox lookup, sender contact match) compares
+    # everything downstream (mailbox lookup, sender correspondent match) compares
     # against the canonical form.
     from_email = normalize_address(settings.MESSAGES_SELFCHECK_FROM or "")
     to_email = normalize_address(settings.MESSAGES_SELFCHECK_TO or "")

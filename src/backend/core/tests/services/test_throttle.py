@@ -149,26 +149,30 @@ class TestCountExternalRecipients:
         """Test counting when all recipients are external."""
         # Create a message with external recipients
         mailbox = factories.MailboxFactory()
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email=f"sender@{mailbox.domain.name}"
         )
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
 
         # Add external recipients (domains not in our system)
-        external_contact1 = factories.ContactFactory(
+        external_correspondent1 = factories.CorrespondentFactory(
             mailbox=mailbox, email="user1@external.com"
         )
-        external_contact2 = factories.ContactFactory(
+        external_correspondent2 = factories.CorrespondentFactory(
             mailbox=mailbox, email="user2@otherdomain.org"
         )
-        factories.MessageRecipientFactory(message=message, contact=external_contact1)
-        factories.MessageRecipientFactory(message=message, contact=external_contact2)
+        factories.MessageRecipientFactory(
+            message=message, correspondent=external_correspondent1
+        )
+        factories.MessageRecipientFactory(
+            message=message, correspondent=external_correspondent2
+        )
 
         count = count_external_recipients(message)
         assert count == 2
@@ -180,7 +184,7 @@ class TestCountExternalRecipients:
         mailbox = factories.MailboxFactory(domain=domain)
         internal_mailbox = factories.MailboxFactory(domain=domain)
 
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox,
             email=f"{mailbox.local_part}@{domain.name}",
         )
@@ -188,16 +192,18 @@ class TestCountExternalRecipients:
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
 
         # Add internal recipient - use an actual mailbox email that exists
-        internal_contact = factories.ContactFactory(
+        internal_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox,
             email=f"{internal_mailbox.local_part}@{internal_mailbox.domain.name}",
         )
-        factories.MessageRecipientFactory(message=message, contact=internal_contact)
+        factories.MessageRecipientFactory(
+            message=message, correspondent=internal_correspondent
+        )
 
         count = count_external_recipients(message)
         assert count == 0
@@ -208,7 +214,7 @@ class TestCountExternalRecipients:
         mailbox = factories.MailboxFactory(domain=domain)
         internal_mailbox = factories.MailboxFactory(domain=domain)
 
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox,
             email=f"{mailbox.local_part}@{domain.name}",
         )
@@ -216,20 +222,24 @@ class TestCountExternalRecipients:
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
 
         # Add one internal and one external recipient
-        internal_contact = factories.ContactFactory(
+        internal_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox,
             email=f"{internal_mailbox.local_part}@{internal_mailbox.domain.name}",
         )
-        factories.MessageRecipientFactory(message=message, contact=internal_contact)
-        external_contact = factories.ContactFactory(
+        factories.MessageRecipientFactory(
+            message=message, correspondent=internal_correspondent
+        )
+        external_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email="user@external.com"
         )
-        factories.MessageRecipientFactory(message=message, contact=external_contact)
+        factories.MessageRecipientFactory(
+            message=message, correspondent=external_correspondent
+        )
 
         count = count_external_recipients(message)
         assert count == 1
@@ -246,20 +256,22 @@ class TestCheckAndIncrementThrottle:
     def test_no_throttle_configured(self):
         """Test that no throttling occurs when not configured."""
         mailbox = factories.MailboxFactory()
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email=f"sender@{mailbox.domain.name}"
         )
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
-        external_contact = factories.ContactFactory(
+        external_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email="user@external.com"
         )
-        factories.MessageRecipientFactory(message=message, contact=external_contact)
+        factories.MessageRecipientFactory(
+            message=message, correspondent=external_correspondent
+        )
 
         # Should not raise
         check_and_increment_throttle(mailbox, mailbox.domain, message)
@@ -271,20 +283,22 @@ class TestCheckAndIncrementThrottle:
     def test_mailbox_throttle_allows_under_limit(self):
         """Test that requests under the mailbox limit are allowed."""
         mailbox = factories.MailboxFactory()
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email=f"sender@{mailbox.domain.name}"
         )
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
-        external_contact = factories.ContactFactory(
+        external_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email="user@external.com"
         )
-        factories.MessageRecipientFactory(message=message, contact=external_contact)
+        factories.MessageRecipientFactory(
+            message=message, correspondent=external_correspondent
+        )
 
         # Should not raise - first request
         check_and_increment_throttle(mailbox, mailbox.domain, message)
@@ -296,23 +310,25 @@ class TestCheckAndIncrementThrottle:
     def test_mailbox_throttle_blocks_over_limit(self):
         """Test that requests over the mailbox limit are blocked."""
         mailbox = factories.MailboxFactory()
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email=f"sender@{mailbox.domain.name}"
         )
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
 
         # Add 3 external recipients - should exceed limit of 2
         for i in range(3):
-            contact = factories.ContactFactory(
+            correspondent = factories.CorrespondentFactory(
                 mailbox=mailbox, email=f"user{i}@external.com"
             )
-            factories.MessageRecipientFactory(message=message, contact=contact)
+            factories.MessageRecipientFactory(
+                message=message, correspondent=correspondent
+            )
 
         with pytest.raises(ThrottleLimitExceeded) as exc_info:
             check_and_increment_throttle(mailbox, mailbox.domain, message)
@@ -327,20 +343,22 @@ class TestCheckAndIncrementThrottle:
     def test_maildomain_throttle_allows_under_limit(self):
         """Test that requests under the maildomain limit are allowed."""
         mailbox = factories.MailboxFactory()
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email=f"sender@{mailbox.domain.name}"
         )
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
-        external_contact = factories.ContactFactory(
+        external_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email="user@external.com"
         )
-        factories.MessageRecipientFactory(message=message, contact=external_contact)
+        factories.MessageRecipientFactory(
+            message=message, correspondent=external_correspondent
+        )
 
         # Should not raise
         check_and_increment_throttle(mailbox, mailbox.domain, message)
@@ -352,23 +370,25 @@ class TestCheckAndIncrementThrottle:
     def test_maildomain_throttle_blocks_over_limit(self):
         """Test that requests over the maildomain limit are blocked."""
         mailbox = factories.MailboxFactory()
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email=f"sender@{mailbox.domain.name}"
         )
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
 
         # Add 3 external recipients - should exceed maildomain limit of 2
         for i in range(3):
-            contact = factories.ContactFactory(
+            correspondent = factories.CorrespondentFactory(
                 mailbox=mailbox, email=f"user{i}@external.com"
             )
-            factories.MessageRecipientFactory(message=message, contact=contact)
+            factories.MessageRecipientFactory(
+                message=message, correspondent=correspondent
+            )
 
         with pytest.raises(ThrottleLimitExceeded) as exc_info:
             check_and_increment_throttle(mailbox, mailbox.domain, message)
@@ -383,23 +403,25 @@ class TestCheckAndIncrementThrottle:
     def test_increments_counters(self):
         """Test that counters are incremented after successful check."""
         mailbox = factories.MailboxFactory()
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email=f"sender@{mailbox.domain.name}"
         )
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
 
         # Add 2 external recipients
         for i in range(2):
-            contact = factories.ContactFactory(
+            correspondent = factories.CorrespondentFactory(
                 mailbox=mailbox, email=f"user{i}@external.com"
             )
-            factories.MessageRecipientFactory(message=message, contact=contact)
+            factories.MessageRecipientFactory(
+                message=message, correspondent=correspondent
+            )
 
         # First call should succeed
         check_and_increment_throttle(mailbox, mailbox.domain, message)
@@ -419,7 +441,7 @@ class TestCheckAndIncrementThrottle:
         mailbox = factories.MailboxFactory(domain=domain)
         internal_mailbox = factories.MailboxFactory(domain=domain)
 
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox,
             email=f"{mailbox.local_part}@{domain.name}",
         )
@@ -427,16 +449,18 @@ class TestCheckAndIncrementThrottle:
         factories.ThreadAccessFactory(thread=thread, mailbox=mailbox)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
         )
 
         # Add only internal recipient - use an actual mailbox email
-        internal_contact = factories.ContactFactory(
+        internal_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox,
             email=f"{internal_mailbox.local_part}@{internal_mailbox.domain.name}",
         )
-        factories.MessageRecipientFactory(message=message, contact=internal_contact)
+        factories.MessageRecipientFactory(
+            message=message, correspondent=internal_correspondent
+        )
 
         # Should not raise and should not increment
         check_and_increment_throttle(mailbox, mailbox.domain, message)

@@ -1,4 +1,4 @@
-"""API ViewSet for Contact model."""
+"""API ViewSet for Correspondent model."""
 
 from django.db.models import Q
 
@@ -11,21 +11,21 @@ from core import enums, models
 from .. import permissions, serializers
 
 
-class ContactViewSet(
+class CorrespondentViewSet(
     viewsets.GenericViewSet,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
 ):
-    """ViewSet for Contact model."""
+    """ViewSet for Correspondent model."""
 
-    serializer_class = serializers.ContactSerializer
+    serializer_class = serializers.CorrespondentSerializer
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = None
 
     def get_permissions(self):
         """Hiding or showing a suggestion takes an editor role on the mailbox."""
         if self.action == "partial_update":
-            return [permissions.IsAllowedToChangeContactSuggestion()]
+            return [permissions.IsAllowedToChangeCorrespondentSuggestion()]
         return super().get_permissions()
 
     def get_selected_mailbox(self):
@@ -51,9 +51,9 @@ class ContactViewSet(
         ):
             mailbox = self.get_selected_mailbox()
             if mailbox is None:
-                return models.Contact.objects.none()
+                return models.Correspondent.objects.none()
             return (
-                models.Contact.objects.filter(
+                models.Correspondent.objects.filter(
                     Q(mailbox=mailbox) | Q(mailboxes__domain_id=mailbox.domain_id)
                 )
                 .distinct()
@@ -62,7 +62,7 @@ class ContactViewSet(
         user_mailbox_ids = self.request.user.mailbox_accesses.values_list(
             "mailbox_id", flat=True
         )
-        return models.Contact.objects.filter(mailbox_id__in=user_mailbox_ids)
+        return models.Correspondent.objects.filter(mailbox_id__in=user_mailbox_ids)
 
     @extend_schema(
         tags=["contacts"],
@@ -82,7 +82,7 @@ class ContactViewSet(
                 required=False,
             ),
         ],
-        responses=serializers.ContactSuggestionSerializer(many=True),
+        responses=serializers.CorrespondentSuggestionSerializer(many=True),
     )
     def list(self, request, *args, **kwargs):
         """
@@ -96,11 +96,11 @@ class ContactViewSet(
         - mailbox_id: Optional UUID to filter contacts by mailbox
         - q: Optional search query for name or email (case insensitive)
         """
-        contacts = self.get_queryset()
+        correspondents = self.get_queryset()
 
-        # extended_queryset will be used to store contacts from the same domain
+        # extended_queryset will be used to store correspondents from the same domain
         # as the selected mailbox
-        extended_queryset = models.Contact.objects.none()
+        extended_queryset = models.Correspondent.objects.none()
         selected_mailbox = None
         search_query = request.query_params.get("q", "")
 
@@ -119,12 +119,12 @@ class ContactViewSet(
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
-            # get all contacts of the selected mailbox
+            # get all correspondents of the selected mailbox
             selected_mailbox = mailbox_access.mailbox
-            contacts = contacts.filter(mailbox=selected_mailbox)
+            correspondents = correspondents.filter(mailbox=selected_mailbox)
 
-            # Every contact listed is hidden or shown for the selected mailbox,
-            # one of its domain through a contact of the mailbox's own.
+            # Every correspondent listed is hidden or shown for the selected mailbox,
+            # one of its domain through a correspondent of the mailbox's own.
             editable_mailbox_ids = (
                 {mailbox_access.mailbox_id}
                 if mailbox_access.role in enums.MAILBOX_ROLES_CAN_EDIT
@@ -137,41 +137,41 @@ class ContactViewSet(
                 ).values_list("mailbox_id", flat=True)
             )
 
-        # A contact is created for every address a received message carries
+        # A correspondent is created for every address a received message carries
         # (spam, newsletters, people in copy), so only the ones the mailbox
         # wrote to are worth suggesting. The hidden ones are listed too, an
         # address of the domain the mailbox never wrote to included.
         # Found from the messages the mailbox sent, their sender being one of
-        # its contacts, rather than from the recipients of its contacts: its
+        # its correspondents, rather than from the recipients of its correspondents: its
         # own address is one of every message it received. An EXISTS per
-        # contact, or'ed with the hidden ones, went through the recipients of
+        # correspondent, or'ed with the hidden ones, went through the recipients of
         # every mailbox and got the query JIT-compiled on each call.
         written_to = models.MessageRecipient.objects.filter(
-            message__sender__in=contacts,
+            message__sender__in=correspondents,
             message__is_sender=True,
             message__is_draft=False,
-        ).values("contact_id")
-        queryset = contacts.filter(Q(id__in=written_to) | Q(is_suggested=False))
+        ).values("correspondent_id")
+        queryset = correspondents.filter(Q(id__in=written_to) | Q(is_suggested=False))
 
         # filter by search query on name and email (multi-word)
         if search_query:
             queryset = self.filter_by_search(queryset, search_query)
 
         if selected_mailbox:
-            # get all contacts with same domain as the selected mailbox
-            extended_queryset = models.Contact.objects.filter(
+            # get all correspondents with same domain as the selected mailbox
+            extended_queryset = models.Correspondent.objects.filter(
                 mailboxes__domain_id=selected_mailbox.domain_id
             )
 
-            # some contacts from the same domain may appear in the contacts
+            # some correspondents from the same domain may appear in the correspondents
             # of the selected mailbox, so we need to exclude them
             extended_queryset = extended_queryset.exclude(
                 email__in=queryset.values_list("email", flat=True)
             )
             # an address hidden by the selected mailbox must not come back
-            # through the contact of the mailbox holding it in the same domain
+            # through the correspondent of the mailbox holding it in the same domain
             extended_queryset = extended_queryset.exclude(
-                email__in=models.Contact.objects.filter(
+                email__in=models.Correspondent.objects.filter(
                     mailbox=selected_mailbox, is_suggested=False
                 ).values_list("email", flat=True)
             )
@@ -184,7 +184,7 @@ class ContactViewSet(
         # finally merge base and extended querysets
         queryset = queryset.union(extended_queryset).order_by("name", "email")
         selected_mailbox_id = selected_mailbox.id if selected_mailbox else None
-        serializer = serializers.ContactSuggestionSerializer(
+        serializer = serializers.CorrespondentSuggestionSerializer(
             queryset,
             many=True,
             context={
@@ -209,14 +209,14 @@ class ContactViewSet(
                 required=False,
             ),
         ],
-        request=serializers.ContactSuggestionUpdateSerializer,
-        responses=serializers.ContactSuggestionSerializer,
+        request=serializers.CorrespondentSuggestionUpdateSerializer,
+        responses=serializers.CorrespondentSuggestionSerializer,
     )
     def partial_update(self, request, *args, **kwargs):
         """
         Hide a contact from the recipient suggestions of a mailbox, or show it
         again. Requires an editor role or above on that mailbox (see
-        ``IsAllowedToChangeContactSuggestion``).
+        ``IsAllowedToChangeCorrespondentSuggestion``).
 
         The mailbox is the one owning the contact, or the one given by
         ``mailbox_id``, which also lists the addresses of its domain. These are
@@ -227,35 +227,37 @@ class ContactViewSet(
         deleted instead as the messages it sent or received reference it. It
         is suggested again once a message is sent to it.
         """
-        serializer = serializers.ContactSuggestionUpdateSerializer(
+        serializer = serializers.CorrespondentSuggestionUpdateSerializer(
             data=request.data, partial=True
         )
         serializer.is_valid(raise_exception=True)
 
         # Out of the user's reach: 404. Without an editor role on the
         # mailbox: 403, from the permission.
-        contact = self.get_object()
-        mailbox = self.get_selected_mailbox() or contact.mailbox
+        correspondent = self.get_object()
+        mailbox = self.get_selected_mailbox() or correspondent.mailbox
 
-        own_contact = contact
-        if contact.mailbox_id != mailbox.id:
+        own_correspondent = correspondent
+        if correspondent.mailbox_id != mailbox.id:
             if serializer.validated_data.get("is_suggested") is False:
-                own_contact, _created = models.Contact.objects.get_or_create(
-                    mailbox=mailbox,
-                    email=contact.email,
-                    defaults={"name": contact.name},
+                own_correspondent, _created = (
+                    models.Correspondent.objects.get_or_create(
+                        mailbox=mailbox,
+                        email=correspondent.email,
+                        defaults={"name": correspondent.name},
+                    )
                 )
             else:
                 # Not hidden by the mailbox, the address is already suggested.
-                own_contact = models.Contact.objects.filter(
-                    mailbox=mailbox, email=contact.email
+                own_correspondent = models.Correspondent.objects.filter(
+                    mailbox=mailbox, email=correspondent.email
                 ).first()
-        if own_contact:
-            serializer.instance = own_contact
+        if own_correspondent:
+            serializer.instance = own_correspondent
             serializer.save()
 
-        output = serializers.ContactSuggestionSerializer(
-            own_contact or contact,
+        output = serializers.CorrespondentSuggestionSerializer(
+            own_correspondent or correspondent,
             context={
                 "editable_mailbox_ids": {mailbox.id},
                 "selected_mailbox_id": mailbox.id,

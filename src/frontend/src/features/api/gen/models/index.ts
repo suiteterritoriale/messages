@@ -6,6 +6,15 @@
  * OpenAPI spec version: 1.0.0 (v1.0)
  */
 
+export * from "./address_book_contact_create_request";
+export * from "./address_book_contact_lookup";
+export * from "./address_book_contact_lookup_contact";
+export * from "./address_book_entry";
+export * from "./address_book_entry_kind_enum";
+export * from "./address_book_entry_scope_enum";
+export * from "./address_book_find_contact_params";
+export * from "./address_book_group_members";
+export * from "./address_book_search_params";
 export * from "./admin_import_run";
 export * from "./admin_import_run_created_by";
 export * from "./admin_import_run_failure_reasons";
@@ -39,10 +48,10 @@ export * from "./config_retrieve200_servicemessage_link";
 export * from "./config_retrieve200_servicemessage_link_label";
 export * from "./config_retrieve200_servicemessage_message";
 export * from "./config_retrieve200_servicemessage_variant";
-export * from "./contact";
-export * from "./contact_suggestion";
 export * from "./contacts_list_params";
 export * from "./contacts_partial_update_params";
+export * from "./correspondent";
+export * from "./correspondent_suggestion";
 export * from "./delivery_status_update_response";
 export * from "./dnscheck_response";
 export * from "./dnscheck_result";
@@ -55,6 +64,7 @@ export * from "./draft_create403";
 export * from "./draft_create404";
 export * from "./draft_message_request_request";
 export * from "./draft_message_request_request_attachments_item";
+export * from "./draft_message_request_request_recipient_names";
 export * from "./draft_placeholders_retrieve200";
 export * from "./draft_update2400";
 export * from "./draft_update2403";
@@ -174,7 +184,7 @@ export * from "./paginated_mailbox_admin_list";
 export * from "./paginated_thread_list";
 export * from "./partial_drive_item";
 export * from "./patched_channel_request";
-export * from "./patched_contact_suggestion_update_request";
+export * from "./patched_correspondent_suggestion_update_request";
 export * from "./patched_import_update_request";
 export * from "./patched_label_request";
 export * from "./patched_mailbox_access_write_request";

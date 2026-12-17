@@ -14,19 +14,19 @@ from core.mda.inbound import deliver_inbound_message
 from core.mda.inbound_tasks import process_inbound_message_task
 
 
-def written_to(contact):
-    """Send a message from the mailbox of `contact` to it, so it gets suggested."""
+def written_to(correspondent):
+    """Send `correspondent` a message from its mailbox: it gets suggested, unless auto-replied."""
     message = factories.MessageFactory(
-        sender=factories.ContactFactory(mailbox=contact.mailbox),
+        sender=factories.CorrespondentFactory(mailbox=correspondent.mailbox),
         is_sender=True,
         is_draft=False,
     )
-    factories.MessageRecipientFactory(message=message, contact=contact)
-    return contact
+    factories.MessageRecipientFactory(message=message, correspondent=correspondent)
+    return correspondent
 
 
 @pytest.mark.django_db
-class TestContactViewSet:
+class TestCorrespondentViewSet:
     """Test the ContactViewSet."""
 
     def test_list_only_suggests_the_addresses_the_mailbox_wrote_to(self):
@@ -37,25 +37,29 @@ class TestContactViewSet:
             mailbox=mailbox, user=user, role=models.MailboxRoleChoices.EDITOR
         )
         written_to(
-            factories.ContactFactory(mailbox=mailbox, email="written@example.com")
+            factories.CorrespondentFactory(mailbox=mailbox, email="written@example.com")
         )
-        sender = factories.ContactFactory(mailbox=mailbox, email="sender@example.com")
+        sender = factories.CorrespondentFactory(
+            mailbox=mailbox, email="sender@example.com"
+        )
         received = factories.MessageFactory(sender=sender, is_sender=False)
         factories.MessageRecipientFactory(
             message=received,
-            contact=factories.ContactFactory(mailbox=mailbox, email="cc@example.com"),
+            correspondent=factories.CorrespondentFactory(
+                mailbox=mailbox, email="cc@example.com"
+            ),
         )
         factories.MessageRecipientFactory(
             message=factories.MessageFactory(
-                sender=factories.ContactFactory(mailbox=mailbox),
+                sender=factories.CorrespondentFactory(mailbox=mailbox),
                 is_sender=True,
                 is_draft=True,
             ),
-            contact=factories.ContactFactory(
+            correspondent=factories.CorrespondentFactory(
                 mailbox=mailbox, email="draft@example.com"
             ),
         )
-        factories.ContactFactory(mailbox=mailbox, email="orphan@example.com")
+        factories.CorrespondentFactory(mailbox=mailbox, email="orphan@example.com")
         client = APIClient()
         client.force_authenticate(user=user)
 
@@ -70,8 +74,8 @@ class TestContactViewSet:
         response = client.get(reverse("contacts-list"))
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
 
-    def test_list_contacts_no_access(self):
-        """User without access to the mailbox cannot access the list of contacts."""
+    def test_list_correspondents_no_access(self):
+        """User without access to the mailbox cannot access the list of correspondents."""
         user = factories.UserFactory()
         mailbox = factories.MailboxFactory()
         client = APIClient()
@@ -79,8 +83,8 @@ class TestContactViewSet:
         response = client.get(reverse("contacts-list"), {"mailbox_id": str(mailbox.id)})
         assert response.status_code == status.HTTP_403_FORBIDDEN
 
-    def test_list_contacts(self):
-        """Test listing all contacts for user's mailboxes."""
+    def test_list_correspondents(self):
+        """Test listing all correspondents for user's mailboxes."""
         # Create authenticated user with access to 2 mailboxes
         authenticated_user = factories.UserFactory()
         user_mailbox1 = factories.MailboxFactory()
@@ -99,61 +103,66 @@ class TestContactViewSet:
             role=models.MailboxRoleChoices.EDITOR,
         )
 
-        # Create contacts for user's mailboxes
-        contact1 = factories.ContactFactory(
+        # Create correspondents for user's mailboxes
+        correspondent1 = factories.CorrespondentFactory(
             mailbox=user_mailbox1, name="John Doe", email="john@example.com"
         )
-        contact2 = factories.ContactFactory(
+        correspondent2 = factories.CorrespondentFactory(
             mailbox=user_mailbox2, name="Jane Smith", email="jane@example.com"
         )
-        contact3 = factories.ContactFactory(
+        correspondent3 = factories.CorrespondentFactory(
             mailbox=user_mailbox2, name="Bob Wilson", email="bob@example.com"
         )
 
-        # Create contact for other mailbox (should not appear in results)
-        other_contact = factories.ContactFactory(
+        # Create correspondent for other mailbox (should not appear in results)
+        other_correspondent = factories.CorrespondentFactory(
             mailbox=other_mailbox, name="Other User", email="other@example.com"
         )
-        for contact in (contact1, contact2, contact3, other_contact):
-            written_to(contact)
+        for correspondent in (
+            correspondent1,
+            correspondent2,
+            correspondent3,
+            other_correspondent,
+        ):
+            written_to(correspondent)
 
         # Authenticate user
         client = APIClient()
         client.force_authenticate(user=authenticated_user)
 
-        # Get list of contacts
+        # Get list of correspondents
         response = client.get(reverse("contacts-list"))
         assert response.status_code == status.HTTP_200_OK
         assert len(response.data) == 3
 
         # Check response data (ordered by name, then email)
-        expected_contacts = [
+        expected_correspondents = [
             {
-                "id": str(contact3.id),
+                "id": str(correspondent3.id),
                 "name": "Bob Wilson",
                 "email": "bob@example.com",
                 "is_suggested": True,
                 "can_change_suggestion": True,
             },
             {
-                "id": str(contact2.id),
+                "id": str(correspondent2.id),
                 "name": "Jane Smith",
                 "email": "jane@example.com",
                 "is_suggested": True,
                 "can_change_suggestion": True,
             },
             {
-                "id": str(contact1.id),
+                "id": str(correspondent1.id),
                 "name": "John Doe",
                 "email": "john@example.com",
                 "is_suggested": True,
                 "can_change_suggestion": False,
             },
         ]
-        assert response.data == expected_contacts
+        assert response.data == expected_correspondents
 
-    def test_list_contacts_filter_by_mailbox(self):
-        """Test filtering contacts by mailbox ID."""
+    def test_list_correspondents_filter_by_mailbox(self):
+        """Test filtering correspondents by mailbox ID."""
         # Create authenticated user with access to 2 mailboxes
         authenticated_user = factories.UserFactory()
         user_mailbox1 = factories.MailboxFactory()
@@ -171,15 +180,15 @@ class TestContactViewSet:
             role=models.MailboxRoleChoices.EDITOR,
         )
 
-        # Create contacts for each mailbox
-        contact1 = factories.ContactFactory(
+        # Create correspondents for each mailbox
+        correspondent1 = factories.CorrespondentFactory(
             mailbox=user_mailbox1, name="John Doe", email="john@example.com"
         )
-        contact2 = factories.ContactFactory(
+        correspondent2 = factories.CorrespondentFactory(
             mailbox=user_mailbox2, name="Jane Smith", email="jane@example.com"
         )
-        written_to(contact1)
-        written_to(contact2)
+        written_to(correspondent1)
+        written_to(correspondent2)
 
         # Authenticate user
         client = APIClient()
@@ -191,7 +200,7 @@ class TestContactViewSet:
         )
         assert response.status_code == status.HTTP_200_OK
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact1.id)
+        assert response.data[0]["id"] == str(correspondent1.id)
 
         # Filter by second mailbox
         response = client.get(
@@ -199,12 +208,12 @@ class TestContactViewSet:
         )
         assert response.status_code == status.HTTP_200_OK
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact2.id)
+        assert response.data[0]["id"] == str(correspondent2.id)
 
-    def test_list_contacts_filter_by_mailbox_includes_domain_contacts(
+    def test_list_correspondents_filter_by_mailbox_includes_domain_correspondents(
         self, django_assert_num_queries
     ):
-        """Test filtering contacts by mailbox ID also includes contacts from other mailboxes in the same domain."""
+        """Test filtering correspondents by mailbox ID also includes correspondents from other mailboxes in the same domain."""
         # create a domain for authenticated user
         brigny_domain = factories.MailDomainFactory(name="brigny.fr")
 
@@ -224,69 +233,75 @@ class TestContactViewSet:
             user=dominique,
             role=models.MailboxRoleChoices.ADMIN,
         )
-        dominique_contact = factories.ContactFactory(
+        dominique_correspondent = factories.CorrespondentFactory(
             name="Dominique Durand", email="dominique.durand@brigny.fr"
         )
-        dominique_mailbox.contact = dominique_contact
+        dominique_mailbox.own_correspondent = dominique_correspondent
         dominique_mailbox.save()
 
         # Create 2 other mailboxes in the same domain
         alain_mailbox = factories.MailboxFactory(
             local_part="alain.verse", domain=brigny_domain
         )
-        alain_contact = factories.ContactFactory(
+        alain_correspondent = factories.CorrespondentFactory(
             name="Alain Verse", email="alain@brigny.fr"
         )
-        alain_mailbox.contact = alain_contact
+        alain_mailbox.own_correspondent = alain_correspondent
         alain_mailbox.save()
-        factories.ContactFactory.create_batch(
+        factories.CorrespondentFactory.create_batch(
             3, mailbox=alain_mailbox
-        )  # alain has 3 contacts in his mailbox
+        )  # alain has 3 correspondents in his mailbox
 
         michel_mailbox = factories.MailboxFactory(
             local_part="michel.chatel", domain=brigny_domain
         )
-        michel_contact = factories.ContactFactory(
+        michel_correspondent = factories.CorrespondentFactory(
             name="Michel Chatel", email="michel@brigny.fr"
         )
-        michel_mailbox.contact = michel_contact
+        michel_mailbox.own_correspondent = michel_correspondent
         michel_mailbox.save()
-        factories.ContactFactory.create_batch(
+        factories.CorrespondentFactory.create_batch(
             3, mailbox=michel_mailbox
-        )  # michel has 3 contacts in his mailbox
+        )  # michel has 3 correspondents in his mailbox
 
         sam_mailbox = factories.MailboxFactory(
             local_part="sam.suffit", domain=brigny_domain
         )
-        sam_contact = factories.ContactFactory(name="Sam Suffit", email="sam@brigny.fr")
-        sam_mailbox.contact = sam_contact
+        sam_correspondent = factories.CorrespondentFactory(
+            name="Sam Suffit", email="sam@brigny.fr"
+        )
+        sam_mailbox.own_correspondent = sam_correspondent
         sam_mailbox.save()
-        factories.ContactFactory.create_batch(
+        factories.CorrespondentFactory.create_batch(
             3, mailbox=sam_mailbox
-        )  # sam has 3 contacts in his mailbox
-        sam_contact_of_dominique = factories.ContactFactory(
+        )  # sam has 3 correspondents in his mailbox
+        sam_correspondent_of_dominique = factories.CorrespondentFactory(
             name="Sam Suffit :)", email="sam@brigny.fr"
         )
-        # Sam is Dominique contact too
-        dominique_mailbox.contacts.add(sam_contact_of_dominique)
+        # Sam is Dominique correspondent too
+        dominique_mailbox.correspondents.add(sam_correspondent_of_dominique)
 
-        # Dominique has some external contacts (other domains)
-        cecile_contact = factories.ContactFactory(
+        # Dominique has some external correspondents (other domains)
+        cecile_correspondent = factories.CorrespondentFactory(
             name="Cecile Troyen", email="cecile@otherdomain1.com"
         )
-        dominique_mailbox.contacts.add(cecile_contact)
-        jean_contact = factories.ContactFactory(
+        dominique_mailbox.correspondents.add(cecile_correspondent)
+        jean_correspondent = factories.CorrespondentFactory(
             name="Jean Bon", email="jean@otherdomain2.com"
         )
-        dominique_mailbox.contacts.add(jean_contact)
+        dominique_mailbox.correspondents.add(jean_correspondent)
         # Dominique wrote to them all; the mailboxes of the domain need not.
-        for contact in (sam_contact_of_dominique, cecile_contact, jean_contact):
-            written_to(contact)
+        for correspondent in (
+            sam_correspondent_of_dominique,
+            cecile_correspondent,
+            jean_correspondent,
+        ):
+            written_to(correspondent)
 
-        # create random contacts
-        factories.ContactFactory.create_batch(10)
+        # create random correspondents
+        factories.CorrespondentFactory.create_batch(10)
 
-        # Filter by first mailbox - should return all mailboxes contacts and contacts
+        # Filter by first mailbox - should return all mailboxes correspondents and correspondents
         # from same domain as user authenticated
         # search by name
         with django_assert_num_queries(2):
@@ -294,15 +309,17 @@ class TestContactViewSet:
                 reverse("contacts-list"), {"mailbox_id": str(dominique_mailbox.id)}
             )
         assert response.status_code == status.HTTP_200_OK
-        assert len(response.data) == 6  # 4 internal contacts + 2 external contacts
-        contact_ids = {c["id"] for c in response.data}
-        assert contact_ids == {
-            str(dominique_contact.id),
-            str(alain_contact.id),
-            str(michel_contact.id),
-            str(cecile_contact.id),
-            str(jean_contact.id),
-            str(sam_contact_of_dominique.id),
+        assert (
+            len(response.data) == 6
+        )  # 4 internal correspondents + 2 external correspondents
+        correspondent_ids = {c["id"] for c in response.data}
+        assert correspondent_ids == {
+            str(dominique_correspondent.id),
+            str(alain_correspondent.id),
+            str(michel_correspondent.id),
+            str(cecile_correspondent.id),
+            str(jean_correspondent.id),
+            str(sam_correspondent_of_dominique.id),
         }
 
         # search by name
@@ -317,11 +334,11 @@ class TestContactViewSet:
             )
         assert response.status_code == status.HTTP_200_OK
         assert len(response.data) == 1
-        contact_ids = {c["id"] for c in response.data}
-        assert contact_ids == {str(cecile_contact.id)}
+        correspondent_ids = {c["id"] for c in response.data}
+        assert correspondent_ids == {str(cecile_correspondent.id)}
 
-    def test_list_contacts_search_by_name(self):
-        """Test searching contacts by name (multi-words)."""
+    def test_list_correspondents_search_by_name(self):
+        """Test searching correspondents by name (multi-words)."""
         authenticated_user = factories.UserFactory()
         mailbox = factories.MailboxFactory()
         factories.MailboxAccessFactory(
@@ -329,36 +346,39 @@ class TestContactViewSet:
             user=authenticated_user,
             role=models.MailboxRoleChoices.EDITOR,
         )
-        contact1 = factories.ContactFactory(
+        correspondent1 = factories.CorrespondentFactory(
             mailbox=mailbox, name="John Doe", email="john@example.com"
         )
-        contact2 = factories.ContactFactory(
+        correspondent2 = factories.CorrespondentFactory(
             mailbox=mailbox, name="Jane Doe", email="jane@example.com"
         )
-        contact3 = factories.ContactFactory(
+        correspondent3 = factories.CorrespondentFactory(
             mailbox=mailbox, name="Bob Smith", email="bob@example.com"
         )
-        for contact in (contact1, contact2, contact3):
-            written_to(contact)
+        for correspondent in (correspondent1, correspondent2, correspondent3):
+            written_to(correspondent)
         client = APIClient()
         client.force_authenticate(user=authenticated_user)
         # One word : "Doe" => both Doe
         response = client.get(reverse("contacts-list"), {"q": "Doe"})
         assert response.status_code == 200
-        assert {c["id"] for c in response.data} == {str(contact1.id), str(contact2.id)}
+        assert {c["id"] for c in response.data} == {
+            str(correspondent1.id),
+            str(correspondent2.id),
+        }
         # Two words : "Jane Doe" => only Jane Doe
         response = client.get(reverse("contacts-list"), {"q": "Jane Doe"})
         assert response.status_code == 200
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact2.id)
+        assert response.data[0]["id"] == str(correspondent2.id)
         # Two words : "Doe John" => only John Doe
         response = client.get(reverse("contacts-list"), {"q": "Doe John"})
         assert response.status_code == 200
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact1.id)
+        assert response.data[0]["id"] == str(correspondent1.id)
 
-    def test_list_contacts_search_by_email(self):
-        """Test searching contacts by email (multi-words)."""
+    def test_list_correspondents_search_by_email(self):
+        """Test searching correspondents by email (multi-words)."""
         authenticated_user = factories.UserFactory()
         mailbox = factories.MailboxFactory()
         factories.MailboxAccessFactory(
@@ -366,36 +386,39 @@ class TestContactViewSet:
             user=authenticated_user,
             role=models.MailboxRoleChoices.EDITOR,
         )
-        contact1 = factories.ContactFactory(
+        correspondent1 = factories.CorrespondentFactory(
             mailbox=mailbox, name="John Doe", email="john.doe@example.com"
         )
-        contact2 = factories.ContactFactory(
+        correspondent2 = factories.CorrespondentFactory(
             mailbox=mailbox, name="Jane Smith", email="jane.smith@example.com"
         )
-        contact3 = factories.ContactFactory(
+        correspondent3 = factories.CorrespondentFactory(
             mailbox=mailbox, name="Bob Wilson", email="bob.wilson@test.com"
         )
-        for contact in (contact1, contact2, contact3):
-            written_to(contact)
+        for correspondent in (correspondent1, correspondent2, correspondent3):
+            written_to(correspondent)
         client = APIClient()
         client.force_authenticate(user=authenticated_user)
         # One word : "example.com" => both Doe
         response = client.get(reverse("contacts-list"), {"q": "example.com"})
         assert response.status_code == 200
-        assert {c["id"] for c in response.data} == {str(contact1.id), str(contact2.id)}
+        assert {c["id"] for c in response.data} == {
+            str(correspondent1.id),
+            str(correspondent2.id),
+        }
         # Two words : "jane example.com" => only Jane Smith
         response = client.get(reverse("contacts-list"), {"q": "jane example.com"})
         assert response.status_code == 200
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact2.id)
+        assert response.data[0]["id"] == str(correspondent2.id)
         # Two words : "john example.com" => only John Doe
         response = client.get(reverse("contacts-list"), {"q": "john example.com"})
         assert response.status_code == 200
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact1.id)
+        assert response.data[0]["id"] == str(correspondent1.id)
 
-    def test_list_contacts_search_combined(self):
-        """Test searching contacts with both mailbox filter and multi-words search query."""
+    def test_list_correspondents_search_combined(self):
+        """Test searching correspondents with both mailbox filter and multi-words search query."""
         authenticated_user = factories.UserFactory()
         mailbox1 = factories.MailboxFactory()
         mailbox2 = factories.MailboxFactory()
@@ -409,14 +432,14 @@ class TestContactViewSet:
             user=authenticated_user,
             role=models.MailboxRoleChoices.EDITOR,
         )
-        contact1 = factories.ContactFactory(
+        correspondent1 = factories.CorrespondentFactory(
             mailbox=mailbox1, name="John Doe", email="john@example.com"
         )
-        contact2 = factories.ContactFactory(
+        correspondent2 = factories.CorrespondentFactory(
             mailbox=mailbox2, name="John Smith", email="john@test.com"
         )
-        written_to(contact1)
-        written_to(contact2)
+        written_to(correspondent1)
+        written_to(correspondent2)
         client = APIClient()
         client.force_authenticate(user=authenticated_user)
         # One word : "John" in mailbox1 => John Doe
@@ -425,14 +448,14 @@ class TestContactViewSet:
         )
         assert response.status_code == 200
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact1.id)
+        assert response.data[0]["id"] == str(correspondent1.id)
         # Two words : "John Doe" in mailbox1 => John Doe
         response = client.get(
             reverse("contacts-list"), {"mailbox_id": str(mailbox1.id), "q": "John Doe"}
         )
         assert response.status_code == 200
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact1.id)
+        assert response.data[0]["id"] == str(correspondent1.id)
         # Two words : "John test.com" in mailbox2 => John Smith
         response = client.get(
             reverse("contacts-list"),
@@ -440,10 +463,10 @@ class TestContactViewSet:
         )
         assert response.status_code == 200
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact2.id)
+        assert response.data[0]["id"] == str(correspondent2.id)
 
-    def test_list_contacts_search_multiword(self):
-        """Test searching contacts with three words (first name, last name, email domain)."""
+    def test_list_correspondents_search_multiword(self):
+        """Test searching correspondents with three words (first name, last name, email domain)."""
         authenticated_user = factories.UserFactory()
         mailbox = factories.MailboxFactory()
         factories.MailboxAccessFactory(
@@ -451,24 +474,24 @@ class TestContactViewSet:
             user=authenticated_user,
             role=models.MailboxRoleChoices.EDITOR,
         )
-        contact1 = factories.ContactFactory(
+        correspondent1 = factories.CorrespondentFactory(
             mailbox=mailbox, name="John Doe", email="john.doe@example.com"
         )
-        contact2 = factories.ContactFactory(
+        correspondent2 = factories.CorrespondentFactory(
             mailbox=mailbox, name="Jane Doe", email="jane.doe@example.com"
         )
-        written_to(contact1)
-        written_to(contact2)
+        written_to(correspondent1)
+        written_to(correspondent2)
         client = APIClient()
         client.force_authenticate(user=authenticated_user)
         # Three words : "John Doe example.com" => only John Doe
         response = client.get(reverse("contacts-list"), {"q": "John Doe example.com"})
         assert response.status_code == 200
         assert len(response.data) == 1
-        assert response.data[0]["id"] == str(contact1.id)
+        assert response.data[0]["id"] == str(correspondent1.id)
 
-    def test_list_contacts_no_results(self):
-        """Test when no contacts match the search criteria."""
+    def test_list_correspondents_no_results(self):
+        """Test when no correspondents match the search criteria."""
         # Create authenticated user with access to a mailbox
         authenticated_user = factories.UserFactory()
         mailbox = factories.MailboxFactory()
@@ -478,9 +501,9 @@ class TestContactViewSet:
             role=models.MailboxRoleChoices.EDITOR,
         )
 
-        # Create a contact
+        # Create a correspondent
         written_to(
-            factories.ContactFactory(
+            factories.CorrespondentFactory(
                 mailbox=mailbox, name="John Doe", email="john@example.com"
             )
         )
@@ -489,13 +512,13 @@ class TestContactViewSet:
         client = APIClient()
         client.force_authenticate(user=authenticated_user)
 
-        # Search for non-existent contact
+        # Search for non-existent correspondent
         response = client.get(reverse("contacts-list"), {"q": "nonexistent"})
         assert response.status_code == status.HTTP_200_OK
         assert len(response.data) == 0
 
-    def test_retrieve_contact(self):
-        """Test retrieving a specific contact."""
+    def test_retrieve_correspondent(self):
+        """Test retrieving a specific correspondent."""
         # Create authenticated user with access to a mailbox
         authenticated_user = factories.UserFactory()
         mailbox = factories.MailboxFactory()
@@ -505,8 +528,8 @@ class TestContactViewSet:
             role=models.MailboxRoleChoices.EDITOR,
         )
 
-        # Create a contact
-        contact = factories.ContactFactory(
+        # Create a correspondent
+        correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, name="John Doe", email="john@example.com"
         )
 
@@ -514,46 +537,46 @@ class TestContactViewSet:
         client = APIClient()
         client.force_authenticate(user=authenticated_user)
 
-        # Retrieve the contact
+        # Retrieve the correspondent
         response = client.get(
-            reverse("contacts-detail", kwargs={"pk": str(contact.id)})
+            reverse("contacts-detail", kwargs={"pk": str(correspondent.id)})
         )
         assert response.status_code == status.HTTP_200_OK
         assert response.data == {
-            "id": str(contact.id),
+            "id": str(correspondent.id),
             "name": "John Doe",
             "email": "john@example.com",
         }
 
-    def test_retrieve_contact_unauthorized(self):
-        """Anonymous user cannot retrieve a contact."""
-        contact = factories.ContactFactory()
+    def test_retrieve_correspondent_unauthorized(self):
+        """Anonymous user cannot retrieve a correspondent."""
+        correspondent = factories.CorrespondentFactory()
         client = APIClient()
         response = client.get(
-            reverse("contacts-detail", kwargs={"pk": str(contact.id)})
+            reverse("contacts-detail", kwargs={"pk": str(correspondent.id)})
         )
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
 
-    def test_retrieve_contact_no_access(self):
-        """User without access to the mailbox cannot retrieve the contact."""
+    def test_retrieve_correspondent_no_access(self):
+        """User without access to the mailbox cannot retrieve the correspondent."""
         # Create user without access to the mailbox
         user = factories.UserFactory()
-        contact = factories.ContactFactory()
+        correspondent = factories.CorrespondentFactory()
 
         # Authenticate user
         client = APIClient()
         client.force_authenticate(user=user)
 
-        # Try to retrieve the contact
+        # Try to retrieve the correspondent
         response = client.get(
-            reverse("contacts-detail", kwargs={"pk": str(contact.id)})
+            reverse("contacts-detail", kwargs={"pk": str(correspondent.id)})
         )
         assert response.status_code == status.HTTP_404_NOT_FOUND
 
 
 @pytest.mark.django_db
-class TestContactHide:
-    """Test hiding a contact from the recipient suggestions, and showing it again."""
+class TestCorrespondentHide:
+    """Test hiding a correspondent from the recipient suggestions, and showing it again."""
 
     @staticmethod
     def _client_for_mailbox(mailbox, role=models.MailboxRoleChoices.EDITOR):
@@ -565,31 +588,36 @@ class TestContactHide:
         return client
 
     @staticmethod
-    def _patch(client, contact, data, mailbox=None):
-        """Call the partial update endpoint on `contact`, listed for `mailbox`."""
-        url = reverse("contacts-detail", kwargs={"pk": str(contact.id)})
+    def _patch(client, correspondent, data, mailbox=None):
+        """Call the partial update endpoint on `correspondent`, listed for `mailbox`."""
+        url = reverse("contacts-detail", kwargs={"pk": str(correspondent.id)})
         if mailbox:
             url = f"{url}?mailbox_id={mailbox.id}"
         return client.patch(url, data, format="json")
 
-    def _hide(self, client, contact, mailbox=None):
-        """Hide `contact` from the suggestions."""
-        return self._patch(client, contact, {"is_suggested": False}, mailbox)
+    def _hide(self, client, correspondent, mailbox=None):
+        """Hide `correspondent` from the suggestions."""
+        return self._patch(client, correspondent, {"is_suggested": False}, mailbox)
 
     @staticmethod
     def _colleague_of(mailbox, email="colleague@example.com"):
-        """Return the contact through which `mailbox` lists a mailbox of its domain."""
+        """Return the correspondent through which `mailbox` lists a mailbox of its domain."""
         colleague = factories.MailboxFactory(domain=mailbox.domain)
-        colleague.contact = factories.ContactFactory(mailbox=colleague, email=email)
+        colleague.own_correspondent = factories.CorrespondentFactory(
+            mailbox=colleague, email=email
+        )
         colleague.save()
-        return colleague.contact
+        return colleague.own_correspondent
 
     @staticmethod
     def _listed(client, mailbox):
         """Return the `is_suggested` flag of each email the list endpoint returns."""
         response = client.get(reverse("contacts-list"), {"mailbox_id": str(mailbox.id)})
         assert response.status_code == status.HTTP_200_OK
-        return {contact["email"]: contact["is_suggested"] for contact in response.data}
+        return {
+            correspondent["email"]: correspondent["is_suggested"]
+            for correspondent in response.data
+        }
 
     def _suggested_emails(self, client, mailbox):
         """Return the emails the list endpoint suggests for `mailbox`."""
@@ -599,95 +627,97 @@ class TestContactHide:
             if suggested
         ]
 
-    def test_show_contact_again(self):
-        """Showing a hidden contact suggests it again."""
+    def test_show_correspondent_again(self):
+        """Showing a hidden correspondent suggests it again."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox)
-        contact = written_to(
-            factories.ContactFactory(mailbox=mailbox, email="old@example.com")
+        correspondent = written_to(
+            factories.CorrespondentFactory(mailbox=mailbox, email="old@example.com")
         )
-        self._hide(client, contact)
+        self._hide(client, correspondent)
 
-        response = self._patch(client, contact, {"is_suggested": True})
+        response = self._patch(client, correspondent, {"is_suggested": True})
 
         assert response.status_code == status.HTTP_200_OK
         assert response.data["is_suggested"] is True
         assert self._suggested_emails(client, mailbox) == ["old@example.com"]
 
-    def test_hidden_contact_is_listed_for_search(self):
-        """A hidden contact stays listed, flagged, so a search can still find it."""
+    def test_hidden_correspondent_is_listed_for_search(self):
+        """A hidden correspondent stays listed, flagged, so a search can still find it."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox)
-        contact = written_to(
-            factories.ContactFactory(mailbox=mailbox, email="old@example.com")
+        correspondent = written_to(
+            factories.CorrespondentFactory(mailbox=mailbox, email="old@example.com")
         )
 
-        response = self._hide(client, contact)
+        response = self._hide(client, correspondent)
 
         assert response.data == {
-            "id": str(contact.id),
-            "name": contact.name,
+            "id": str(correspondent.id),
+            "name": correspondent.name,
             "email": "old@example.com",
             "is_suggested": False,
             "can_change_suggestion": True,
         }
         assert self._listed(client, mailbox) == {"old@example.com": False}
 
-    def test_update_contact_payload(self):
+    def test_update_correspondent_payload(self):
         """Only the flag can change: a missing one is a no-op, a wrong one a 400."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox)
-        contact = factories.ContactFactory(mailbox=mailbox, email="old@example.com")
+        correspondent = factories.CorrespondentFactory(
+            mailbox=mailbox, email="old@example.com"
+        )
 
-        response = self._patch(client, contact, {"email": "new@example.com"})
+        response = self._patch(client, correspondent, {"email": "new@example.com"})
         assert response.status_code == status.HTTP_200_OK
-        response = self._patch(client, contact, {"is_suggested": "maybe"})
+        response = self._patch(client, correspondent, {"is_suggested": "maybe"})
         assert response.status_code == status.HTTP_400_BAD_REQUEST
 
-        contact.refresh_from_db()
-        assert contact.email == "old@example.com"
-        assert contact.is_suggested is True
+        correspondent.refresh_from_db()
+        assert correspondent.email == "old@example.com"
+        assert correspondent.is_suggested is True
 
     @pytest.mark.parametrize("method", ["put", "delete"])
-    def test_contact_cannot_be_replaced_or_deleted(self, method):
-        """A contact is referenced by its messages: deleting it would delete them."""
+    def test_correspondent_cannot_be_replaced_or_deleted(self, method):
+        """A correspondent is referenced by its messages: deleting it would delete them."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox)
-        contact = factories.ContactFactory(mailbox=mailbox)
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
         response = getattr(client, method)(
-            reverse("contacts-detail", kwargs={"pk": str(contact.id)})
+            reverse("contacts-detail", kwargs={"pk": str(correspondent.id)})
         )
 
         assert response.status_code == status.HTTP_405_METHOD_NOT_ALLOWED
-        assert models.Contact.objects.filter(pk=contact.pk).exists()
+        assert models.Correspondent.objects.filter(pk=correspondent.pk).exists()
 
-    def test_hide_contact_anonymous(self):
-        """Anonymous user cannot hide a contact."""
-        contact = factories.ContactFactory()
-        response = self._hide(APIClient(), contact)
+    def test_hide_correspondent_anonymous(self):
+        """Anonymous user cannot hide a correspondent."""
+        correspondent = factories.CorrespondentFactory()
+        response = self._hide(APIClient(), correspondent)
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
-        contact.refresh_from_db()
-        assert contact.is_suggested is True
+        correspondent.refresh_from_db()
+        assert correspondent.is_suggested is True
 
-    def test_hide_contact_no_access(self):
-        """A contact of a mailbox the user cannot access does not exist for them."""
+    def test_hide_correspondent_no_access(self):
+        """A correspondent of a mailbox the user cannot access does not exist for them."""
         client = self._client_for_mailbox(factories.MailboxFactory())
-        contact = factories.ContactFactory()
-        response = self._hide(client, contact)
+        correspondent = factories.CorrespondentFactory()
+        response = self._hide(client, correspondent)
         assert response.status_code == status.HTTP_404_NOT_FOUND
-        contact.refresh_from_db()
-        assert contact.is_suggested is True
+        correspondent.refresh_from_db()
+        assert correspondent.is_suggested is True
 
-    def test_hide_contact_viewer(self):
+    def test_hide_correspondent_viewer(self):
         """A viewer of the mailbox cannot change what its users get suggested."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox, models.MailboxRoleChoices.VIEWER)
-        contact = factories.ContactFactory(mailbox=mailbox)
-        response = self._hide(client, contact)
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+        response = self._hide(client, correspondent)
         assert response.status_code == status.HTTP_403_FORBIDDEN
-        contact.refresh_from_db()
-        assert contact.is_suggested is True
+        correspondent.refresh_from_db()
+        assert correspondent.is_suggested is True
 
     @pytest.mark.parametrize(
         "role",
@@ -697,89 +727,97 @@ class TestContactHide:
             models.MailboxRoleChoices.ADMIN,
         ],
     )
-    def test_hide_contact_hides_it_from_suggestions(self, role):
-        """The contact stops being suggested, for every user of the mailbox."""
+    def test_hide_correspondent_hides_it_from_suggestions(self, role):
+        """The correspondent stops being suggested, for every user of the mailbox."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox, role)
         other_client = self._client_for_mailbox(mailbox)
-        contact = written_to(
-            factories.ContactFactory(mailbox=mailbox, email="old@example.com")
+        correspondent = written_to(
+            factories.CorrespondentFactory(mailbox=mailbox, email="old@example.com")
         )
-        written_to(factories.ContactFactory(mailbox=mailbox, email="kept@example.com"))
+        written_to(
+            factories.CorrespondentFactory(mailbox=mailbox, email="kept@example.com")
+        )
 
-        response = self._hide(client, contact)
+        response = self._hide(client, correspondent)
 
         assert response.status_code == status.HTTP_200_OK
-        contact.refresh_from_db()
-        assert contact.is_suggested is False
+        correspondent.refresh_from_db()
+        assert correspondent.is_suggested is False
         assert self._suggested_emails(client, mailbox) == ["kept@example.com"]
         assert self._suggested_emails(other_client, mailbox) == ["kept@example.com"]
 
-    def test_hide_contact_keeps_its_messages(self):
+    def test_hide_correspondent_keeps_its_messages(self):
         """Neither the messages it sent nor the ones it received are affected."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox)
-        contact = factories.ContactFactory(mailbox=mailbox)
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
         thread = factories.ThreadFactory()
-        sent = factories.MessageFactory(thread=thread, sender=contact)
+        sent = factories.MessageFactory(thread=thread, sender=correspondent)
         received = factories.MessageFactory(thread=thread)
-        recipient = factories.MessageRecipientFactory(message=received, contact=contact)
+        recipient = factories.MessageRecipientFactory(
+            message=received, correspondent=correspondent
+        )
 
-        response = self._hide(client, contact)
+        response = self._hide(client, correspondent)
 
         assert response.status_code == status.HTTP_200_OK
-        assert models.Contact.objects.filter(pk=contact.pk).exists()
+        assert models.Correspondent.objects.filter(pk=correspondent.pk).exists()
         assert models.Message.objects.filter(pk=sent.pk).exists()
         assert models.MessageRecipient.objects.filter(pk=recipient.pk).exists()
 
-    def test_hide_contact_with_a_legacy_invalid_address(self):
+    def test_hide_correspondent_with_a_legacy_invalid_address(self):
         """An address the current validator refuses can still be hidden."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox)
-        contact = factories.ContactFactory(mailbox=mailbox)
-        models.Contact.objects.filter(pk=contact.pk).update(email="not, an address")
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+        models.Correspondent.objects.filter(pk=correspondent.pk).update(
+            email="not, an address"
+        )
 
-        response = self._hide(client, contact)
+        response = self._hide(client, correspondent)
 
         assert response.status_code == status.HTTP_200_OK
-        contact.refresh_from_db()
-        assert contact.is_suggested is False
+        correspondent.refresh_from_db()
+        assert correspondent.is_suggested is False
 
-    def test_hide_contact_already_hidden(self):
+    def test_hide_correspondent_already_hidden(self):
         """Hiding twice (e.g. from two tabs) is not an error."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox)
-        contact = factories.ContactFactory(mailbox=mailbox)
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
         for _ in range(2):
-            response = self._hide(client, contact)
+            response = self._hide(client, correspondent)
             assert response.status_code == status.HTTP_200_OK
 
-    def test_hidden_contact_is_still_retrievable(self):
+    def test_hidden_correspondent_is_still_retrievable(self):
         """Hiding only concerns suggestions."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox)
-        contact = factories.ContactFactory(mailbox=mailbox)
-        self._hide(client, contact)
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+        self._hide(client, correspondent)
 
         response = client.get(
-            reverse("contacts-detail", kwargs={"pk": str(contact.id)})
+            reverse("contacts-detail", kwargs={"pk": str(correspondent.id)})
         )
         assert response.status_code == status.HTTP_200_OK
 
-    def test_saving_a_draft_does_not_bring_a_hidden_contact_back(self):
+    def test_saving_a_draft_does_not_bring_a_hidden_correspondent_back(self):
         """Only sending counts: a draft may never leave, or still carry a typo."""
         mailbox = factories.MailboxFactory()
         client = self._client_for_mailbox(mailbox, models.MailboxRoleChoices.SENDER)
-        contact = factories.ContactFactory(mailbox=mailbox, email="old@example.com")
-        self._hide(client, contact)
+        correspondent = factories.CorrespondentFactory(
+            mailbox=mailbox, email="old@example.com"
+        )
+        self._hide(client, correspondent)
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
         )
         draft = factories.MessageFactory(
             thread=thread,
-            sender=factories.ContactFactory(mailbox=mailbox),
+            sender=factories.CorrespondentFactory(mailbox=mailbox),
             is_draft=True,
         )
 
@@ -794,16 +832,20 @@ class TestContactHide:
         )
 
         assert response.status_code == status.HTTP_200_OK
-        assert draft.recipients.get().contact_id == contact.id
-        contact.refresh_from_db()
-        assert contact.is_suggested is False
+        assert draft.recipients.get().correspondent_id == correspondent.id
+        correspondent.refresh_from_db()
+        assert correspondent.is_suggested is False
 
     @patch("core.mda.spam.call_rspamd", return_value=("no action", None, None))
-    def test_receiving_a_message_does_not_bring_a_hidden_contact_back(self, _rspamd):
+    def test_receiving_a_message_does_not_bring_a_hidden_correspondent_back(
+        self, _rspamd
+    ):
         """A sender the user got rid of must not return by writing again."""
         mailbox = factories.MailboxFactory()
-        contact = factories.ContactFactory(mailbox=mailbox, email="old@example.com")
-        self._hide(self._client_for_mailbox(mailbox), contact)
+        correspondent = factories.CorrespondentFactory(
+            mailbox=mailbox, email="old@example.com"
+        )
+        self._hide(self._client_for_mailbox(mailbox), correspondent)
         recipient = str(mailbox)
 
         with patch("core.mda.inbound.process_inbound_message_task.delay"):
@@ -828,21 +870,23 @@ class TestContactHide:
         process_inbound_message_task.apply(args=[str(inbound.id)])
 
         message = models.Message.objects.get(thread__accesses__mailbox=mailbox)
-        assert message.sender_id == contact.id
-        contact.refresh_from_db()
-        assert contact.is_suggested is False
+        assert message.sender_id == correspondent.id
+        correspondent.refresh_from_db()
+        assert correspondent.is_suggested is False
 
     def test_hidden_address_does_not_come_back_through_the_domain(self):
         """The copy a colleague's mailbox holds must not replace the hidden one."""
         domain = factories.MailDomainFactory()
         mailbox = factories.MailboxFactory(domain=domain)
         colleague = factories.MailboxFactory(domain=domain)
-        colleague.contact = factories.ContactFactory(
+        colleague.own_correspondent = factories.CorrespondentFactory(
             mailbox=colleague, email="colleague@example.com"
         )
         colleague.save()
         local_copy = written_to(
-            factories.ContactFactory(mailbox=mailbox, email="colleague@example.com")
+            factories.CorrespondentFactory(
+                mailbox=mailbox, email="colleague@example.com"
+            )
         )
         client = self._client_for_mailbox(mailbox)
         assert self._suggested_emails(client, mailbox) == ["colleague@example.com"]
@@ -856,26 +900,28 @@ class TestContactHide:
         domain = factories.MailDomainFactory()
         mailbox = factories.MailboxFactory(domain=domain)
         colleague = factories.MailboxFactory(domain=domain)
-        colleague.contact = factories.ContactFactory(
+        colleague.own_correspondent = factories.CorrespondentFactory(
             mailbox=colleague, email="colleague@example.com"
         )
         colleague.save()
-        self._hide(self._client_for_mailbox(colleague), colleague.contact)
+        self._hide(self._client_for_mailbox(colleague), colleague.own_correspondent)
 
         client = self._client_for_mailbox(mailbox)
         # Listed as suggested: it must not land among the hidden suggestions.
         assert self._listed(client, mailbox) == {"colleague@example.com": True}
 
-    def test_list_tells_which_contacts_can_be_hidden(self):
+    def test_list_tells_which_correspondents_can_be_hidden(self):
         """Every suggestion of the selected mailbox, for those who can edit it."""
         domain = factories.MailDomainFactory()
         mailbox = factories.MailboxFactory(domain=domain)
         colleague = factories.MailboxFactory(domain=domain)
-        colleague.contact = factories.ContactFactory(
+        colleague.own_correspondent = factories.CorrespondentFactory(
             mailbox=colleague, email="colleague@example.com"
         )
         colleague.save()
-        written_to(factories.ContactFactory(mailbox=mailbox, email="own@example.com"))
+        written_to(
+            factories.CorrespondentFactory(mailbox=mailbox, email="own@example.com")
+        )
 
         user = factories.UserFactory()
         access = factories.MailboxAccessFactory(
@@ -908,91 +954,93 @@ class TestContactHide:
         }
 
     def test_hide_an_address_of_the_domain(self):
-        """The mailbox gets a hidden contact of its own, the colleague's is left as is."""
+        """The mailbox gets a hidden correspondent of its own, the colleague's is left as is."""
         mailbox = factories.MailboxFactory()
-        colleague_contact = self._colleague_of(mailbox)
+        colleague_correspondent = self._colleague_of(mailbox)
         client = self._client_for_mailbox(mailbox)
 
-        response = self._hide(client, colleague_contact, mailbox)
+        response = self._hide(client, colleague_correspondent, mailbox)
 
         assert response.status_code == status.HTTP_200_OK
         assert response.data["is_suggested"] is False
-        own_contact = models.Contact.objects.get(
+        own_correspondent = models.Correspondent.objects.get(
             mailbox=mailbox, email="colleague@example.com"
         )
-        assert response.data["id"] == str(own_contact.id)
-        assert own_contact.is_suggested is False
-        colleague_contact.refresh_from_db()
-        assert colleague_contact.is_suggested is True
+        assert response.data["id"] == str(own_correspondent.id)
+        assert own_correspondent.is_suggested is False
+        colleague_correspondent.refresh_from_db()
+        assert colleague_correspondent.is_suggested is True
         # Listed as hidden, so that a search finds it to show it again.
         assert self._listed(client, mailbox) == {"colleague@example.com": False}
 
     def test_show_an_address_of_the_domain_again(self):
         """Shown again, the address is suggested through the domain once more."""
         mailbox = factories.MailboxFactory()
-        colleague_contact = self._colleague_of(mailbox)
+        colleague_correspondent = self._colleague_of(mailbox)
         client = self._client_for_mailbox(mailbox)
-        self._hide(client, colleague_contact, mailbox)
-        own_contact = models.Contact.objects.get(
+        self._hide(client, colleague_correspondent, mailbox)
+        own_correspondent = models.Correspondent.objects.get(
             mailbox=mailbox, email="colleague@example.com"
         )
 
-        response = self._patch(client, own_contact, {"is_suggested": True}, mailbox)
+        response = self._patch(
+            client, own_correspondent, {"is_suggested": True}, mailbox
+        )
 
         assert response.status_code == status.HTTP_200_OK
         assert response.data["is_suggested"] is True
         assert self._listed(client, mailbox) == {"colleague@example.com": True}
 
-    def test_hide_an_address_of_the_domain_the_mailbox_has_a_contact_for(self):
-        """A contact the mailbox already holds for the address is hidden, not doubled."""
+    def test_hide_an_address_of_the_domain_the_mailbox_has_a_correspondent_for(self):
+        """A correspondent the mailbox already holds for the address is hidden, not doubled."""
         mailbox = factories.MailboxFactory()
-        colleague_contact = self._colleague_of(mailbox)
+        colleague_correspondent = self._colleague_of(mailbox)
         # Created by a message received from the colleague, never written to.
-        own_contact = factories.ContactFactory(
+        own_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email="colleague@example.com"
         )
         client = self._client_for_mailbox(mailbox)
 
-        self._hide(client, colleague_contact, mailbox)
+        self._hide(client, colleague_correspondent, mailbox)
 
-        own_contacts = models.Contact.objects.filter(
+        own_correspondents = models.Correspondent.objects.filter(
             mailbox=mailbox, email="colleague@example.com"
         )
-        assert list(own_contacts) == [own_contact]
-        own_contact.refresh_from_db()
-        assert own_contact.is_suggested is False
+        assert list(own_correspondents) == [own_correspondent]
+        own_correspondent.refresh_from_db()
+        assert own_correspondent.is_suggested is False
 
     def test_show_an_address_of_the_domain_not_hidden(self):
-        """Nothing to do: no contact gets created for the mailbox."""
+        """Nothing to do: no correspondent gets created for the mailbox."""
         mailbox = factories.MailboxFactory()
-        colleague_contact = self._colleague_of(mailbox)
+        colleague_correspondent = self._colleague_of(mailbox)
         client = self._client_for_mailbox(mailbox)
 
         response = self._patch(
-            client, colleague_contact, {"is_suggested": True}, mailbox
+            client, colleague_correspondent, {"is_suggested": True}, mailbox
         )
 
         assert response.status_code == status.HTTP_200_OK
         assert response.data["is_suggested"] is True
-        assert not models.Contact.objects.filter(mailbox=mailbox).exists()
+        assert not models.Correspondent.objects.filter(mailbox=mailbox).exists()
 
     def test_hide_an_address_of_the_domain_viewer(self):
         """Reading the mailbox is not enough, and nothing gets created."""
         mailbox = factories.MailboxFactory()
-        colleague_contact = self._colleague_of(mailbox)
+        colleague_correspondent = self._colleague_of(mailbox)
         client = self._client_for_mailbox(
             mailbox, role=models.MailboxRoleChoices.VIEWER
         )
 
-        response = self._hide(client, colleague_contact, mailbox)
+        response = self._hide(client, colleague_correspondent, mailbox)
 
         assert response.status_code == status.HTTP_403_FORBIDDEN
-        assert not models.Contact.objects.filter(mailbox=mailbox).exists()
+        assert not models.Correspondent.objects.filter(mailbox=mailbox).exists()
 
-    def test_hide_a_contact_the_mailbox_does_not_list(self):
-        """Only the contacts of the mailbox and the addresses of its domain."""
+    def test_hide_a_correspondent_the_mailbox_does_not_list(self):
+        """Only the correspondents of the mailbox and the addresses of its domain."""
         mailbox = factories.MailboxFactory()
-        stranger = factories.ContactFactory(email="stranger@example.com")
+        stranger = factories.CorrespondentFactory(email="stranger@example.com")
         client = self._client_for_mailbox(mailbox)
 
         response = self._hide(client, stranger, mailbox)
@@ -1004,10 +1052,10 @@ class TestContactHide:
     def test_hide_for_a_mailbox_out_of_reach(self):
         """The mailbox the address is hidden for must be one of the user's."""
         mailbox = factories.MailboxFactory()
-        colleague_contact = self._colleague_of(mailbox)
+        colleague_correspondent = self._colleague_of(mailbox)
         client = self._client_for_mailbox(factories.MailboxFactory())
 
-        response = self._hide(client, colleague_contact, mailbox)
+        response = self._hide(client, colleague_correspondent, mailbox)
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
-        assert not models.Contact.objects.filter(mailbox=mailbox).exists()
+        assert not models.Correspondent.objects.filter(mailbox=mailbox).exists()

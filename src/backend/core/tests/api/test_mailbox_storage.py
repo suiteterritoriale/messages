@@ -85,14 +85,14 @@ def test_storage_formula_and_largest_threads(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
     thread_small = factories.ThreadFactory(subject="small")
     factories.ThreadAccessFactory(
         mailbox=mailbox, thread=thread_small, role=models.ThreadAccessRoleChoices.EDITOR
     )
     msg_small = factories.MessageFactory(
-        thread=thread_small, sender=contact, raw_mime=b"s" * 100
+        thread=thread_small, sender=correspondent, raw_mime=b"s" * 100
     )
 
     thread_big = factories.ThreadFactory(subject="big", messaged_at=timezone.now())
@@ -101,10 +101,10 @@ def test_storage_formula_and_largest_threads(settings):
     )
     # Distinct content so the blobs are not deduplicated by sha256.
     msg_big1 = factories.MessageFactory(
-        thread=thread_big, sender=contact, raw_mime=b"b" * 5000
+        thread=thread_big, sender=correspondent, raw_mime=b"b" * 5000
     )
     msg_big2 = factories.MessageFactory(
-        thread=thread_big, sender=contact, raw_mime=b"c" * 5000
+        thread=thread_big, sender=correspondent, raw_mime=b"c" * 5000
     )
     att = factories.AttachmentFactory(mailbox=mailbox, blob_size=500, message=msg_big1)
 
@@ -146,13 +146,15 @@ def test_trashed_and_spam_storage(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
     live_thread = factories.ThreadFactory(subject="live")
     factories.ThreadAccessFactory(
         mailbox=mailbox, thread=live_thread, role=models.ThreadAccessRoleChoices.EDITOR
     )
-    factories.MessageFactory(thread=live_thread, sender=contact, raw_mime=b"live" * 100)
+    factories.MessageFactory(
+        thread=live_thread, sender=correspondent, raw_mime=b"live" * 100
+    )
 
     trashed_thread = factories.ThreadFactory(subject="trashed", is_trashed=True)
     factories.ThreadAccessFactory(
@@ -161,7 +163,10 @@ def test_trashed_and_spam_storage(settings):
         role=models.ThreadAccessRoleChoices.EDITOR,
     )
     trashed_msg = factories.MessageFactory(
-        thread=trashed_thread, sender=contact, raw_mime=b"trash" * 100, is_trashed=True
+        thread=trashed_thread,
+        sender=correspondent,
+        raw_mime=b"trash" * 100,
+        is_trashed=True,
     )
 
     spam_thread = factories.ThreadFactory(subject="spam", is_spam=True)
@@ -169,7 +174,7 @@ def test_trashed_and_spam_storage(settings):
         mailbox=mailbox, thread=spam_thread, role=models.ThreadAccessRoleChoices.EDITOR
     )
     spam_msg = factories.MessageFactory(
-        thread=spam_thread, sender=contact, raw_mime=b"spam" * 100, is_spam=True
+        thread=spam_thread, sender=correspondent, raw_mime=b"spam" * 100, is_spam=True
     )
 
     client = APIClient()
@@ -198,7 +203,7 @@ def test_trashed_storage_is_scoped_per_message_not_per_thread(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
     # One thread, one trashed message and one live one: the thread's own
     # is_trashed stays False because not all of its messages are trashed.
@@ -207,9 +212,11 @@ def test_trashed_storage_is_scoped_per_message_not_per_thread(settings):
         mailbox=mailbox, thread=thread, role=models.ThreadAccessRoleChoices.EDITOR
     )
     trashed_msg = factories.MessageFactory(
-        thread=thread, sender=contact, raw_mime=b"trash" * 100, is_trashed=True
+        thread=thread, sender=correspondent, raw_mime=b"trash" * 100, is_trashed=True
     )
-    factories.MessageFactory(thread=thread, sender=contact, raw_mime=b"live" * 100)
+    factories.MessageFactory(
+        thread=thread, sender=correspondent, raw_mime=b"live" * 100
+    )
 
     thread.refresh_from_db()
     thread.update_stats()
@@ -240,17 +247,17 @@ def test_spam_storage_only_counts_spam_messages(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
     thread = factories.ThreadFactory(subject="spam")
     factories.ThreadAccessFactory(
         mailbox=mailbox, thread=thread, role=models.ThreadAccessRoleChoices.EDITOR
     )
     spam_msg = factories.MessageFactory(
-        thread=thread, sender=contact, raw_mime=b"spam" * 100, is_spam=True
+        thread=thread, sender=correspondent, raw_mime=b"spam" * 100, is_spam=True
     )
     factories.MessageFactory(
-        thread=thread, sender=contact, raw_mime=b"reply" * 100, is_sender=True
+        thread=thread, sender=correspondent, raw_mime=b"reply" * 100, is_sender=True
     )
     thread.update_stats()
 
@@ -271,7 +278,7 @@ def test_fully_trashed_spam_thread_counts_as_trash_only(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
     thread = factories.ThreadFactory(subject="spam")
     factories.ThreadAccessFactory(
@@ -279,7 +286,7 @@ def test_fully_trashed_spam_thread_counts_as_trash_only(settings):
     )
     message = factories.MessageFactory(
         thread=thread,
-        sender=contact,
+        sender=correspondent,
         raw_mime=b"spam" * 100,
         is_spam=True,
         is_trashed=True,
@@ -304,7 +311,7 @@ def test_largest_threads_report_this_mailbox_read_state(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
     now = timezone.now()
 
     read_thread = factories.ThreadFactory(subject="read", messaged_at=now)
@@ -314,7 +321,9 @@ def test_largest_threads_report_this_mailbox_read_state(settings):
         read_at=now,
         role=models.ThreadAccessRoleChoices.EDITOR,
     )
-    factories.MessageFactory(thread=read_thread, sender=contact, raw_mime=b"r" * 100)
+    factories.MessageFactory(
+        thread=read_thread, sender=correspondent, raw_mime=b"r" * 100
+    )
 
     unread_thread = factories.ThreadFactory(subject="unread", messaged_at=now)
     factories.ThreadAccessFactory(
@@ -326,7 +335,9 @@ def test_largest_threads_report_this_mailbox_read_state(settings):
     factories.ThreadAccessFactory(
         thread=unread_thread, read_at=now, role=models.ThreadAccessRoleChoices.EDITOR
     )
-    factories.MessageFactory(thread=unread_thread, sender=contact, raw_mime=b"u" * 100)
+    factories.MessageFactory(
+        thread=unread_thread, sender=correspondent, raw_mime=b"u" * 100
+    )
 
     client = APIClient()
     client.force_login(user)
@@ -376,7 +387,7 @@ def test_largest_threads_are_capped_at_100(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
     for index in range(101):
         thread = factories.ThreadFactory(subject=f"t{index}")
         factories.ThreadAccessFactory(
@@ -384,7 +395,7 @@ def test_largest_threads_are_capped_at_100(settings):
         )
         # Random bytes do not compress, so sizes really grow with the index.
         factories.MessageFactory(
-            thread=thread, sender=contact, raw_mime=os.urandom(200 + index * 20)
+            thread=thread, sender=correspondent, raw_mime=os.urandom(200 + index * 20)
         )
 
     client = APIClient()
@@ -414,7 +425,7 @@ def test_query_count_does_not_grow_with_threads(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
     client = APIClient()
     client.force_login(user)
 
@@ -426,7 +437,7 @@ def test_query_count_does_not_grow_with_threads(settings):
                 thread=thread,
                 role=models.ThreadAccessRoleChoices.EDITOR,
             )
-            factories.MessageFactory(thread=thread, sender=contact)
+            factories.MessageFactory(thread=thread, sender=correspondent)
 
     def _queries():
         with CaptureQueriesContext(connection) as context:
@@ -455,7 +466,7 @@ def test_largest_threads_leave_out_the_trashbin(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
     def _thread(subject, *messages_flags):
         thread = factories.ThreadFactory(subject=subject)
@@ -464,7 +475,7 @@ def test_largest_threads_leave_out_the_trashbin(settings):
         )
         messages = [
             factories.MessageFactory(
-                thread=thread, sender=contact, raw_mime=os.urandom(200), **flags
+                thread=thread, sender=correspondent, raw_mime=os.urandom(200), **flags
             )
             for flags in messages_flags
         ]
@@ -505,7 +516,7 @@ def test_threads_shared_as_viewer_are_left_out(settings):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.ADMIN
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
     messages = {}
     for subject, role in [
         ("editor", models.ThreadAccessRoleChoices.EDITOR),
@@ -516,7 +527,7 @@ def test_threads_shared_as_viewer_are_left_out(settings):
             factories.ThreadAccessFactory(mailbox=mailbox, thread=thread, role=role)
             messages[(subject, *message_flags)] = factories.MessageFactory(
                 thread=thread,
-                sender=contact,
+                sender=correspondent,
                 raw_mime=os.urandom(200),
                 **message_flags,
             )

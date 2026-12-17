@@ -23,7 +23,7 @@ from core import models
 from core.api.authentication import ChannelApiKeyAuthentication
 from core.api.permissions import channel_scope
 from core.enums import MAILBOX_ROLES_CAN_SEND, ChannelApiKeyScope
-from core.mda.addresses import address_local_part, normalize_address
+from core.mda.addresses import normalize_address
 from core.mda.inbound_create import _create_message_from_inbound
 from core.mda.outbound import prepare_outbound_message
 from core.mda.outbound_tasks import send_message_task
@@ -150,7 +150,7 @@ class SubmitRawEmailView(APIView):
         # never receives a delivery task for a message that is still uncommitted
         # or whose transaction later rolls back.
         with transaction.atomic():
-            # Create thread, contacts, message, and recipients from the parsed
+            # Create thread, correspondents, message, and recipients from the parsed
             # email. is_outbound=True skips blob creation (handled by
             # prepare_outbound_message with DKIM) and AI features.
             message = _create_message_from_inbound(
@@ -177,19 +177,19 @@ class SubmitRawEmailView(APIView):
             # in the MIME headers — that's how BCC works in SMTP.
             mime_recipients = {
                 normalize_address(e)
-                for e in message.recipients.values_list("contact__email", flat=True)
+                for e in message.recipients.values_list(
+                    "correspondent__email", flat=True
+                )
             }
             for addr in recipient_emails:
                 if normalize_address(addr) not in mime_recipients:
                     try:
-                        contact, _ = models.Contact.objects.get_or_create(
-                            email=addr,
-                            mailbox=mailbox,
-                            defaults={"name": address_local_part(addr)},
+                        correspondent, _ = models.Correspondent.objects.get_or_create(
+                            email=addr, mailbox=mailbox
                         )
                         models.MessageRecipient.objects.get_or_create(
                             message=message,
-                            contact=contact,
+                            correspondent=correspondent,
                             type=models.MessageRecipientTypeChoices.BCC,
                         )
                     except Exception:  # pylint: disable=broad-exception-caught

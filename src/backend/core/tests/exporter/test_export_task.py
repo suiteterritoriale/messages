@@ -115,7 +115,7 @@ Message-ID: <test-{subject.replace(" ", "-")}@example.com>
         thread=thread,
         blob=blob,
         subject=subject,
-        sender=factories.ContactFactory(email=sender),
+        sender=factories.CorrespondentFactory(email=sender),
         is_sender=False,
     )
 
@@ -246,7 +246,7 @@ def test_export_skips_missing_blob(mailbox_fixture, admin_user, cleanup_exports)
         thread=thread,
         blob=None,  # No blob
         subject="No blob message",
-        sender=factories.ContactFactory(email="sender@example.com"),
+        sender=factories.CorrespondentFactory(email="sender@example.com"),
         is_sender=False,
     )
 
@@ -326,7 +326,7 @@ def test_export_counts_drafts_apart_from_skipped(
     Message.objects.create(
         thread=draft_thread,
         subject="A draft",
-        sender=factories.ContactFactory(email="me@example.com"),
+        sender=factories.CorrespondentFactory(email="me@example.com"),
         is_draft=True,
         is_sender=True,
     )
@@ -337,7 +337,7 @@ def test_export_counts_drafts_apart_from_skipped(
     Message.objects.create(
         thread=broken_thread,
         subject="No blob",
-        sender=factories.ContactFactory(email="sender@example.com"),
+        sender=factories.CorrespondentFactory(email="sender@example.com"),
     )
 
     mock_task = MagicMock()
@@ -967,7 +967,7 @@ Body content here
         thread=thread,
         blob=blob,
         subject="Message with Received headers",
-        sender=factories.ContactFactory(email="sender@example.com"),
+        sender=factories.CorrespondentFactory(email="sender@example.com"),
         is_sender=False,
     )
     # Mark as read via ThreadAccess.read_at
@@ -1243,7 +1243,7 @@ def test_export_strips_stale_label_headers(
         thread=thread,
         blob=blob,
         subject="Previously imported",
-        sender=factories.ContactFactory(email="sender@example.com"),
+        sender=factories.CorrespondentFactory(email="sender@example.com"),
         is_sender=False,
     )
 
@@ -1708,7 +1708,7 @@ def create_from_lines_message(mailbox_obj):
         thread=thread,
         blob=blob,
         subject="From lines",
-        sender=factories.ContactFactory(email="sender@example.com"),
+        sender=factories.CorrespondentFactory(email="sender@example.com"),
         is_sender=False,
     )
 

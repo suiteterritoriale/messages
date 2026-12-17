@@ -1,0 +1,20 @@
+// The photo covers the avatar of the initials, which gives the size.
+.contact-avatar {
+    position: relative;
+    display: inline-flex;
+    flex-shrink: 0;
+}
+
+.contact-avatar__photo {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    object-fit: cover;
+}
+
+// Hides the initials behind a photo with transparent parts, such as a logo.
+.contact-avatar__photo--loaded {
+    background-color: var(--c--contextuals--background--surface--primary);
+}

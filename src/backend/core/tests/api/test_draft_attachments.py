@@ -162,9 +162,9 @@ class TestDraftWithAttachments:
             thread=thread, mailbox=user_mailbox, role=ThreadAccessRoleChoices.EDITOR
         )
 
-        # Create sender contact
+        # Create sender correspondent
         sender_email = f"{user_mailbox.local_part}@{user_mailbox.domain.name}"
-        sender = factories.ContactFactory(
+        sender = factories.CorrespondentFactory(
             mailbox=user_mailbox, email=sender_email, name=user_mailbox.local_part
         )
 
@@ -653,7 +653,7 @@ class TestDraftWithAttachments:
             )
 
             sender_email = f"{user_mailbox.local_part}@{user_mailbox.domain.name}"
-            sender = factories.ContactFactory(
+            sender = factories.CorrespondentFactory(
                 mailbox=user_mailbox, email=sender_email, name=user_mailbox.local_part
             )
 
@@ -993,7 +993,7 @@ Content-ID: <cid123@example.com>
         factories.ThreadAccessFactory(
             thread=thread, mailbox=user_mailbox, role=ThreadAccessRoleChoices.EDITOR
         )
-        sender = factories.ContactFactory(
+        sender = factories.CorrespondentFactory(
             mailbox=user_mailbox, email="sender@example.com", name="Sender"
         )
         blob = factories.BlobFactory(
@@ -1024,8 +1024,8 @@ Content-ID: <cid123@example.com>
             thread=thread, mailbox=user_mailbox, role=ThreadAccessRoleChoices.EDITOR
         )
 
-        # Create sender contact
-        sender = factories.ContactFactory(
+        # Create sender correspondent
+        sender = factories.CorrespondentFactory(
             mailbox=user_mailbox, email="sender@example.com", name="Sender"
         )
 
@@ -1062,8 +1062,8 @@ Content-ID: <cid123@example.com>
             thread=thread, mailbox=user_mailbox, role=ThreadAccessRoleChoices.EDITOR
         )
 
-        # Create sender contact
-        sender = factories.ContactFactory(
+        # Create sender correspondent
+        sender = factories.CorrespondentFactory(
             mailbox=user_mailbox, email="sender@example.com", name="Sender"
         )
 
@@ -1350,7 +1350,7 @@ Content-ID: <cid123@example.com>
         factories.ThreadAccessFactory(
             thread=thread, mailbox=other_mailbox, role=ThreadAccessRoleChoices.EDITOR
         )
-        sender = factories.ContactFactory(
+        sender = factories.CorrespondentFactory(
             mailbox=other_mailbox, email="sender@example.com"
         )
         other_message = factories.MessageFactory(
@@ -1477,8 +1477,8 @@ Content-Disposition: attachment; filename="large_file.txt"
             thread=thread, mailbox=user_mailbox, role=ThreadAccessRoleChoices.EDITOR
         )
 
-        # Create sender contact
-        sender = factories.ContactFactory(
+        # Create sender correspondent
+        sender = factories.CorrespondentFactory(
             mailbox=user_mailbox, email="sender@example.com", name="Sender"
         )
 
@@ -1581,7 +1581,7 @@ Content-Disposition: attachment; filename="second_file.txt"
             thread=thread2, mailbox=user_mailbox, role=ThreadAccessRoleChoices.EDITOR
         )
 
-        sender2 = factories.ContactFactory(
+        sender2 = factories.CorrespondentFactory(
             mailbox=user_mailbox, email="sender2@example.com", name="Sender2"
         )
 

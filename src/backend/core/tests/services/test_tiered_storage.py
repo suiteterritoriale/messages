@@ -893,12 +893,14 @@ class TestBlobGarbageCollection:
         mailbox = factories.MailboxFactory()
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(mailbox=mailbox, thread=thread)
-        contact = factories.ContactFactory(mailbox=mailbox)
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
         blob = factories.BlobFactory(
             mailbox=mailbox, content=b"message body" * 10, content_type="message/rfc822"
         )
         self._drop_all_reservations(blob.id)
-        message = factories.MessageFactory(thread=thread, sender=contact, blob=blob)
+        message = factories.MessageFactory(
+            thread=thread, sender=correspondent, blob=blob
+        )
 
         # Delete the only reference; signal pushes blob.id to GC set.
         message.delete()
@@ -976,9 +978,9 @@ class TestBlobDedup:
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(mailbox=mailbox_a, thread=thread)
         factories.ThreadAccessFactory(mailbox=mailbox_b, thread=thread)
-        # Contact owned by B so it survives the deletion of A — the test
-        # is specifically about the Blob lifecycle, not Contact cascade.
-        contact = factories.ContactFactory(mailbox=mailbox_b)
+        # Correspondent owned by B so it survives the deletion of A — the test
+        # is specifically about the Blob lifecycle, not Correspondent cascade.
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox_b)
         original_content = b"shared message body" * 30
         # ``BlobFactory(mailbox=A)`` creates a ``MailboxBlob``
         # reservation row for A; release it so it's not the thing
@@ -987,7 +989,9 @@ class TestBlobDedup:
             mailbox=mailbox_a, content=original_content, content_type="message/rfc822"
         )
         models.MailboxBlob.objects.filter(blob=blob, mailbox=mailbox_a).delete()
-        message = factories.MessageFactory(thread=thread, sender=contact, blob=blob)
+        message = factories.MessageFactory(
+            thread=thread, sender=correspondent, blob=blob
+        )
 
         # Pre-delete check: M.blob is readable (the blob is alive).
         assert message.blob.get_content() == original_content

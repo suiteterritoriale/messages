@@ -204,10 +204,10 @@ class TestImportRetrieve:
 class TestImportCancel:
     def test_cancel_is_async_and_marks_cancelled(self, api_client, mailbox, user):
         channel = _make_import(mailbox, user)
-        contact = factories.ContactFactory(mailbox=mailbox)
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(mailbox=mailbox, thread=thread)
-        factories.MessageFactory(thread=thread, sender=contact, channel=channel)
+        factories.MessageFactory(thread=thread, sender=correspondent, channel=channel)
 
         with patch("core.api.viewsets.imports.cancel_import_task.delay") as mock_delay:
             response = api_client.post(
@@ -462,11 +462,11 @@ class TestImportDelete:
             failure=0,
             total=1,
         )
-        contact = factories.ContactFactory(mailbox=mailbox)
+        correspondent = factories.CorrespondentFactory(mailbox=mailbox)
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(mailbox=mailbox, thread=thread)
         message = factories.MessageFactory(
-            thread=thread, sender=contact, channel=channel
+            thread=thread, sender=correspondent, channel=channel
         )
 
         response = api_client.delete(self._url(mailbox, channel))

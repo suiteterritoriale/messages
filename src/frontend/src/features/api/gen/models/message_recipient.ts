@@ -5,7 +5,7 @@
  * This is the messages API schema.
  * OpenAPI spec version: 1.0.0 (v1.0)
  */
-import type { Contact } from "./contact";
+import type { Correspondent } from "./correspondent";
 import type { MessageRecipientDeliveryStatus } from "./message_recipient_delivery_status";
 
 /**
@@ -14,7 +14,7 @@ import type { MessageRecipientDeliveryStatus } from "./message_recipient_deliver
 export type MessageRecipient = {
   /** primary key for the record as UUID */
   readonly id: string;
-  readonly contact: Contact;
+  readonly contact: Correspondent;
   /** @nullable */
   readonly delivery_status: MessageRecipientDeliveryStatus;
   /** @nullable */

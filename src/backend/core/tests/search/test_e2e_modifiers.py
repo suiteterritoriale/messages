@@ -12,7 +12,7 @@ from rest_framework.test import APIClient
 
 from core import enums
 from core.factories import (
-    ContactFactory,
+    CorrespondentFactory,
     MailboxAccessFactory,
     MailboxFactory,
     MailDomainFactory,
@@ -116,16 +116,16 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     threads = []
     mailbox1, mailbox2 = test_mailboxes
 
-    contact1 = ContactFactory(
+    correspondent1 = CorrespondentFactory(
         email="john@example.com", mailbox=mailbox1, name="John Smith"
     )
-    contact2 = ContactFactory(
+    correspondent2 = CorrespondentFactory(
         email="sarah@example.com", mailbox=mailbox1, name="Sarah Johnson"
     )
-    contact3 = ContactFactory(
+    correspondent3 = CorrespondentFactory(
         email="robert@example.com", mailbox=mailbox1, name="Robert Brown"
     )
-    contact4 = ContactFactory(
+    correspondent4 = CorrespondentFactory(
         email="maria@example.com", mailbox=mailbox1, name="Maria Garcia"
     )
 
@@ -138,17 +138,19 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message1 = MessageFactory(
         thread=thread1,
         subject="Meeting Agenda",
-        sender=contact1,
+        sender=correspondent1,
         raw_mime=(
-            f"From: {contact1.email}\r\n"
-            f"To: {contact2.email}\r\n"
+            f"From: {correspondent1.email}\r\n"
+            f"To: {correspondent2.email}\r\n"
             f"Subject: Meeting Agenda\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"Let's discuss the project status on Monday."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message1, contact=contact2, type=enums.MessageRecipientTypeChoices.TO
+        message=message1,
+        correspondent=correspondent2,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 2: Thread with CC and BCC recipients
@@ -160,25 +162,31 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message2 = MessageFactory(
         thread=thread2,
         subject="Team Update",
-        sender=contact2,
+        sender=correspondent2,
         raw_mime=(
-            f"From: {contact2.email}\r\n"
-            f"To: {contact1.email}\r\n"
-            f"Cc: {contact3.email}\r\n"
-            f"Bcc: {contact4.email}\r\n"
+            f"From: {correspondent2.email}\r\n"
+            f"To: {correspondent1.email}\r\n"
+            f"Cc: {correspondent3.email}\r\n"
+            f"Bcc: {correspondent4.email}\r\n"
             f"Subject: Team Update\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"Here's the weekly team update with project progress."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message2, contact=contact1, type=enums.MessageRecipientTypeChoices.TO
+        message=message2,
+        correspondent=correspondent1,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
     MessageRecipientFactory(
-        message=message2, contact=contact3, type=enums.MessageRecipientTypeChoices.CC
+        message=message2,
+        correspondent=correspondent3,
+        type=enums.MessageRecipientTypeChoices.CC,
     )
     MessageRecipientFactory(
-        message=message2, contact=contact4, type=enums.MessageRecipientTypeChoices.BCC
+        message=message2,
+        correspondent=correspondent4,
+        type=enums.MessageRecipientTypeChoices.BCC,
     )
 
     # Thread 3: Draft message
@@ -190,18 +198,20 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message3 = MessageFactory(
         thread=thread3,
         subject="Draft Report",
-        sender=contact1,
+        sender=correspondent1,
         is_draft=True,
         raw_mime=(
-            f"From: {contact1.email}\r\n"
-            f"To: {contact2.email}\r\n"
+            f"From: {correspondent1.email}\r\n"
+            f"To: {correspondent2.email}\r\n"
             f"Subject: Draft Report\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"This is a draft of the quarterly report."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message3, contact=contact2, type=enums.MessageRecipientTypeChoices.TO
+        message=message3,
+        correspondent=correspondent2,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 4: Trashed message
@@ -213,18 +223,20 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message4 = MessageFactory(
         thread=thread4,
         subject="Old Newsletter",
-        sender=contact3,
+        sender=correspondent3,
         is_trashed=True,
         raw_mime=(
-            f"From: {contact3.email}\r\n"
-            f"To: {contact1.email}\r\n"
+            f"From: {correspondent3.email}\r\n"
+            f"To: {correspondent1.email}\r\n"
             f"Subject: Old Newsletter\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"This is last month's newsletter that should be in trash."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message4, contact=contact1, type=enums.MessageRecipientTypeChoices.TO
+        message=message4,
+        correspondent=correspondent1,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 5: Archived message
@@ -236,18 +248,20 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message5 = MessageFactory(
         thread=thread5,
         subject="Archived Newsletter",
-        sender=contact3,
+        sender=correspondent3,
         is_archived=True,
         raw_mime=(
-            f"From: {contact3.email}\r\n"
-            f"To: {contact1.email}\r\n"
+            f"From: {correspondent3.email}\r\n"
+            f"To: {correspondent1.email}\r\n"
             f"Subject: Archived Newsletter\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"This is last week's newsletter that should be in archived."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message5, contact=contact1, type=enums.MessageRecipientTypeChoices.TO
+        message=message5,
+        correspondent=correspondent1,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 6: Starred and read message
@@ -262,17 +276,19 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message6 = MessageFactory(
         thread=thread6,
         subject="Important Announcement",
-        sender=contact4,
+        sender=correspondent4,
         raw_mime=(
-            f"From: {contact4.email}\r\n"
-            f"To: {contact1.email}\r\n"
+            f"From: {correspondent4.email}\r\n"
+            f"To: {correspondent1.email}\r\n"
             f"Subject: Important Announcement\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"Please note that our office will be closed next Monday for maintenance."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message6, contact=contact1, type=enums.MessageRecipientTypeChoices.TO
+        message=message6,
+        correspondent=correspondent1,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 7: Unread message
@@ -284,17 +300,19 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message7 = MessageFactory(
         thread=thread7,
         subject="New Notification",
-        sender=contact3,
+        sender=correspondent3,
         raw_mime=(
-            f"From: {contact3.email}\r\n"
-            f"To: {contact1.email}\r\n"
+            f"From: {correspondent3.email}\r\n"
+            f"To: {correspondent1.email}\r\n"
             f"Subject: New Notification\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"You have a new notification from the system."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message7, contact=contact1, type=enums.MessageRecipientTypeChoices.TO
+        message=message7,
+        correspondent=correspondent1,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 8: For testing exact phrases
@@ -306,17 +324,19 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message8 = MessageFactory(
         thread=thread8,
         subject="Project Feedback",
-        sender=contact2,
+        sender=correspondent2,
         raw_mime=(
-            f"From: {contact2.email}\r\n"
-            f"To: {contact1.email}\r\n"
+            f"From: {correspondent2.email}\r\n"
+            f"To: {correspondent1.email}\r\n"
             f"Subject: Project Feedback\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"The client provided positive feedback about the new interface design."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message8, contact=contact1, type=enums.MessageRecipientTypeChoices.TO
+        message=message8,
+        correspondent=correspondent1,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 9: For testing in second mailbox
@@ -328,17 +348,19 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message9 = MessageFactory(
         thread=thread9,
         subject="Different Mailbox Message",
-        sender=contact1,
+        sender=correspondent1,
         raw_mime=(
-            f"From: {contact1.email}\r\n"
-            f"To: {contact2.email}\r\n"
+            f"From: {correspondent1.email}\r\n"
+            f"To: {correspondent2.email}\r\n"
             f"Subject: Different Mailbox Message\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"This message is in a different mailbox for testing."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message9, contact=contact2, type=enums.MessageRecipientTypeChoices.TO
+        message=message9,
+        correspondent=correspondent2,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 10: For testing sent messages
@@ -350,29 +372,31 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message10 = MessageFactory(
         thread=thread10,
         subject="Sent Message",
-        sender=contact1,  # Same as the user's primary contact
+        sender=correspondent1,  # Same as the user's primary correspondent
         is_sender=True,
         raw_mime=(
-            f"From: {contact1.email}\r\n"
-            f"To: {contact3.email}\r\n"
+            f"From: {correspondent1.email}\r\n"
+            f"To: {correspondent3.email}\r\n"
             f"Subject: Sent Message\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"This is a message that was sent by the user. threadnine msgnineone"
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message10, contact=contact3, type=enums.MessageRecipientTypeChoices.TO
+        message=message10,
+        correspondent=correspondent3,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # A second sent message in the same thread
     message10_2 = MessageFactory(
         thread=thread10,
         subject="Sent Message 2",
-        sender=contact1,  # Same as the user's primary contact
+        sender=correspondent1,  # Same as the user's primary correspondent
         is_sender=True,
         raw_mime=(
-            f"From: {contact1.email}\r\n"
-            f"To: {contact3.email}\r\n"
+            f"From: {correspondent1.email}\r\n"
+            f"To: {correspondent3.email}\r\n"
             f"Subject: Sent Message 2\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"This is a message that was sent by the user. threadnine msgninetwo"
@@ -381,7 +405,9 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     thread10.update_stats()
 
     MessageRecipientFactory(
-        message=message10_2, contact=contact3, type=enums.MessageRecipientTypeChoices.TO
+        message=message10_2,
+        correspondent=correspondent3,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 11: A spam message
@@ -393,18 +419,20 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message11 = MessageFactory(
         thread=thread11,
         subject="Boring ad",
-        sender=contact3,
+        sender=correspondent3,
         is_spam=True,
         raw_mime=(
-            f"From: {contact3.email}\r\n"
-            f"To: {contact1.email}\r\n"
+            f"From: {correspondent3.email}\r\n"
+            f"To: {correspondent1.email}\r\n"
             f"Subject: Boring ad\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"This is a boring ad that should be in spam."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message11, contact=contact1, type=enums.MessageRecipientTypeChoices.TO
+        message=message11,
+        correspondent=correspondent1,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Thread 12: A trashed spam message
@@ -416,19 +444,21 @@ def fixture_test_threads(test_mailboxes, wait_for_indexing):
     message12 = MessageFactory(
         thread=thread12,
         subject="Trashed Boring ad",
-        sender=contact3,
+        sender=correspondent3,
         is_spam=True,
         is_trashed=True,
         raw_mime=(
-            f"From: {contact3.email}\r\n"
-            f"To: {contact1.email}\r\n"
+            f"From: {correspondent3.email}\r\n"
+            f"To: {correspondent1.email}\r\n"
             f"Subject: Trashed Boring ad\r\n"
             f"Content-Type: text/plain\r\n\r\n"
             f"This is a boring ad that should be in trashed folder."
         ).encode("utf-8"),
     )
     MessageRecipientFactory(
-        message=message12, contact=contact1, type=enums.MessageRecipientTypeChoices.TO
+        message=message12,
+        correspondent=correspondent1,
+        type=enums.MessageRecipientTypeChoices.TO,
     )
 
     # Update stats for all threads

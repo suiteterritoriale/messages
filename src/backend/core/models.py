@@ -64,6 +64,7 @@ from core.enums import (
 from core.mda.addresses import (
     AddrSpecValidator,
     address_domain,
+    address_local_part,
     ascii_lower,
     normalize_address,
     normalize_domain,
@@ -947,12 +948,14 @@ class Mailbox(BaseModel):
         validators=[validators.RegexValidator(regex=r"^[a-zA-Z0-9_.-]+$")],
     )
     domain = models.ForeignKey("MailDomain", on_delete=models.CASCADE)
-    contact = models.ForeignKey(
-        "Contact",
+    # The correspondent the mailbox writes as: its own address, with its display name.
+    own_correspondent = models.ForeignKey(
+        "Correspondent",
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
         related_name="mailboxes",
+        db_column="contact_id",
     )
 
     is_identity = models.BooleanField(
@@ -1011,19 +1014,19 @@ class Mailbox(BaseModel):
         return reset_keycloak_user_password(email)
 
     def set_display_name(self, name):
-        """Set the mailbox display name through its linked Contact.
+        """Set the mailbox display name through its linked Correspondent.
 
-        Ensures a Contact (matching the mailbox email) exists and carries
+        Ensures a Correspondent (matching the mailbox email) exists and carries
         ``name``, creating and linking it when the mailbox has none yet. This
-        guards against silently dropping the update when ``contact`` is NULL.
+        guards against silently dropping the update when ``own_correspondent`` is NULL.
         """
-        contact, _ = Contact.objects.update_or_create(
+        correspondent, _ = Correspondent.objects.update_or_create(
             email=str(self), mailbox=self, defaults={"name": name}
         )
-        if self.contact_id != contact.id:
-            self.contact = contact
-            self.save(update_fields=["contact"])
-        return contact
+        if self.own_correspondent_id != correspondent.id:
+            self.own_correspondent = correspondent
+            self.save(update_fields=["own_correspondent"])
+        return correspondent
 
     @property
     def threads_viewer(self):
@@ -1346,6 +1349,17 @@ class Thread(BaseModel):
             )
         return ""
 
+    @staticmethod
+    def _sender_display_name(message_values):
+        """The name a thread lists a sender under: its local part if unnamed.
+
+        Senders are no longer given their local part as a name, so the thread
+        list keeps showing a short name for them rather than nothing.
+        """
+        return message_values["sender__name"] or address_local_part(
+            message_values["sender__email"]
+        )
+
     def update_stats(
         self, source_message=None, source_parsed_email=None, force_snippet=False
     ):
@@ -1377,6 +1391,7 @@ class Thread(BaseModel):
                 "has_attachments",
                 "created_at",
                 "sender__name",
+                "sender__email",
             )
             # ``id`` tie-break so messages sharing a ``created_at`` (bulk
             # imports) are ordered deterministically — the snippet derivation
@@ -1555,15 +1570,11 @@ class Thread(BaseModel):
 
             # Set sender names (first and last sender names)
             sender_names = None
-            if len(active_messages) > 0:
+            listed_messages = active_messages or message_data
+            if listed_messages:
                 sender_names = [
-                    active_messages[0]["sender__name"],
-                    active_messages[-1]["sender__name"],
-                ]
-            elif len(message_data) > 0:
-                sender_names = [
-                    message_data[0]["sender__name"],
-                    message_data[-1]["sender__name"],
+                    self._sender_display_name(listed_messages[0]),
+                    self._sender_display_name(listed_messages[-1]),
                 ]
 
             if sender_names:
@@ -2202,11 +2213,16 @@ class UserEvent(BaseModel):
         return f"{self.user} - {self.type} - {self.thread} - {self.created_at}"
 
 
-class Contact(BaseModel):
-    """Contact model to store contact information."""
+class Correspondent(BaseModel):
+    """An address a mailbox exchanged mail with, and the name it knows it by.
+
+    Every sender and recipient of the mailbox's messages has one, the mailbox
+    included. They are the mailbox's own, shared by everyone using it, and
+    stay in Messages: the address book of a user is kept by Contacts.
+    """
 
     name = models.CharField("name", max_length=255, null=True, blank=True)
-    # A contact is an address we carry, not one we own, so it holds whatever
+    # A correspondent is an address we carry, not one we own, so it holds whatever
     # the sender used — including an RFC 6531 local part. See
     # AddrSpecValidator for why Django's validate_email is not used here.
     # max_length matches the EmailField this replaced, so the column is
@@ -2215,14 +2231,16 @@ class Contact(BaseModel):
     mailbox = models.ForeignKey(
         "Mailbox",
         on_delete=models.CASCADE,
-        related_name="contacts",
+        related_name="correspondents",
     )
     is_suggested = models.BooleanField("is suggested", default=True, db_default=True)
 
     class Meta:
+        # Named Contact until the Contacts app came along: the table kept its
+        # name, renaming it would only rewrite it.
         db_table = "messages_contact"
-        verbose_name = "contact"
-        verbose_name_plural = "contacts"
+        verbose_name = "correspondent"
+        verbose_name_plural = "correspondents"
         unique_together = ("email", "mailbox")
 
     def __str__(self):
@@ -2233,6 +2251,35 @@ class Contact(BaseModel):
     def __repr__(self):
         return str(self)
 
+    @staticmethod
+    def is_name_made_up(name, email):
+        """Whether *name* says nothing the address does not already say.
+
+        Contacts used to be created with the local part of their address, or
+        the address itself, as their name. Such a name went out in the headers
+        of the messages sent to them as if someone had chosen it.
+        """
+        name = ascii_lower((name or "").strip())
+        return not name or name in {
+            ascii_lower(email),
+            ascii_lower(address_local_part(email)),
+        }
+
+    def adopt_name(self, name):
+        """Take *name* when the correspondent has no real name yet, and save it.
+
+        A real name is never replaced: the one the people using the mailbox
+        know a correspondent by stays, whatever a later message or address
+        book says. Returns whether the name changed.
+        """
+        if self.is_name_made_up(name, self.email) or not self.is_name_made_up(
+            self.name, self.email
+        ):
+            return False
+        self.name = name.strip()
+        self.save(update_fields=["name", "updated_at"])
+        return True
+
 
 class MessageRecipient(BaseModel):
     """Message recipient model to store message recipient information."""
@@ -2240,8 +2287,11 @@ class MessageRecipient(BaseModel):
     message = models.ForeignKey(
         "Message", on_delete=models.CASCADE, related_name="recipients"
     )
-    contact = models.ForeignKey(
-        "Contact", on_delete=models.CASCADE, related_name="messages"
+    correspondent = models.ForeignKey(
+        "Correspondent",
+        on_delete=models.CASCADE,
+        related_name="messages",
+        db_column="contact_id",
     )
     type = models.SmallIntegerField(
         "type",
@@ -2264,10 +2314,10 @@ class MessageRecipient(BaseModel):
         db_table = "messages_messagerecipient"
         verbose_name = "message recipient"
         verbose_name_plural = "message recipients"
-        unique_together = ("message", "contact", "type")
+        unique_together = ("message", "correspondent", "type")
 
     def __str__(self):
-        return f"{self.message} - {self.contact} - {self.get_type_display()}"
+        return f"{self.message} - {self.correspondent} - {self.get_type_display()}"
 
 
 class MessageQuerySet(models.QuerySet):
@@ -2308,7 +2358,7 @@ class Message(BaseModel):
         Thread, on_delete=models.CASCADE, related_name="messages"
     )
     subject = models.CharField("subject", max_length=255, null=True, blank=True)
-    sender = models.ForeignKey("Contact", on_delete=models.CASCADE)
+    sender = models.ForeignKey("Correspondent", on_delete=models.CASCADE)
     sender_user = models.ForeignKey(
         "User",
         on_delete=models.SET_NULL,
@@ -2623,13 +2673,13 @@ class Message(BaseModel):
         """
         return generate_mime_id(address_domain(self.sender.email))
 
-    def get_all_recipient_contacts(self) -> Dict[str, List[Contact]]:
+    def get_all_recipient_correspondents(self) -> Dict[str, List[Correspondent]]:
         """Get all recipients of the message."""
         recipients_by_type = {
             kind: [] for kind, _ in MessageRecipientTypeChoices.choices
         }
-        for mr in self.recipients.select_related("contact").all():
-            recipients_by_type[mr.type].append(mr.contact)
+        for mr in self.recipients.select_related("correspondent").all():
+            recipients_by_type[mr.type].append(mr.correspondent)
         return recipients_by_type
 
     def get_as_text(self) -> str:
@@ -2639,15 +2689,15 @@ class Message(BaseModel):
         # Sender: "Name <email>" or just email
         sender = str(self.sender)
         # Recipients: list of "Name <email>" or just email
-        to_contacts = self.recipients.filter(
+        to_correspondents = self.recipients.filter(
             type=MessageRecipientTypeChoices.TO
-        ).select_related("contact")
-        recipients = [str(mr.contact) for mr in to_contacts]
+        ).select_related("correspondent")
+        recipients = [str(mr.correspondent) for mr in to_correspondents]
         # CC
-        cc_contacts = self.recipients.filter(
+        cc_correspondents = self.recipients.filter(
             type=MessageRecipientTypeChoices.CC
-        ).select_related("contact")
-        cc = [str(mr.contact) for mr in cc_contacts]
+        ).select_related("correspondent")
+        cc = [str(mr.correspondent) for mr in cc_correspondents]
         # Subject
         subject = self.subject or "No subject"
         # Body: pick the first text/plain text-body part. Transparent to
@@ -3878,7 +3928,7 @@ class MessageTemplate(BaseModel):
         Resolve placeholder values from mailbox, user, and message context.
 
         Args:
-            mailbox: Mailbox object — provides `name` via its contact
+            mailbox: Mailbox object — provides `name` via its correspondent
             user: User object — source of `user_name`, fallback for `name`,
                 and source of custom attributes
             message: Message object — provides `recipient_name` from TO recipients
@@ -3887,10 +3937,14 @@ class MessageTemplate(BaseModel):
             Dictionary mapping placeholder keys to their resolved string values
         """
         context = {}
-        # Prefer the mailbox contact name, but fall back to the user's
-        # full name when the contact has no (or an empty) name.
+        # Prefer the mailbox correspondent name, but fall back to the user's
+        # full name when the correspondent has no (or an empty) name.
         context["name"] = (
-            (mailbox.contact.name if mailbox and mailbox.contact else None)
+            (
+                mailbox.own_correspondent.name
+                if mailbox and mailbox.own_correspondent
+                else None
+            )
             or (getattr(user, "full_name", None) if user else None)
             or ""
         )
@@ -3905,11 +3959,11 @@ class MessageTemplate(BaseModel):
         if message:
             to_recipients = message.recipients.filter(
                 type=MessageRecipientTypeChoices.TO
-            ).select_related("contact")
+            ).select_related("correspondent")
             context["recipient_name"] = ", ".join(
-                recipient.contact.name
+                recipient.correspondent.name
                 for recipient in to_recipients
-                if recipient.contact.name
+                if recipient.correspondent.name
             )
 
         return context

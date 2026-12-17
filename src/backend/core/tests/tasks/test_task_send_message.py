@@ -28,10 +28,10 @@ class TestSendMessageTask:
     def draft_message(self, mailbox_with_thread):
         """Create a draft message for testing."""
         mailbox, thread = mailbox_with_thread
-        sender_contact = factories.ContactFactory(mailbox=mailbox)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox)
         return factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
             subject="Test Message",
         )

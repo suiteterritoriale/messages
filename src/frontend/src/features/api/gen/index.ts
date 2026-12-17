@@ -1,3 +1,4 @@
+export * from "./third-party-contacts/third-party-contacts";
 export * from "./blob/blob";
 export * from "./config/config";
 export * from "./contacts/contacts";

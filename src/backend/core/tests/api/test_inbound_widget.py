@@ -48,11 +48,13 @@ def fixture_channel():
     )
 
 
-@pytest.fixture(name="channel_with_mailbox_contact")
-def fixture_channel_with_mailbox_contact():
+@pytest.fixture(name="channel_with_mailbox_correspondent")
+def fixture_channel_with_mailbox_correspondent():
     """Create a test channel with mailbox."""
-    contact = factories.ContactFactory(email="widget@example.com", name="Widget Sender")
-    mailbox = factories.MailboxFactory(contact=contact)
+    correspondent = factories.CorrespondentFactory(
+        email="widget@example.com", name="Widget Sender"
+    )
+    mailbox = factories.MailboxFactory(own_correspondent=correspondent)
     return factories.ChannelFactory(
         type="widget",
         mailbox=mailbox,
@@ -210,7 +212,7 @@ class TestInboundWidgetDeliver:
 
     @patch("core.api.viewsets.inbound.widget.deliver_inbound_message")
     def test_inbound_widget_deliver_success(
-        self, mock_deliver, api_client, channel, channel_with_mailbox_contact
+        self, mock_deliver, api_client, channel, channel_with_mailbox_correspondent
     ):
         """Test successful message delivery."""
         mock_deliver.return_value = True
@@ -220,7 +222,7 @@ class TestInboundWidgetDeliver:
             "textBody": "This is a test message from the widget.",
         }
 
-        for _channel in [channel, channel_with_mailbox_contact]:
+        for _channel in [channel, channel_with_mailbox_correspondent]:
             response = api_client.post(
                 "/api/v1.0/inbound/widget/deliver/",
                 data=data,
@@ -236,8 +238,8 @@ class TestInboundWidgetDeliver:
             call_args = mock_deliver.call_args[0]
             call_kwargs = mock_deliver.call_args[1]
             assert call_kwargs["channel"] == _channel
-            if _channel.mailbox.contact:
-                assert call_args[0] == str(_channel.mailbox.contact.email)
+            if _channel.mailbox.own_correspondent:
+                assert call_args[0] == str(_channel.mailbox.own_correspondent.email)
             else:
                 assert call_args[0] == str(_channel.mailbox)
 
@@ -287,7 +289,7 @@ class TestInboundWidgetDeliver:
         )
 
         assert response.status_code == status.HTTP_200_OK
-        assert models.Contact.objects.filter(email="josé@example.com").exists()
+        assert models.Correspondent.objects.filter(email="josé@example.com").exists()
 
     def test_compose_rejection_log_carries_only_the_domain(self, api_client, channel):
         """The rejection is logged so operators can see widgets failing,

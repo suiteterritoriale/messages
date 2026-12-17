@@ -146,7 +146,9 @@ def count_external_recipients(message) -> int:
 
     Uses check_local_recipients() to efficiently batch-check all recipients.
     """
-    recipient_emails = list(message.recipients.values_list("contact__email", flat=True))
+    recipient_emails = list(
+        message.recipients.values_list("correspondent__email", flat=True)
+    )
 
     if not recipient_emails:
         return 0

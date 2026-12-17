@@ -223,7 +223,7 @@ class ProvisioningMailboxView(IsGlobalChannelMixin, APIView):
             models.MailboxAccess.objects.filter(
                 user__email=normalize_address(user_email)
             )
-            .select_related("mailbox__domain", "mailbox__contact")
+            .select_related("mailbox__domain", "mailbox__own_correspondent")
             .prefetch_related("mailbox__accesses__user")
         )
 
@@ -247,7 +247,7 @@ class ProvisioningMailboxView(IsGlobalChannelMixin, APIView):
                 local_part=ascii_lower(parts[0]),
                 domain__name=normalize_domain(parts[1]),
             )
-            .select_related("domain", "contact")
+            .select_related("domain", "own_correspondent")
             .prefetch_related("accesses__user")
         )
 

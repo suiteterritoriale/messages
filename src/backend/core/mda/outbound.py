@@ -203,8 +203,8 @@ def compose_and_sign_mime(
     message.mime_id = message.generate_mime_id()
 
     recipients_by_type = {
-        kind: [{"name": c.name, "email": c.email} for c in contacts]
-        for kind, contacts in message.get_all_recipient_contacts().items()
+        kind: [{"name": c.name, "email": c.email} for c in correspondents]
+        for kind, correspondents in message.get_all_recipient_correspondents().items()
     }
 
     mime_data = {
@@ -522,11 +522,11 @@ def _finalize_sent_message(
         mailbox=mailbox_sender,
     ).update(read_at=message.created_at)
 
-    # Writing to a hidden contact shows it is wanted again. A bulk update skips
+    # Writing to a hidden correspondent shows it is wanted again. A bulk update skips
     # save(), and with it the `auto_now` of `updated_at`.
-    models.Contact.objects.filter(messages__message=message, is_suggested=False).update(
-        is_suggested=True, updated_at=timezone.now()
-    )
+    models.Correspondent.objects.filter(
+        messages__message=message, is_suggested=False
+    ).update(is_suggested=True, updated_at=timezone.now())
 
     message.thread.update_stats(source_message=message)
 
@@ -627,8 +627,10 @@ def send_message(message: models.Message, force_mta_out: bool = False):
 
             # Include all recipients in the envelope that have not been delivered yet, including BCC
             envelope_to = {
-                recipient.contact.email: recipient
-                for recipient in message.recipients.select_related("contact").all()
+                recipient.correspondent.email: recipient
+                for recipient in message.recipients.select_related(
+                    "correspondent"
+                ).all()
                 if recipient.delivery_status
                 in {
                     None,

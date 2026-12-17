@@ -253,7 +253,7 @@ class ThreadViewSet(
             Prefetch(
                 "accesses",
                 queryset=models.ThreadAccess.objects.select_related(
-                    "mailbox", "mailbox__domain", "mailbox__contact"
+                    "mailbox", "mailbox__domain", "mailbox__own_correspondent"
                 ),
                 to_attr="_accesses_with_mailbox",
             ),

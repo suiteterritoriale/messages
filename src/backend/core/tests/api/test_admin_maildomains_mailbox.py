@@ -74,7 +74,7 @@ def fixture_mailbox1_domain1(mail_domain1):
         domain=mail_domain1,
         local_part="box1",
         is_identity=True,
-        contact=factories.ContactFactory(
+        own_correspondent=factories.CorrespondentFactory(
             email=f"box1@{mail_domain1.name}", name="Box 1"
         ),
         users_admin=[factories.UserFactory(email=f"box1@{mail_domain1.name}")],
@@ -88,7 +88,7 @@ def fixture_mailbox2_domain1(mail_domain1):
         domain=mail_domain1,
         local_part="box2",
         is_identity=False,
-        contact=factories.ContactFactory(
+        own_correspondent=factories.CorrespondentFactory(
             email=f"box2@{mail_domain1.name}", name="Box 2"
         ),
     )
@@ -100,7 +100,7 @@ def fixture_mailbox1_domain2(mail_domain2):
     return factories.MailboxFactory(
         domain=mail_domain2,
         local_part="boxA",
-        contact=factories.ContactFactory(
+        own_correspondent=factories.CorrespondentFactory(
             email=f"boxA@{mail_domain2.name}", name="Box A"
         ),
     )
@@ -322,32 +322,32 @@ class TestAdminMailDomainMailboxViewSet:
         assert response.status_code == status.HTTP_200_OK
         assert response.data["count"] == 0
 
-    def test_admin_maildomains_mailbox_list_search_by_contact_name(
+    def test_admin_maildomains_mailbox_list_search_by_correspondent_name(
         self,
         api_client,
         domain_admin_user,
         domain_admin_access1,
         mail_domain1,
     ):
-        """`?q=` also matches against the linked contact's name."""
+        """`?q=` also matches against the linked correspondent's name."""
         mb_alice = factories.MailboxFactory(
             domain=mail_domain1,
             local_part="aaa",
-            contact=factories.ContactFactory(
+            own_correspondent=factories.CorrespondentFactory(
                 email=f"aaa@{mail_domain1.name}", name="Alice Wonderland"
             ),
         )
         mb_bob = factories.MailboxFactory(
             domain=mail_domain1,
             local_part="bbb",
-            contact=factories.ContactFactory(
+            own_correspondent=factories.CorrespondentFactory(
                 email=f"bbb@{mail_domain1.name}", name="Bob Builder"
             ),
         )
         factories.MailboxFactory(
             domain=mail_domain1,
             local_part="ccc",
-            contact=factories.ContactFactory(
+            own_correspondent=factories.CorrespondentFactory(
                 email=f"ccc@{mail_domain1.name}", name="Charlie Chaplin"
             ),
         )
@@ -355,13 +355,13 @@ class TestAdminMailDomainMailboxViewSet:
         api_client.force_authenticate(user=domain_admin_user)
         url = self.mailboxes_url(mail_domain1.pk)
 
-        # Match by contact name (case-insensitive)
+        # Match by correspondent name (case-insensitive)
         response = api_client.get(f"{url}?q=wonderland")
         assert response.status_code == status.HTTP_200_OK
         ids = {item["id"] for item in response.data["results"]}
         assert ids == {str(mb_alice.id)}
 
-        # Match local_part OR contact name, deduped
+        # Match local_part OR correspondent name, deduped
         response = api_client.get(
             f"{url}?q=b"
         )  # 'b' in bbb local_part AND in "Builder"/"Bob"
@@ -674,7 +674,7 @@ class TestAdminMailDomainMailboxViewSet:
         }
         assert models.Mailbox.objects.count() == 0
         assert models.User.objects.count() == 1
-        assert models.Contact.objects.count() == 0
+        assert models.Correspondent.objects.count() == 0
         assert models.MailboxAccess.objects.count() == 0
 
     @pytest.mark.parametrize("valid_local_part", ["valid", "valid-pa_rt09.xx"])
@@ -1173,7 +1173,7 @@ class TestAdminMailDomainMailboxViewSet:
         mail_domain1,
         mailbox1_domain1,
     ):
-        """PATCH should update personal mailbox owner and contact names/custom attributes."""
+        """PATCH should update personal mailbox owner and correspondent names/custom attributes."""
 
         api_client.force_authenticate(user=domain_admin_user)
         patch_url = self.mailbox_detail_url(mail_domain1.pk, mailbox1_domain1.pk)
@@ -1187,14 +1187,14 @@ class TestAdminMailDomainMailboxViewSet:
         patch_response = api_client.patch(patch_url, data=patch_payload, format="json")
         assert patch_response.status_code == status.HTTP_200_OK
 
-        # Verify DB changes (Owner user and contact should be updated)
+        # Verify DB changes (Owner user and correspondent should be updated)
         user = models.User.objects.get(email=str(mailbox1_domain1))
         assert user.full_name == "Jane D."
         assert user.custom_attributes == {"department": "IT"}
 
         mailbox1_domain1.refresh_from_db()
-        assert mailbox1_domain1.contact is not None
-        assert mailbox1_domain1.contact.name == "Jane D."
+        assert mailbox1_domain1.own_correspondent is not None
+        assert mailbox1_domain1.own_correspondent.name == "Jane D."
 
     def test_admin_maildomains_mailbox_partial_update_protected_fields(
         self,
@@ -1236,7 +1236,7 @@ class TestAdminMailDomainMailboxViewSet:
         mailbox1_domain1,
         mailbox2_domain1,
     ):
-        """PATCH should update shared mailbox contact name only."""
+        """PATCH should update shared mailbox correspondent name only."""
         api_client.force_authenticate(user=domain_admin_user)
 
         patch_url = self.mailbox_detail_url(mail_domain1.pk, mailbox2_domain1.pk)
@@ -1246,16 +1246,16 @@ class TestAdminMailDomainMailboxViewSet:
         assert patch_response.status_code == status.HTTP_200_OK
 
         mailbox2_domain1.refresh_from_db()
-        assert mailbox2_domain1.contact.name == "Helpdesk"
+        assert mailbox2_domain1.own_correspondent.name == "Helpdesk"
 
-    def test_admin_maildomains_mailbox_partial_update_shared_creates_missing_contact(
+    def test_admin_maildomains_mailbox_partial_update_shared_creates_missing_correspondent(
         self,
         api_client,
         domain_admin_user,
         domain_admin_access1,
         mail_domain1,
     ):
-        """Renaming a shared mailbox that has no contact yet should create and
+        """Renaming a shared mailbox that has no correspondent yet should create and
         link one, instead of silently dropping the update."""
         api_client.force_authenticate(user=domain_admin_user)
 
@@ -1263,9 +1263,9 @@ class TestAdminMailDomainMailboxViewSet:
             domain=mail_domain1,
             local_part="orphan-shared",
             is_identity=False,
-            contact=None,
+            own_correspondent=None,
         )
-        assert mailbox.contact_id is None
+        assert mailbox.own_correspondent_id is None
 
         patch_url = self.mailbox_detail_url(mail_domain1.pk, mailbox.pk)
         patch_response = api_client.patch(
@@ -1274,18 +1274,18 @@ class TestAdminMailDomainMailboxViewSet:
         assert patch_response.status_code == status.HTTP_200_OK
 
         mailbox.refresh_from_db()
-        assert mailbox.contact is not None
-        assert mailbox.contact.name == "Helpdesk"
-        assert mailbox.contact.email == str(mailbox)
+        assert mailbox.own_correspondent is not None
+        assert mailbox.own_correspondent.name == "Helpdesk"
+        assert mailbox.own_correspondent.email == str(mailbox)
 
-    def test_admin_maildomains_mailbox_partial_update_personal_creates_missing_contact(
+    def test_admin_maildomains_mailbox_partial_update_personal_creates_missing_correspondent(
         self,
         api_client,
         domain_admin_user,
         domain_admin_access1,
         mail_domain1,
     ):
-        """Renaming a personal mailbox that has no contact yet should create and
+        """Renaming a personal mailbox that has no correspondent yet should create and
         link one, and still update the owner full name."""
         api_client.force_authenticate(user=domain_admin_user)
 
@@ -1293,12 +1293,12 @@ class TestAdminMailDomainMailboxViewSet:
             domain=mail_domain1,
             local_part="orphan-personal",
             is_identity=True,
-            contact=None,
+            own_correspondent=None,
             users_admin=[
                 factories.UserFactory(email=f"orphan-personal@{mail_domain1.name}")
             ],
         )
-        assert mailbox.contact_id is None
+        assert mailbox.own_correspondent_id is None
 
         patch_url = self.mailbox_detail_url(mail_domain1.pk, mailbox.pk)
         patch_response = api_client.patch(
@@ -1307,8 +1307,8 @@ class TestAdminMailDomainMailboxViewSet:
         assert patch_response.status_code == status.HTTP_200_OK
 
         mailbox.refresh_from_db()
-        assert mailbox.contact is not None
-        assert mailbox.contact.name == "Jane D."
+        assert mailbox.own_correspondent is not None
+        assert mailbox.own_correspondent.name == "Jane D."
 
         user = models.User.objects.get(email=str(mailbox))
         assert user.full_name == "Jane D."

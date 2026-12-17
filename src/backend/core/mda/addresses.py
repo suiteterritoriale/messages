@@ -8,7 +8,7 @@ One policy, applied everywhere:
   large provider folds it, so we do too.
 - **Domain**: case-insensitive per DNS. Lowercased, and IDNA-encoded (UTS-46,
   non-transitional) to its A-label when it carries non-ASCII.
-- Addresses we merely carry (contacts, MIME headers) keep the case they were
+- Addresses we merely carry (correspondents, MIME headers) keep the case they were
   typed or received in. Only addresses we resolve get folded.
 
 Folding is restricted to ``A-Z`` on purpose. Unicode ``str.lower()`` maps

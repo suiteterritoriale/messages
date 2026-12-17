@@ -35,13 +35,13 @@ pytestmark = pytest.mark.django_db
 
 @pytest.fixture
 def mailbox():
-    """Create a mailbox with contact."""
+    """Create a mailbox with correspondent."""
     mb = factories.MailboxFactory()
-    if not mb.contact:
-        contact = factories.ContactFactory(
+    if not mb.own_correspondent:
+        correspondent = factories.CorrespondentFactory(
             email=str(mb), name="Test Mailbox", mailbox=mb
         )
-        mb.contact = contact
+        mb.own_correspondent = correspondent
         mb.save()
     return mb
 
@@ -65,12 +65,12 @@ def inbound_message(mailbox):
     """Create an inbound message in the mailbox."""
     thread = factories.ThreadFactory()
     factories.ThreadAccessFactory(mailbox=mailbox, thread=thread)
-    sender_contact = factories.ContactFactory(
+    sender_correspondent = factories.CorrespondentFactory(
         email="sender@example.com", name="Sender", mailbox=mailbox
     )
     return factories.MessageFactory(
         thread=thread,
-        sender=sender_contact,
+        sender=sender_correspondent,
         subject="Hello",
         is_sender=False,
     )
@@ -727,7 +727,7 @@ class TestSendAutoreplyForMessage:
             parent=inbound_message, is_sender=True
         ).last()
         recipient = models.MessageRecipient.objects.get(message=autoreply_msg)
-        assert recipient.contact == inbound_message.sender
+        assert recipient.correspondent == inbound_message.sender
         assert recipient.type == MessageRecipientTypeChoices.TO
 
     @patch("core.mda.outbound_tasks.send_message_task", new_callable=MagicMock)
@@ -878,8 +878,8 @@ class TestSendAutoreplyForMessage:
         # Use a second mailbox (not the autoreply sender) with its own
         # template so the self-reply skip can't mask a detection regression.
         other_mailbox = factories.MailboxFactory()
-        if not other_mailbox.contact:
-            other_mailbox.contact = factories.ContactFactory(
+        if not other_mailbox.own_correspondent:
+            other_mailbox.own_correspondent = factories.CorrespondentFactory(
                 email=str(other_mailbox), name="Other", mailbox=other_mailbox
             )
             other_mailbox.save()
@@ -1010,11 +1010,11 @@ class TestSendAutoreplyForMessage:
         self, mock_dkim, mock_send_task, mailbox, inbound_message
     ):
         """Template placeholders {name} and {recipient_name} are resolved in MIME."""
-        # Ensure mailbox contact has a name
-        mailbox.contact.name = "Alice Dupont"
-        mailbox.contact.save()
+        # Ensure mailbox correspondent has a name
+        mailbox.own_correspondent.name = "Alice Dupont"
+        mailbox.own_correspondent.save()
 
-        # Ensure inbound sender contact has a name (will be the autoreply TO recipient)
+        # Ensure inbound sender correspondent has a name (will be the autoreply TO recipient)
         inbound_message.sender.name = "Bob Martin"
         inbound_message.sender.save()
 
