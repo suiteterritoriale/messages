@@ -88,6 +88,26 @@ describe('MailHelper', () => {
     });
   });
 
+  describe('addressKey', () => {
+    it('folds the domain, and only the ASCII case of the local part', () => {
+      expect(MailHelper.addressKey(' Jean.Dupont@Brigny.EXAMPLE ')).toBe('jean.dupont@brigny.example');
+      expect(MailHelper.addressKey('Élodie@example.com')).toBe('Élodie@example.com');
+    });
+  });
+
+  describe('isNameMadeUp', () => {
+    it.each([null, undefined, '', '  ', 'jean.dupont', 'Jean.Dupont', 'jean.dupont@brigny.example'])(
+      'tells %s says nothing more than the address',
+      (name) => {
+        expect(MailHelper.isNameMadeUp(name, 'jean.dupont@brigny.example')).toBe(true);
+      }
+    );
+
+    it('tells a real name', () => {
+      expect(MailHelper.isNameMadeUp('Jean Dupont', 'jean.dupont@brigny.example')).toBe(false);
+    });
+  });
+
   describe('parseRecipients', () => {
     it('should parse single recipient', () => {
       const recipients = 'test@example.com';

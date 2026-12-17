@@ -4,7 +4,7 @@ import {
     IcsDuration,
     IcsRecurrenceRule,
 } from "ts-ics";
-import { Contact } from "@/features/api/gen/models";
+import { Correspondent } from "@/features/api/gen/models";
 
 /**
  * Convert an ICS duration to milliseconds
@@ -217,11 +217,11 @@ export function getAttendeeStatusInfo(
 }
 
 /**
- * Create a Contact-like object from ICS attendee/organizer data for ContactChip
+ * Create a Correspondent-like object from ICS attendee/organizer data for ContactChip
  */
 export function createContactFromAttendee(
     attendee: { email: string; name?: string },
-): Contact {
+): Correspondent {
     return {
         id: `calendar-${attendee.email}`,
         email: attendee.email,

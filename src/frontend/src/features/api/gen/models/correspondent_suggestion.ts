@@ -7,22 +7,22 @@
  */
 
 /**
- * Serialize a contact offered as a recipient suggestion.
+ * Serialize a correspondent offered as a recipient suggestion.
  */
-export type ContactSuggestion = {
+export type CorrespondentSuggestion = {
   /** primary key for the record as UUID */
   readonly id: string;
   /** @nullable */
   readonly name: string | null;
   readonly email: string;
-  /** Tell whether the contact is suggested to the selected mailbox.
+  /** Tell whether the correspondent is suggested to the selected mailbox.
 
-A contact listed through the domain of the selected mailbox belongs to
+A correspondent listed through the domain of the selected mailbox belongs to
 another mailbox: whether that one hid it does not matter here. */
   readonly is_suggested: boolean;
   /** Tell whether the current user can hide or show this suggestion.
 
 Listed for a mailbox, an address of its domain is hidden or shown for
-that mailbox, as its own contacts are. */
+that mailbox, as its own correspondents are. */
   readonly can_change_suggestion: boolean;
 };

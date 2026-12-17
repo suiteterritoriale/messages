@@ -7,7 +7,7 @@
  */
 import type { MessageBodyItem } from "./message_body_item";
 import type { Attachment } from "./attachment";
-import type { Contact } from "./contact";
+import type { Correspondent } from "./correspondent";
 import type { MessageSenderUserProperty } from "./message_sender_user_property";
 import type { MessageRecipient } from "./message_recipient";
 import type { EmailAddress } from "./email_address";
@@ -36,7 +36,7 @@ export type Message = {
   /** @nullable */
   readonly draftBody: string | null;
   readonly attachments: readonly Attachment[];
-  readonly sender: Contact;
+  readonly sender: Correspondent;
   /** @nullable */
   readonly sender_user: MessageSenderUserProperty;
   readonly to: readonly MessageRecipient[];

@@ -94,4 +94,77 @@ describe('StringHelper', () => {
       expect(StringHelper.search(searchables, '  ')).toEqual(['Lucie', 'Laure', 'Léa']);
     });
   });
+
+  describe('searchRank', () => {
+    const rank = (query: string, ...texts: string[]) => StringHelper.searchRank(
+      StringHelper.toSearchable(texts[0], ...texts), query,
+    );
+
+    it('ranks as search does, a value matching nothing after all others', () => {
+      const ranks = [
+        rank('mar', 'Marie Curie'),
+        rank('mar', 'Jean Martin'),
+        rank('mar', 'Omar'),
+        rank('mar', 'Bob'),
+      ];
+
+      expect([...ranks].sort((a, b) => a - b)).toEqual(ranks);
+      expect(new Set(ranks).size).toBe(4);
+    });
+
+    it('ranks every value alike for an empty query', () => {
+      expect(rank('', 'Bob')).toBe(rank(' ', 'Marie'));
+    });
+  });
+
+  describe('matchesSearch', () => {
+    it('needs every word of the query, in one of the texts, case and accents aside', () => {
+      expect(StringHelper.matchesSearch('élo MAR', 'Elodie Marchand')).toBe(true);
+      expect(StringHelper.matchesSearch('elodie perso', 'Élodie Marchand', 'elodie@perso.example')).toBe(true);
+      expect(StringHelper.matchesSearch('elodie perso', 'Élodie Marchand', 'elodie@work.example')).toBe(false);
+      expect(StringHelper.matchesSearch('perso', null, undefined)).toBe(false);
+    });
+
+    it('matches every text, even none, for an empty query', () => {
+      expect(StringHelper.matchesSearch(' ', 'Bob')).toBe(true);
+      expect(StringHelper.matchesSearch('', null)).toBe(true);
+    });
+  });
+
+  describe('sortBySearch', () => {
+    type Person = { name: string | null, email: string };
+    const sorted = (people: Person[], query: string) => StringHelper.sortBySearch(
+      people, query, ({ name, email }) => [name, email],
+    ).map(({ email }) => email);
+
+    it('puts the best matches first, then sorts by name, else address, case and accents aside', () => {
+      const people = [
+        { name: 'Zoé Martin', email: 'zoe@example.org' },
+        { name: null, email: 'marc@example.org' },
+        { name: 'Élodie Marchand', email: 'elodie@example.org' },
+        { name: 'Marie', email: 'mcurie@gmail.com' },
+        { name: 'Aaron', email: 'aaron@gmail.com' },
+      ];
+
+      expect(sorted(people, 'ma')).toEqual([
+        // Their name, else their address, starts with it.
+        'marc@example.org', 'mcurie@gmail.com',
+        // A word of theirs starts with it.
+        'elodie@example.org', 'zoe@example.org',
+        // Inside a word only.
+        'aaron@gmail.com',
+      ]);
+      expect(sorted(people, '')).toEqual([
+        'aaron@gmail.com', 'elodie@example.org', 'marc@example.org', 'mcurie@gmail.com', 'zoe@example.org',
+      ]);
+    });
+
+    it('keeps the values matching nothing, last', () => {
+      expect(sorted([
+        { name: 'Bob', email: 'bob@example.org' },
+        { name: 'Alice', email: 'alice@example.org' },
+        { name: 'Robert', email: 'robert@example.org' },
+      ], 'rob')).toEqual(['robert@example.org', 'alice@example.org', 'bob@example.org']);
+    });
+  });
 });

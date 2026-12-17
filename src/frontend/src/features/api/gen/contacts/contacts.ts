@@ -22,11 +22,11 @@ import type {
 } from "@tanstack/react-query";
 
 import type {
-  Contact,
-  ContactSuggestion,
   ContactsListParams,
   ContactsPartialUpdateParams,
-  PatchedContactSuggestionUpdateRequest,
+  Correspondent,
+  CorrespondentSuggestion,
+  PatchedCorrespondentSuggestionUpdateRequest,
 } from ".././models";
 
 import { fetchAPI } from "../../fetch-api";
@@ -46,7 +46,7 @@ Query parameters:
 - q: Optional search query for name or email (case insensitive)
  */
 export type contactsListResponse200 = {
-  data: ContactSuggestion[];
+  data: CorrespondentSuggestion[];
   status: 200;
 };
 
@@ -210,7 +210,7 @@ export function useContactsList<
  * ViewSet for Correspondent model.
  */
 export type contactsRetrieveResponse200 = {
-  data: Contact;
+  data: Correspondent;
   status: 200;
 };
 
@@ -398,7 +398,7 @@ deleted instead as the messages it sent or received reference it. It
 is suggested again once a message is sent to it.
  */
 export type contactsPartialUpdateResponse200 = {
-  data: ContactSuggestion;
+  data: CorrespondentSuggestion;
   status: 200;
 };
 
@@ -430,7 +430,7 @@ export const getContactsPartialUpdateUrl = (
 
 export const contactsPartialUpdate = async (
   id: string,
-  patchedContactSuggestionUpdateRequest: PatchedContactSuggestionUpdateRequest,
+  patchedCorrespondentSuggestionUpdateRequest: PatchedCorrespondentSuggestionUpdateRequest,
   params?: ContactsPartialUpdateParams,
   options?: RequestInit,
 ): Promise<contactsPartialUpdateResponse> => {
@@ -440,7 +440,7 @@ export const contactsPartialUpdate = async (
       ...options,
       method: "PATCH",
       headers: { "Content-Type": "application/json", ...options?.headers },
-      body: JSON.stringify(patchedContactSuggestionUpdateRequest),
+      body: JSON.stringify(patchedCorrespondentSuggestionUpdateRequest),
     },
   );
 };
@@ -454,7 +454,7 @@ export const getContactsPartialUpdateMutationOptions = <
     TError,
     {
       id: string;
-      data: PatchedContactSuggestionUpdateRequest;
+      data: PatchedCorrespondentSuggestionUpdateRequest;
       params?: ContactsPartialUpdateParams;
     },
     TContext
@@ -465,7 +465,7 @@ export const getContactsPartialUpdateMutationOptions = <
   TError,
   {
     id: string;
-    data: PatchedContactSuggestionUpdateRequest;
+    data: PatchedCorrespondentSuggestionUpdateRequest;
     params?: ContactsPartialUpdateParams;
   },
   TContext
@@ -483,7 +483,7 @@ export const getContactsPartialUpdateMutationOptions = <
     Awaited<ReturnType<typeof contactsPartialUpdate>>,
     {
       id: string;
-      data: PatchedContactSuggestionUpdateRequest;
+      data: PatchedCorrespondentSuggestionUpdateRequest;
       params?: ContactsPartialUpdateParams;
     }
   > = (props) => {
@@ -499,7 +499,7 @@ export type ContactsPartialUpdateMutationResult = NonNullable<
   Awaited<ReturnType<typeof contactsPartialUpdate>>
 >;
 export type ContactsPartialUpdateMutationBody =
-  PatchedContactSuggestionUpdateRequest;
+  PatchedCorrespondentSuggestionUpdateRequest;
 export type ContactsPartialUpdateMutationError = ErrorType<unknown>;
 
 export const useContactsPartialUpdate = <
@@ -512,7 +512,7 @@ export const useContactsPartialUpdate = <
       TError,
       {
         id: string;
-        data: PatchedContactSuggestionUpdateRequest;
+        data: PatchedCorrespondentSuggestionUpdateRequest;
         params?: ContactsPartialUpdateParams;
       },
       TContext
@@ -525,7 +525,7 @@ export const useContactsPartialUpdate = <
   TError,
   {
     id: string;
-    data: PatchedContactSuggestionUpdateRequest;
+    data: PatchedCorrespondentSuggestionUpdateRequest;
     params?: ContactsPartialUpdateParams;
   },
   TContext

@@ -26,12 +26,18 @@ export type ConfigRetrieve200 = {
   readonly FEATURE_MAILBOX_ADMIN_CHANNELS: readonly string[];
   /** The URLs of the Drive external service. */
   readonly DRIVE?: ConfigRetrieve200DRIVE;
+  /** Whether recipients are also searched in Contacts */
+  readonly CONTACTS_ENABLED: boolean;
+  /** The Contacts app, where a contact opens at <url>/contacts/<id> */
+  readonly CONTACTS_FRONTEND_URL?: string;
   readonly SCHEMA_CUSTOM_ATTRIBUTES_USER: ConfigRetrieve200SCHEMACUSTOMATTRIBUTESUSER;
   readonly SCHEMA_CUSTOM_ATTRIBUTES_MAILDOMAIN: ConfigRetrieve200SCHEMACUSTOMATTRIBUTESMAILDOMAIN;
   /** Maximum size in bytes for outgoing email attachments */
   readonly MAX_OUTGOING_ATTACHMENT_SIZE: number;
   /** Maximum number of recipients per message (to + cc + bcc) */
   readonly MAX_RECIPIENTS_PER_MESSAGE: number;
+  /** Number of addresses in to + cc past which the composer suggests bcc (0: never) */
+  readonly VISIBLE_RECIPIENTS_WARNING_THRESHOLD: number;
   /** Maximum size in bytes for images embedded in templates and signatures */
   readonly MAX_TEMPLATE_IMAGE_SIZE: number;
   /** Whether external images should be proxied */

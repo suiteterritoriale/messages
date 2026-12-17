@@ -3,8 +3,8 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { FormProvider, useForm } from "react-hook-form";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { ContextMenuProvider, CunninghamProvider } from "@gouvfr-lasuite/ui-components";
-import { getContactsListQueryKey, type ContactSuggestion } from "@/features/api/gen";
+import { ContextMenuProvider, CunninghamProvider, getUserColor } from "@gouvfr-lasuite/ui-components";
+import { getContactsListQueryKey, type AddressBookEntry, type CorrespondentSuggestion } from "@/features/api/gen";
 import { HIDE_SUGGESTION_CONFIRMED_KEY } from "@/features/config/constants";
 import MailHelper from "@/features/utils/mail-helper";
 import { RhfContactComboBox } from "./rhf-contact-combobox";
@@ -23,12 +23,23 @@ vi.mock("@gouvfr-lasuite/ui-components", async (importOriginal) => ({
     useModals: () => ({ confirmationModal }),
 }));
 
+let contactsEnabled = false;
+vi.mock("@/features/providers/config", () => ({
+    useConfig: () => ({ CONTACTS_ENABLED: contactsEnabled }),
+}));
+
+const addToast = vi.fn();
+vi.mock("@/features/ui/components/toaster", () => ({
+    addToast: (node: ReactNode) => addToast(node),
+    ToasterItem: ({ children }: { children: ReactNode }) => <>{children}</>,
+}));
+
 // The mailbox the message is written from, not the one open in the app.
 const FROM = { id: "from-mailbox", email: "shared@example.com" };
 const BOB = "bob@example.com";
 const CAROL = "carol@example.com";
 
-const contact = (email: string, overrides: Partial<ContactSuggestion> = {}): ContactSuggestion => ({
+const contact = (email: string, overrides: Partial<CorrespondentSuggestion> = {}): CorrespondentSuggestion => ({
     id: `${MailHelper.splitEmail(email)?.[0]}-id`,
     name: null,
     email,
@@ -43,7 +54,7 @@ const json = (status: number, body: unknown) => new Response(JSON.stringify(body
 });
 
 /** The contacts the server holds: changed by a PATCH, returned by the list. */
-let serverContacts: ContactSuggestion[] = [];
+let serverContacts: CorrespondentSuggestion[] = [];
 const applyPatch = (url: string, init?: RequestInit) => {
     const { is_suggested } = JSON.parse(String(init?.body));
     serverContacts = serverContacts.map((listed) => (
@@ -65,9 +76,45 @@ const holdPatch = () => {
 /** How the server answers the list, by default at once. */
 let answerList = async () => json(200, serverContacts);
 
-const fetchMock = vi.fn(async (url: string, init?: RequestInit) => (
-    init?.method === "PATCH" ? answerPatch(url, init) : answerList()
-));
+const person = (email: string, name: string, emails = email ? [email] : []): AddressBookEntry => ({
+    id: `${email}-card`,
+    kind: "individual",
+    name,
+    email,
+    emails,
+    members_count: null,
+    scope: "personal",
+    photo_url: null,
+});
+const organization = (email: string, name: string): AddressBookEntry => ({ ...person(email, name), kind: "org" });
+/** What the address book of the user holds, whatever is searched. */
+let answerAddressBook = async (): Promise<Response> => json(200, []);
+/** Holds the next searches of the address book until released with what it holds. */
+const holdAddressBook = () => {
+    const pending: ((response: Response) => void)[] = [];
+    answerAddressBook = () => new Promise((resolve) => {
+        pending.push(resolve);
+    });
+    return async (entries: AddressBookEntry[]) => {
+        await act(async () => {
+            pending.splice(0).forEach((resolve) => resolve(json(200, entries)));
+        });
+        await settle();
+    };
+};
+/** How the server answers the members of a group. */
+let answerGroupMembers = async (): Promise<Response> => json(503, {});
+
+const pathOf = (url: string) => new URL(url, window.location.origin).pathname;
+const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === "PATCH") return answerPatch(url, init);
+    if (pathOf(url) === "/api/v1.0/address-book/search/") return answerAddressBook();
+    if (pathOf(url).startsWith("/api/v1.0/address-book/groups/")) return answerGroupMembers();
+    return answerList();
+});
+const addressBookSearches = () => fetchMock.mock.calls
+    .filter(([url]) => pathOf(url) === "/api/v1.0/address-book/search/")
+    .map(([url]) => new URL(url, window.location.origin).searchParams.get("q"));
 const patches = () => fetchMock.mock.calls
     .filter(([, init]) => init?.method === "PATCH")
     .map(([url, init]) => ({ url, body: JSON.parse(String(init?.body)) }));
@@ -104,6 +151,18 @@ const typeInto = async (input: HTMLInputElement, text: string) => {
 const settle = () => act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
 });
+/** Lets `ms` milliseconds go by. */
+const wait = (ms: number) => act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+});
+const loadingRow = () => document.querySelector(".c__combobox__menu__loading");
+/** Waits for the user to have paused long enough, and for the address book. */
+const pause = async () => {
+    await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+    });
+    await settle();
+};
 
 const suggestedEmails = () => Array.from(document.querySelectorAll('[role="option"]'))
     .map((option) => option.textContent ?? "");
@@ -122,7 +181,15 @@ const textOf = async (node: ReactNode) => {
 
 const mounted: { root: Root, container: HTMLElement }[] = [];
 
-const renderField = async (contacts: ContactSuggestion[]) => {
+type FieldOptions = {
+    onRecipientsNamed?: (names: Record<string, string>) => void;
+    getRecipients?: () => string[];
+};
+
+const renderField = async (
+    contacts: CorrespondentSuggestion[],
+    { onRecipientsNamed, getRecipients }: FieldOptions = {},
+) => {
     serverContacts = contacts;
     const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -143,7 +210,13 @@ const renderField = async (contacts: ContactSuggestion[]) => {
             <CunninghamProvider>
             <ContextMenuProvider>
                 <Form>
-                    <RhfContactComboBox name="to" label="To" mailbox={FROM} />
+                    <RhfContactComboBox
+                        name="to"
+                        label="To"
+                        mailbox={FROM}
+                        onRecipientsNamed={onRecipientsNamed}
+                        getRecipients={getRecipients}
+                    />
                 </Form>
             </ContextMenuProvider>
             </CunninghamProvider>
@@ -163,6 +236,9 @@ describe("RhfContactComboBox", () => {
         vi.stubGlobal("fetch", fetchMock);
         answerPatch = async (url, init) => applyPatch(url, init);
         answerList = async () => json(200, serverContacts);
+        answerAddressBook = async () => json(200, []);
+        answerGroupMembers = async () => json(503, {});
+        contactsEnabled = false;
         confirmationModal.mockResolvedValue("yes");
         sessionStorage.clear();
     });
@@ -365,5 +441,391 @@ describe("RhfContactComboBox", () => {
         expect(suggestedEmails()).toEqual([expect.stringContaining(BOB)]);
         release(true);
         await settle();
+    });
+
+    describe("with the address book of the user", () => {
+        const JEAN = "jean@example.net";
+
+        beforeEach(() => {
+            contactsEnabled = true;
+        });
+
+        it("searches it once the user pauses, its people listed with the mailbox's alphabetically, a correspondent it holds too listed once", async () => {
+            answerAddressBook = async () => json(200, [person(JEAN, "Jean Dupont"), person(BOB, "Bob Léger")]);
+            const { input } = await renderField([contact(BOB), contact(CAROL)]);
+
+            await typeInto(input, "e");
+            await typeInto(input, "ex");
+            await typeInto(input, "exa");
+            expect(addressBookSearches()).toEqual([]);
+            await pause();
+
+            expect(addressBookSearches()).toEqual(["exa"]);
+            expect(suggestedEmails()).toEqual([
+                expect.stringContaining("Bob Léger"),
+                expect.stringContaining(CAROL),
+                expect.stringContaining(JEAN),
+            ]);
+        });
+
+        it("shows the photo of a person it holds, a correspondent of the mailbox keeping their initials", async () => {
+            const photo = "https://contacts.example/external_api/v1.0/photos/signed-token/";
+            answerAddressBook = async () => json(200, [{ ...person(JEAN, "Jean Dupont"), photo_url: photo }]);
+            const { input } = await renderField([contact(CAROL)]);
+
+            await typeInto(input, "exa");
+            await pause();
+
+            const photos = Array.from(document.querySelectorAll('[role="option"]')).map(
+                (option) => option.querySelector(".contact-avatar__photo")?.getAttribute("src") ?? null
+            );
+            expect(suggestedEmails()).toEqual([
+                expect.stringContaining(CAROL),
+                expect.stringContaining(JEAN),
+            ]);
+            expect(photos).toEqual([null, photo]);
+        });
+
+        it("suggests an organization as a person", async () => {
+            answerAddressBook = async () => json(200, [organization("mairie@example.net", "Mairie de Brigny")]);
+            const { input } = await renderField([]);
+
+            await typeInto(input, "mairie");
+            await pause();
+
+            expect(suggestedEmails()).toEqual([expect.stringContaining("mairie@example.net")]);
+        });
+
+        it("lists first those whose name or address starts with what is typed", async () => {
+            answerAddressBook = async () => json(200, [person("ajean@example.net", "Anne Jean")]);
+            const { input } = await renderField([contact(BOB, { name: "Jean Bob" })]);
+
+            await typeInto(input, "jean");
+            await pause();
+
+            expect(suggestedEmails()).toEqual([
+                expect.stringContaining("Jean Bob"),
+                expect.stringContaining("Anne Jean"),
+            ]);
+        });
+
+        it("is waited for, telling so, before the mailbox's suggestions are listed", async () => {
+            const release = holdAddressBook();
+            const { input } = await renderField([contact(BOB), contact(CAROL)]);
+
+            await typeInto(input, "exa");
+            // Asked once the user paused, not answered yet.
+            await wait(250);
+
+            expect(addressBookSearches()).toEqual(["exa"]);
+            expect(suggestedEmails()).toEqual([]);
+            expect(loadingRow()?.textContent).toBe("Searching your contacts…");
+
+            await release([person(JEAN, "Jean Dupont"), person(BOB, "Bob Léger")]);
+
+            expect(loadingRow()).toBeNull();
+            expect(suggestedEmails()).toEqual([
+                expect.stringContaining(BOB),
+                expect.stringContaining(CAROL),
+                expect.stringContaining(JEAN),
+            ]);
+        });
+
+        it("lists the mailbox's suggestions first when it is late, what it finds after them", async () => {
+            const release = holdAddressBook();
+            const { input } = await renderField([contact(BOB), contact(CAROL)]);
+
+            await typeInto(input, "exa");
+            await wait(700);
+
+            expect(suggestedEmails()).toEqual([
+                expect.stringContaining(BOB),
+                expect.stringContaining(CAROL),
+            ]);
+            expect(loadingRow()).not.toBeNull();
+
+            await release([person(JEAN, "Jean Dupont"), person(BOB, "Bob Léger")]);
+
+            // Nothing pushed down, Bob not listed twice.
+            expect(suggestedEmails()).toEqual([
+                expect.stringContaining(BOB),
+                expect.stringContaining(CAROL),
+                expect.stringContaining(JEAN),
+            ]);
+            expect(loadingRow()).toBeNull();
+
+            // Still first while the user goes on typing.
+            await typeInto(input, "exam");
+            expect(suggestedEmails()).toEqual([
+                expect.stringContaining(BOB),
+                expect.stringContaining(CAROL),
+                expect.stringContaining(JEAN),
+            ]);
+        });
+
+        it("keeps listing both while narrowing a search it answered, telling nothing", async () => {
+            // Listed before the mailbox's suggestions, unlike when Contacts is late.
+            const ANNE = person(JEAN, "Anne Jean");
+            answerAddressBook = async () => json(200, [ANNE]);
+            const { input } = await renderField([contact(BOB), contact(CAROL)]);
+            const listed = [
+                expect.stringContaining("Anne Jean"),
+                expect.stringContaining(BOB),
+                expect.stringContaining(CAROL),
+            ];
+
+            await typeInto(input, "exa");
+            await pause();
+            expect(suggestedEmails()).toEqual(listed);
+
+            const release = holdAddressBook();
+            await typeInto(input, "exam");
+            // Asked once the user paused, not answered yet.
+            await wait(250);
+
+            expect(addressBookSearches()).toEqual(["exa", "exam"]);
+            expect(suggestedEmails()).toEqual(listed);
+            expect(loadingRow()).toBeNull();
+
+            // Late, it does not put the mailbox's suggestions first either.
+            await wait(500);
+            expect(suggestedEmails()).toEqual(listed);
+
+            await release([ANNE]);
+            expect(suggestedEmails()).toEqual(listed);
+        });
+
+        it("is waited for again once the field is cleared", async () => {
+            answerAddressBook = async () => json(200, [person(JEAN, "Jean Dupont")]);
+            const { input } = await renderField([contact(BOB), contact(CAROL)]);
+
+            await typeInto(input, "exa");
+            await pause();
+            const release = holdAddressBook();
+            await typeInto(input, "");
+            await typeInto(input, "car");
+            await wait(250);
+
+            expect(suggestedEmails()).toEqual([]);
+            expect(loadingRow()?.textContent).toBe("Searching your contacts…");
+
+            await release([]);
+            expect(suggestedEmails()).toEqual([expect.stringContaining(CAROL)]);
+        });
+
+        it("is not searched, and nothing suggested, below two characters", async () => {
+            const { input } = await renderField([contact(BOB), contact(CAROL, { is_suggested: false })]);
+
+            await typeInto(input, "b");
+            await pause();
+            expect(addressBookSearches()).toEqual([]);
+            expect(suggestedEmails()).toEqual([]);
+
+            // Hidden suggestions are not offered in their stead.
+            await typeInto(input, "c");
+            await pause();
+            expect(suggestedEmails()).toEqual([]);
+        });
+
+        it("is not searched when Contacts is off, the mailbox suggested from one character", async () => {
+            contactsEnabled = false;
+            const { input } = await renderField([contact(BOB)]);
+
+            await typeInto(input, "b");
+            expect(suggestedEmails()).toEqual([expect.stringContaining(BOB)]);
+
+            await typeInto(input, "bob");
+            await pause();
+
+            expect(addressBookSearches()).toEqual([]);
+        });
+
+        it("leaves the mailbox's suggestions when it is unavailable", async () => {
+            answerAddressBook = async () => json(503, { detail: "The address book is unavailable." });
+            const { input } = await renderField([contact(BOB)]);
+
+            await typeInto(input, "bob");
+            await pause();
+
+            expect(addressBookSearches()).toEqual(["bob"]);
+            expect(suggestedEmails()).toEqual([expect.stringContaining(BOB)]);
+        });
+
+        describe("with a person holding several addresses", () => {
+            const WORK = "jean.dupont@work.example";
+            const HOME = "jdupont@home.example";
+
+            beforeEach(() => {
+                answerAddressBook = async () => json(200, [person(WORK, "Jean Dupont", [WORK, HOME])]);
+            });
+
+            it.each([
+                // Their name matches: every address, the preferred one first.
+                ["jean", [WORK, HOME]],
+                // Only some addresses match.
+                ["home", [HOME]],
+                ["dupont hom", [HOME]],
+                // Contacts found them by what Messages does not see.
+                ["mairie", [WORK, HOME]],
+            ])("lists for %j a suggestion an address: %j", async (query, emails) => {
+                const { input } = await renderField([]);
+
+                await typeInto(input, query);
+                await pause();
+
+                expect(suggestedEmails()).toEqual(emails.map((email) => expect.stringContaining(email)));
+            });
+
+            it("names each, and lists once an address the mailbox knows too", async () => {
+                const onRecipientsNamed = vi.fn();
+                const { input } = await renderField([contact(HOME, { name: "Jeannot" })], { onRecipientsNamed });
+
+                await typeInto(input, "jean");
+                await pause();
+
+                expect(suggestedEmails()).toEqual([
+                    expect.stringContaining(WORK),
+                    expect.stringContaining(HOME),
+                ]);
+                expect(suggestedEmails().every((text) => text.includes("Jean Dupont"))).toBe(true);
+
+                await pressKey(input, { key: "ArrowDown" });
+                await pressKey(input, { key: "Enter" });
+
+                expect(onRecipientsNamed).toHaveBeenCalledWith({ [HOME]: "Jean Dupont" });
+            });
+        });
+
+        it("tells the name of the recipient picked from it", async () => {
+            answerAddressBook = async () => json(200, [person(JEAN, "Jean Dupont")]);
+            const onRecipientsNamed = vi.fn();
+            const { input } = await renderField([], { onRecipientsNamed });
+
+            await typeInto(input, "jean");
+            await pause();
+            await pressKey(input, { key: "Enter" });
+
+            expect(onRecipientsNamed).toHaveBeenCalledWith({ [JEAN]: "Jean Dupont" });
+        });
+
+        describe("with a group", () => {
+            const SERVICES: AddressBookEntry = {
+                id: "services-card",
+                kind: "group",
+                name: "Services techniques",
+                email: null,
+                emails: [],
+                members_count: 4,
+                scope: "organization",
+                photo_url: null,
+            };
+            const MARIE: AddressBookEntry = { ...person("", "Marie Curie"), email: null };
+            const fieldRecipients = () => Array.from(
+                document.querySelectorAll<HTMLInputElement>('input[type="hidden"][name="to"]')
+            ).map((input) => input.value);
+
+            beforeEach(() => {
+                answerAddressBook = async () => json(200, [SERVICES]);
+            });
+
+            it("shows its avatar in a color drawn from its name, as a person's", async () => {
+                const { input } = await renderField([]);
+
+                await typeInto(input, "serv");
+                await pause();
+
+                const avatar = document.querySelector(".c__combobox__group-avatar");
+                expect(avatar?.classList).toContain(getUserColor("Services techniques"));
+                expect(avatar?.classList).toContain("c__avatar");
+            });
+
+            it("adds its members, not the group, leaving out those already recipients", async () => {
+                answerGroupMembers = async () => json(200, {
+                    group: SERVICES,
+                    count: 4,
+                    members: [person(JEAN, "Jean Dupont"), MARIE, person(BOB, "Bob Léger")],
+                });
+                const onRecipientsNamed = vi.fn();
+                const { input } = await renderField([], {
+                    onRecipientsNamed,
+                    getRecipients: () => [BOB],
+                });
+
+                await typeInto(input, "serv");
+                await pause();
+                expect(suggestedEmails()).toEqual([expect.stringContaining("Services techniques")]);
+                await pressKey(input, { key: "Enter" });
+                await settle();
+
+                expect(fieldRecipients()).toEqual([JEAN]);
+                expect(onRecipientsNamed).toHaveBeenCalledWith({ [JEAN]: "Jean Dupont", [BOB]: "Bob Léger" });
+                const notice = await textOf(addToast.mock.calls[0][0]);
+                expect(notice).toContain("{{count}} members of {{group}} added.");
+                expect(notice).toContain("{{count}} already among the recipients.");
+                expect(notice).toContain("{{count}} without an address, not added: {{names}}.");
+                expect(notice).toContain("{{count}} more not added: a message cannot have that many recipients.");
+            });
+
+            it("adds its members without a word when none is left out", async () => {
+                answerGroupMembers = async () => json(200, {
+                    group: SERVICES,
+                    count: 2,
+                    members: [person(JEAN, "Jean Dupont"), person(BOB, "Bob Léger")],
+                });
+                const { input } = await renderField([], { getRecipients: () => [BOB] });
+
+                await typeInto(input, "serv");
+                await pause();
+                await pressKey(input, { key: "Enter" });
+                await settle();
+
+                expect(fieldRecipients()).toEqual([JEAN]);
+                expect(addToast).not.toHaveBeenCalled();
+            });
+
+            it("adds an organization among its members", async () => {
+                answerGroupMembers = async () => json(200, {
+                    group: SERVICES,
+                    count: 2,
+                    members: [person(JEAN, "Jean Dupont"), organization(BOB, "Mairie de Brigny")],
+                });
+                const { input } = await renderField([]);
+
+                await typeInto(input, "serv");
+                await pause();
+                await pressKey(input, { key: "Enter" });
+                await settle();
+
+                expect(fieldRecipients()).toEqual([JEAN, BOB]);
+                expect(addToast).not.toHaveBeenCalled();
+            });
+
+            it("adds nothing when its members cannot be fetched", async () => {
+                const { input } = await renderField([]);
+
+                await typeInto(input, "serv");
+                await pause();
+                await pressKey(input, { key: "Enter" });
+                await settle();
+
+                expect(fieldRecipients()).toEqual([]);
+                expect(await textOf(addToast.mock.calls[0][0])).toContain(
+                    "The members of {{group}} could not be fetched."
+                );
+            });
+        });
+
+        it("offers no hiding for a correspondent it holds", async () => {
+            answerAddressBook = async () => json(200, [person(BOB, "Bob Léger")]);
+            const { input } = await renderField([contact(BOB)]);
+
+            await typeInto(input, "bob");
+            await pause();
+            await toggleHighlighted(input);
+            await settle();
+
+            expect(confirmationModal).not.toHaveBeenCalled();
+            expect(patches()).toEqual([]);
+        });
     });
 });

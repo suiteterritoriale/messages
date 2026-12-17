@@ -1,4 +1,4 @@
-import { Field, LabelledBox, SelectProps } from "@gouvfr-lasuite/ui-components";
+import { Field, LabelledBox, SelectProps, Spinner } from "@gouvfr-lasuite/ui-components";
 import clsx from "clsx";
 import { useCombobox } from "downshift"
 import { ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -65,6 +65,18 @@ export type ComboBoxProps =  {
      */
     fallbackSection?: { title: string, options: Option[], limit?: number },
     /**
+     * While set, more options are on their way: the menu ends with this
+     * message, shown even with no option yet, and the fallback section
+     * waits for them.
+     */
+    loadingMessage?: string,
+    /**
+     * Called with an option being picked, from the menu or with Tab. Returns
+     * true when it took care of the option itself (a group turned into its
+     * members, say): no chip is added for it then.
+     */
+    onOptionPick?: (option: Option) => boolean,
+    /**
      * Lets the chips be dragged, with a mouse or after a long press, the
      * selected ones together: to reorder them, or into another combobox of
      * the same group, which moves them there, also when it belongs to another
@@ -93,7 +105,7 @@ export const ComboBox = (props: ComboBoxProps) => {
     const wrapperRef = useRef<HTMLDivElement>(null);
     // `className` is merged into the root classes below instead of being
     // spread, otherwise a caller-provided value would replace `c__combobox`.
-    const { valueTransformer, splitValues = splitOnSeparators, getItemWarning, getOptionAction, fallbackSection, dragGroup, className, variant = "floating", actions, ...fieldProps } = props;
+    const { valueTransformer, splitValues = splitOnSeparators, getItemWarning, getOptionAction, fallbackSection, loadingMessage, onOptionPick, dragGroup, className, variant = "floating", actions, ...fieldProps } = props;
     const fallbackSectionTitleId = useId();
     const removeHintId = useId();
     const valueRowRef = useRef<HTMLDivElement>(null);
@@ -179,8 +191,8 @@ export const ComboBox = (props: ComboBoxProps) => {
     // Judged after the selected chips are left out: main options that are all
     // picked already leave nothing to offer.
     const fallbackOptions = useMemo(
-        () => filteredOptions.length > 0 ? [] : withoutSelected(fallbackSection?.options ?? []).slice(0, fallbackSection?.limit),
-        [filteredOptions.length, fallbackSection?.options, fallbackSection?.limit, withoutSelected]
+        () => filteredOptions.length > 0 || loadingMessage ? [] : withoutSelected(fallbackSection?.options ?? []).slice(0, fallbackSection?.limit),
+        [filteredOptions.length, loadingMessage, fallbackSection?.options, fallbackSection?.limit, withoutSelected]
     );
     // Downshift numbers the options of both sections in a single sequence.
     const menuItems = useMemo(
@@ -205,7 +217,7 @@ export const ComboBox = (props: ComboBoxProps) => {
     const pickOption = (option: Option) => {
         // An option may carry a value the transformer would change (e.g. its
         // case): added like typed input, canonicalized.
-        addValues([optionValue(option)]);
+        if (!onOptionPick?.(option)) addValues([optionValue(option)]);
         changeInputValue('');
     };
 
@@ -253,9 +265,10 @@ export const ComboBox = (props: ComboBoxProps) => {
         }
     );
     // Downshift keeps the menu open, its first option highlighted, while
-    // nothing is offered: shown then only when it has options, and told so
-    // to assistive technologies, pointed to no missing option.
-    const isMenuShown = isOpen && (inputFocused || optionActions.keepsMenuDisplayed) && menuItems.length > 0;
+    // nothing is offered: shown then only when it has options or awaits
+    // some, and told so to assistive technologies, pointed to no missing
+    // option.
+    const isMenuShown = isOpen && (inputFocused || optionActions.keepsMenuDisplayed) && (menuItems.length > 0 || Boolean(loadingMessage));
     const inputProps = getInputProps({
         ref: inputRef,
         size: 4,
@@ -497,7 +510,10 @@ export const ComboBox = (props: ComboBoxProps) => {
                 >
                     <ul
                         className="c__combobox__menu"
-                        {...getMenuProps(optionActions.menuTouchHandlers, { suppressRefError: true })}
+                        {...getMenuProps(
+                            { ...optionActions.menuTouchHandlers, "aria-busy": loadingMessage ? true : undefined },
+                            { suppressRefError: true }
+                        )}
                     >
                         {filteredOptions.map((item, index) => renderMenuItem(item, index))}
                         {fallbackSection && fallbackOptions.length > 0 && (
@@ -509,6 +525,13 @@ export const ComboBox = (props: ComboBoxProps) => {
                                 <ul role="group" aria-labelledby={fallbackSectionTitleId} className="c__combobox__menu__section__options">
                                     {fallbackOptions.map((item, index) => renderMenuItem(item, filteredOptions.length + index))}
                                 </ul>
+                            </li>
+                        )}
+                        {loadingMessage && (
+                            // Pressing it must not move the focus out of the input.
+                            <li role="presentation" className="c__combobox__menu__loading" onMouseDown={(e) => e.preventDefault()}>
+                                <Spinner size="sm" />
+                                <span>{loadingMessage}</span>
                             </li>
                         )}
                     </ul>
