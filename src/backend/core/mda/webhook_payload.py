@@ -28,14 +28,19 @@ def _utcdate(value: Any) -> Optional[str]:
 def _strip_body_part(part: Dict[str, Any]) -> Dict[str, Any]:
     """A JMAP ``EmailBodyPart`` without our parser's project extensions.
 
-    ``content`` (raw bytes on attachment parts) and ``sha256`` are
-    parser extensions, NOT RFC 8621. Attachment bytes in particular are
+    ``content`` (raw bytes on attachment parts), ``sha256`` and
+    ``isEncodingProblem`` are parser extensions, NOT RFC 8621 (a text
+    part's flag is in ``bodyValues``). Attachment bytes in particular are
     never embedded in the JSON body — JMAP keeps them behind a
     ``blobId`` (which we don't have at webhook-fire time), and raw bytes
     aren't JSON-serialisable anyway. Receivers that need the bytes use
     ``format=eml``.
     """
-    return {k: v for k, v in part.items() if k not in ("content", "sha256")}
+    return {
+        k: v
+        for k, v in part.items()
+        if k not in ("content", "sha256", "isEncodingProblem")
+    }
 
 
 def build_jmap_email(

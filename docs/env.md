@@ -126,8 +126,7 @@ environment:
 
 These are the settings read by the backend. The inbound MTA runs as its own
 container and is configured separately — see
-[`src/mta-in/README.md`](../src/mta-in/README.md) for the complete env var list
-of each implementation (Postfix + milter, and the pure-Python pymta).
+[`src/mta-in/README.md`](../src/mta-in/README.md) for the complete env var list.
 
 | Variable | Default | Description | Required |
 |----------|---------|-------------|----------|

@@ -259,7 +259,8 @@ function resolveMessageAttachments(message: Message, drivePreviewBaseUrl: string
         isSender: message.is_sender,
     };
 
-    const regular: ResolvedAttachment[] = message.attachments.map((attachment) => ({
+    // A withheld attachment has no content to preview.
+    const regular: ResolvedAttachment[] = message.attachments.filter((attachment) => !attachment.isEncodingProblem).map((attachment) => ({
         file: AttachmentHelper.toFilePreviewType(attachment),
         origin: baseOrigin,
     }));

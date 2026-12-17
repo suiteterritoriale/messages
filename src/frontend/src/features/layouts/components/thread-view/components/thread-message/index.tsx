@@ -5,7 +5,7 @@ import { IconType, Spinner, useResponsive } from "@gouvfr-lasuite/ui-components"
 import { Icon } from "@/features/ui/components/icon";
 import { useMailboxContext } from "@/features/providers/mailbox";
 import { useConfig } from "@/features/providers/config";
-import { MessageDeliveryStatusChoices } from "@/features/api/gen/models";
+import { Attachment, MessageDeliveryStatusChoices } from "@/features/api/gen/models";
 import { useMessagesDeliveryStatusesPartialUpdate } from "@/features/api/gen/messages/messages";
 import { MessageFormMode } from "@/features/forms/components/message-form";
 import MailHelper from "@/features/utils/mail-helper";
@@ -104,7 +104,7 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
                 const partId = part?.partId || "";
                 const [content, attachments] = MailHelper.extractDriveAttachmentsFromHtmlBody(partContent);
                 allDriveAttachments.push(...attachments);
-                return { partId, type: partType, content };
+                return { partId, type: partType, content, isEncodingProblem: part?.isEncodingProblem };
             });
             return [processedParts, allDriveAttachments] as const;
         }, [message.htmlBody]);
@@ -120,7 +120,7 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
                 const partId = part?.partId || "";
                 // Extract and process drive attachment URLs from text content
                 const [content] = MailHelper.extractDriveAttachmentsFromTextBody(partContent);
-                return { partId, type: partType, content };
+                return { partId, type: partType, content, isEncodingProblem: part?.isEncodingProblem };
             });
         }, [message.textBody]);
 
@@ -131,8 +131,11 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
         // from regular attachments (rendered in the footer). Google Calendar
         // sends the same ICS as both inline and attachment, so dedupe by SHA256.
         const { calendarAttachments, regularAttachments } = useMemo(() => {
-            const calendar = message.attachments.filter((att) => isCalendarMime(att.type));
-            const regular = message.attachments.filter((att) => !isCalendarMime(att.type));
+            // A withheld invite is empty: it is listed with the other
+            // attachments, marked as not available.
+            const isInvite = (att: Attachment) => isCalendarMime(att.type) && !att.isEncodingProblem;
+            const calendar = message.attachments.filter(isInvite);
+            const regular = message.attachments.filter((att) => !isInvite(att));
             // Dedupe by sha256 when available; fall back to a name+size key
             // so distinct files with missing/empty hashes don't collapse.
             const seenKeys = new Set<string>();

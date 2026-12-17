@@ -11,9 +11,6 @@ is not valid UTF-8:
   and a downstream LF-tolerant parser sees as two,
 * a raw 8-bit byte in RCPT TO, which SMTPUTF8 decoding turns into a lone
   surrogate.
-
-Run against both implementations on purpose: a difference here is a behaviour
-change that lands the day production switches from one to the other.
 """
 
 import logging
@@ -76,13 +73,12 @@ def _deliver(s: socket.socket, rcpt: bytes, body: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def test_overlong_body_line(mock_api_server, mta_impl):
+def test_overlong_body_line(mock_api_server):
     """A 2000-octet body line: accepted, or permanently rejected?
 
     RFC 5322 §2.1.1 makes 998 octets a MUST, and real senders break it — long
     unwrapped HTML and URLs are the usual source. A 5xx here is a bounce for
-    mail another MTA would have taken, so the two implementations disagreeing
-    is a deliverability change on switchover, not a stylistic one.
+    mail another MTA would have taken.
     """
     mock_api_server.add_mailbox("wire@example.com")
     s = _session()
@@ -97,7 +93,7 @@ def test_overlong_body_line(mock_api_server, mta_impl):
     finally:
         s.close()
 
-    logger.info("overlong body line on %s -> %r", mta_impl, reply[:80])
+    logger.info("overlong body line -> %r", reply[:80])
     accepted = reply.startswith(b"250")
     if accepted:
         mock_api_server.wait_for_email()
@@ -106,15 +102,14 @@ def test_overlong_body_line(mock_api_server, mta_impl):
     else:
         assert reply[:1] in (b"4", b"5"), reply
         pytest.xfail(
-            f"KNOWN GAP: {mta_impl} rejects a 2000-octet body line with "
-            f"{reply[:60]!r}. Postfix accepts it, so this is a permanent bounce "
-            "for mail that lands today. pymta clears it because its line limit "
-            "is PYMTA_MAX_LINE_LENGTH (64 KiB by default), so reaching "
-            "this branch means that value was lowered below the line sent here."
+            f"KNOWN GAP: pymta rejects a 2000-octet body line with "
+            f"{reply[:60]!r}. Its line limit is PYMTA_MAX_LINE_LENGTH (64 KiB "
+            "by default), so reaching this branch means that value was lowered "
+            "below the line sent here."
         )
 
 
-def test_body_line_above_the_cap_is_still_refused(mock_api_server, mta_impl):
+def test_body_line_above_the_cap_is_still_refused(mock_api_server):
     """Raising the line limit must not mean removing it.
 
     The test above proves a 2000-octet line is accepted, which on its own is
@@ -135,13 +130,7 @@ def test_body_line_above_the_cap_is_still_refused(mock_api_server, mta_impl):
     finally:
         s.close()
 
-    logger.info("70000-octet body line on %s -> %r", mta_impl, reply[:80])
-    if mta_impl == "postfix":
-        # Postfix wraps long lines in cleanup rather than refusing them, so it
-        # legitimately accepts. Asserted rather than skipped so the difference
-        # stays visible.
-        assert reply.startswith(b"250"), reply
-        return
+    logger.info("70000-octet body line -> %r", reply[:80])
     assert reply[:1] in (b"4", b"5"), reply
     assert (
         not mock_api_server.received_emails
@@ -154,16 +143,13 @@ def test_body_line_above_the_cap_is_still_refused(mock_api_server, mta_impl):
 # ---------------------------------------------------------------------------
 
 
-def test_bare_lf_in_header_is_not_passed_through(mock_api_server, mta_impl):
+def test_bare_lf_in_header_is_not_passed_through(mock_api_server):
     """A bare LF mid-header must not reach the MDA as a line break.
 
     ``Subject: a<LF>X-Injected: b<CRLF>`` is one line to a CRLF-strict reader
     and two headers to any parser that also splits on LF — which Python's
     ``email`` package does. If the bytes arrive unnormalised, the sender chose
     a header on the stored message.
-
-    Postfix defends with ``smtpd_forbid_bare_newline = normalize`` (set in
-    etc/main.cf). This asserts the same end state whatever the implementation.
     """
     mock_api_server.add_mailbox("wire@example.com")
     s = _session()
@@ -185,20 +171,19 @@ def test_bare_lf_in_header_is_not_passed_through(mock_api_server, mta_impl):
         # rejecting everything, including for reasons unrelated to bare LF, so
         # pin it to a 5xx and stop.
         assert reply[:1] == b"5", (
-            f"{mta_impl} neither accepted nor permanently refused the message: {reply[:60]!r}"
+            f"neither accepted nor permanently refused the message: {reply[:60]!r}"
         )
         return
 
     mock_api_server.wait_for_email()
     raw = mock_api_server.received_emails[-1]["raw_email"]
-    logger.info("bare-LF body on %s -> %r", mta_impl, raw[:120])
+    logger.info("bare-LF body -> %r", raw[:120])
 
     # The injected text may survive as *content*; what must not survive is a
     # bare LF acting as a line terminator in front of it.
     leaked = b"\nX-Injected" in raw.replace(b"\r\n", b"__CRLF__")
-    # Postfix normalises via smtpd_forbid_bare_newline in etc/main.cf, pymta via
-    # handler._normalize_line_endings. A failure here means one of them stopped.
-    assert not leaked, f"{mta_impl} passed a bare LF into the delivered message"
+    # pymta normalises in handler._normalize_line_endings.
+    assert not leaked, "a bare LF was passed into the delivered message"
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +191,7 @@ def test_bare_lf_in_header_is_not_passed_through(mock_api_server, mta_impl):
 # ---------------------------------------------------------------------------
 
 
-def test_non_utf8_byte_in_rcpt_is_cleanly_rejected(mta_impl):
+def test_non_utf8_byte_in_rcpt_is_cleanly_rejected():
     """A Latin-1 byte in an address must draw a 5xx, not an internal error.
 
     With SMTPUTF8 on, the command parser decodes arguments using
@@ -226,12 +211,12 @@ def test_non_utf8_byte_in_rcpt_is_cleanly_rejected(mta_impl):
     finally:
         s.close()
 
-    logger.info("non-UTF-8 RCPT on %s -> %r", mta_impl, reply[:80])
+    logger.info("non-UTF-8 RCPT -> %r", reply[:80])
     # pymta holds this line in address.validate_envelope_address, which encodes
     # the address before the length checks so a lone surrogate becomes an
     # AddressError rather than a UnicodeEncodeError escaping as 421.
     assert not reply.startswith(b"421"), (
-        f"{mta_impl} answered {reply[:40]!r} — an internal error escaped as a "
+        f"answered {reply[:40]!r}: an internal error escaped as a "
         "temporary failure. A malformed address is permanent; 421 makes the "
         "sender retry a message that can never be accepted."
     )
@@ -243,7 +228,7 @@ def test_non_utf8_byte_in_rcpt_is_cleanly_rejected(mta_impl):
 # ---------------------------------------------------------------------------
 
 
-def test_long_srs_return_path_is_delivered_intact(mock_api_server, mta_impl):
+def test_long_srs_return_path_is_delivered_intact(mock_api_server):
     """A forwarder's SRS return path, 400 octets long.
 
     Past the 64-octet local-part and the 256-octet path the RFC suggests,
@@ -274,7 +259,7 @@ def test_long_srs_return_path_is_delivered_intact(mock_api_server, mta_impl):
     finally:
         s.close()
 
-    logger.info("400-octet return path on %s -> %r", mta_impl, reply[:80])
+    logger.info("400-octet return path -> %r", reply[:80])
     assert reply.startswith(b"250"), reply
     mock_api_server.wait_for_email()
     assert mock_api_server.received_emails[-1]["metadata"]["sender"] == sender.decode()
@@ -351,14 +336,8 @@ def test_dsn_and_auth_parameters_do_not_bounce_the_message(mock_api_server):
     assert metadata["original_recipients"] == ["wire@example.com"]
 
 
-def test_a_helo_that_is_not_utf8_does_not_cost_the_sender_its_mail(mock_api_server, mta_impl):
-    """The greeting is the sender's own name for itself; mail does not hang on it.
-
-    pymta only: Postfix answers ``500 5.5.2 Error: bad UTF-8 syntax`` to the
-    EHLO itself.
-    """
-    if mta_impl != "pymta":
-        pytest.skip("Postfix refuses the EHLO command")
+def test_a_helo_that_is_not_utf8_does_not_cost_the_sender_its_mail(mock_api_server):
+    """The greeting is the sender's own name for itself; mail does not hang on it."""
     mock_api_server.add_mailbox("wire@example.com")
     reply = _send_one(b"EHLO mx\xe9.sender.example\r\n", b"sender@example.com")
     assert reply.startswith(b"250"), reply
@@ -372,12 +351,11 @@ def test_a_helo_that_is_not_utf8_does_not_cost_the_sender_its_mail(mock_api_serv
 # ---------------------------------------------------------------------------
 
 
-def test_dot_stuffing_is_undone_on_bare_lf_lines(mock_api_server, mta_impl):
+def test_dot_stuffing_is_undone_on_bare_lf_lines(mock_api_server):
     """A sender that ends lines with LF stuffs by its own line boundaries.
 
     The protocol only unstuffs lines that ended in CRLF, so without the
-    handler's pass ``..hidden`` would reach the mailbox with both dots. Postfix's
-    ``normalize`` undoes it too, so both implementations store the same bytes.
+    handler's pass ``..hidden`` would reach the mailbox with both dots.
     """
     mock_api_server.add_mailbox("wire@example.com")
     s = _session()
@@ -393,7 +371,7 @@ def test_dot_stuffing_is_undone_on_bare_lf_lines(mock_api_server, mta_impl):
     assert reply.startswith(b"250"), reply
     mock_api_server.wait_for_email()
     stored = mock_api_server.received_emails[-1]["raw_email"]
-    logger.info("bare-LF dot-stuffing on %s -> %r", mta_impl, stored[-60:])
+    logger.info("bare-LF dot-stuffing -> %r", stored[-60:])
     assert stored.endswith(b"\r\n\r\nline one\r\n.hidden.example\r\n..\r\nend\r\n"), stored
 
 
@@ -402,15 +380,13 @@ def test_dot_stuffing_is_undone_on_bare_lf_lines(mock_api_server, mta_impl):
 # ---------------------------------------------------------------------------
 
 
-def test_a_hundred_long_recipients_are_delivered(mock_api_server, mta_impl):
+def test_a_hundred_long_recipients_are_delivered(mock_api_server):
     """About 10 kB of recipient addresses.
 
     As JWT claims that is an Authorization header gunicorn refuses (8190
     bytes), which pymta would turn into a 451 on every retry. pymta sends the
-    envelope in the body instead. The milter still uses the header.
+    envelope in the body instead.
     """
-    if mta_impl == "postfix":
-        pytest.skip("the milter sends the envelope as JWT claims")
     recipients = [f"{'r' * 56}{i:03d}@example.com" for i in range(100)]
     for rcpt in recipients:
         mock_api_server.add_mailbox(rcpt)

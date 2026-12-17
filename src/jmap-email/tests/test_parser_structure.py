@@ -805,7 +805,7 @@ class TestBoundaryReuseDefence:
     def test_a_child_without_a_header_section_is_opaque(self):
         """The line break before a delimiter is the delimiter's, so the
         child's header line has no empty line after it: some readers take
-        it for a header section, others for a text body. It is an
+        it for a header section, others for a text body. It is an empty
         attachment of unknown type, and the parts after it the parent's."""
         raw_email = (
             b'Content-Type: multipart/mixed; boundary="a"\r\n'
@@ -821,10 +821,7 @@ class TestBoundaryReuseDefence:
         content = _parse_message_content(_stdlib_message(raw_email))
         assert [p["content"] for p in content["textBody"]] == ["smuggled body\r\n"]
         assert [(p["type"], p["content"]) for p in content["attachments"]] == [
-            (
-                "application/octet-stream",
-                b'Content-Type: multipart/mixed; boundary="a"\r\n',
-            )
+            ("application/octet-stream", b"")
         ]
 
     def test_same_boundary_at_two_levels_yields_no_body_parts(self):

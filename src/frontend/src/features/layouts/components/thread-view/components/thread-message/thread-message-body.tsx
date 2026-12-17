@@ -14,7 +14,7 @@ import { getMailboxesImageProxyListUrl } from "@/features/api/gen/mailboxes/mail
 import { getNativeServerUrl, toNativeMediaUrl } from "@/features/native/media-url";
 import { EXTERNAL_IMAGES_CONSENT_KEY } from "@/features/config/constants";
 import { handle } from "@/features/utils/errors";
-import { renderBodyParts } from "./renderers";
+import { isWithheld, renderBodyParts } from "./renderers";
 import { linkifyHtml } from "./renderers/linkify";
 import {
     findAnchorTarget,
@@ -145,15 +145,22 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
     }), [canDisplayExternalImages, displayExternalImages, selectedMailbox]);
 
     const sanitizedHtmlBody = useMemo(() => {
-        const renderedContent = renderBodyParts(bodyParts, cidToBlobUrlMap, externalImageOptions);
+        const renderedContent = renderBodyParts(
+            bodyParts,
+            cidToBlobUrlMap,
+            externalImageOptions,
+            t("This part of the message is not displayed: it could not be read safely."),
+        );
 
         if (!renderedContent) {
             return "";
         }
 
-        // Check content types to determine processing mode
+        // Check content types to determine processing mode. The plain text
+        // path renders from the raw contents, which would drop the notice of
+        // a withheld part.
         const hasHtmlPart = bodyParts.some(part => part.type === "text/html");
-        const hasOnlyPlainText = bodyParts.every(part => part.type === "text/plain");
+        const hasOnlyPlainText = bodyParts.every(part => part.type === "text/plain" && !isWithheld(part));
 
         let htmlContent = renderedContent;
 
@@ -181,7 +188,7 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
 
         // Turn bare URLs (text not already wrapped in a link) into anchors
         return linkifyHtml(htmlContent);
-    }, [bodyParts, cidToBlobUrlMap, externalImageOptions]);
+    }, [bodyParts, cidToBlobUrlMap, externalImageOptions, t]);
 
     const wrappedHtml = useMemo(() => {
         return `
@@ -207,6 +214,13 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
                 }
                 .body-part + .body-part {
                     margin-top: ${tokens.themes[cunninghamTheme].globals.spacings.base};
+                }
+                .body-part-withheld {
+                    font-style: italic;
+                    color: ${tokens.themes[cunninghamTheme].contextuals.content.semantic.neutral.secondary};
+                    border: 1px dashed ${tokens.themes[cunninghamTheme].contextuals.border.semantic.neutral.secondary};
+                    border-radius: 4px;
+                    padding: ${tokens.themes[cunninghamTheme].globals.spacings.xs};
                 }
                 /* Trim the empty space above the message, not its padding:
                    a padding lies within the background of the email layout. */

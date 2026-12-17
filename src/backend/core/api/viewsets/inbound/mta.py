@@ -316,8 +316,8 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
         - ``message/rfc822``: the body is the message, and the SMTP envelope
           (sender, recipients, client address…) rides in the JWT claims. An
           HTTP header caps what an envelope can hold (8190 bytes on gunicorn),
-          which about 100 recipients exceed. Kept for the Postfix milter and
-          for an mta-in older than this endpoint.
+          which about 100 recipients exceed. Kept for the mta-in images up to
+          v0.10.0 (pymta, and the removed Postfix image).
         - ``ENVELOPED_CONTENT_TYPE``: the body is the envelope as one line of
           JSON, a newline, then the message. The token's ``body_hash`` covers
           the whole body, so the envelope is authenticated exactly as the

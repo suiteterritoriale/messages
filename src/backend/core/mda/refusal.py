@@ -19,8 +19,9 @@ _MALFORMED_HEADER_SECTION_DETAILS = {
 # boundary with a charset or in pieces, but no mailer writes one of at most
 # 70 ASCII characters that way, and readers apply the charset and join the
 # pieces differently. Readers also differ on a boundary that ends in a space
-# or holds a control, and on delimiter lines in another case, after the
-# closing one or after a lone CR. jmap_email shows none of these messages.
+# or "--", or holds a quote, a backslash, a ";" or a non-ASCII character, and
+# on delimiter lines in another case, after the closing one or after a lone
+# CR. jmap_email shows none of these messages.
 _BOUNDARY_DETAILS = {
     "NoBoundaryInMultipartDefect": "A multipart has no boundary",
     "EncodedWordInBoundaryDefect": "A boundary holds an encoded word",

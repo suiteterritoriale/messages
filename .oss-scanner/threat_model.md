@@ -9,8 +9,8 @@ it, and shows it to the several users who share one mailbox. Every byte of an
 email is attacker-controlled: anybody can send a message to a hosted mailbox,
 and the pipeline parses that message before any user acts on it.
 
-The inbound MTA is in `src/mta-in` (a pure-Python `aiosmtpd` server, pymta,
-and a legacy Postfix milter). The parser that turns raw RFC 5322 bytes into a
+The inbound MTA is in `src/mta-in` (a pure-Python `aiosmtpd` server, pymta).
+The parser that turns raw RFC 5322 bytes into a
 JMAP Email object is the `jmap-email` package in `src/jmap-email`. The backend
 is Django 5 with Django REST Framework, in `src/backend`. The frontend is a
 Vite and React single-page application in `src/frontend`, a client of the API
@@ -28,12 +28,11 @@ Entry points, most exposed first:
 
 - SMTP on port 25, `src/mta-in/`. The MTA has no queue: it validates the
   envelope, then posts the raw message to the backend during the SMTP
-  session. `src/mta-in/src/pymta/` is the recommended implementation
-  (`src/mta-in/README.md`): `smtp_protocol.py` (the `SMTP` subclass that
-  enforces the line, command and size limits), `handler.py` (EHLO, MAIL
-  FROM, RCPT TO, DATA), `address.py` (envelope address validation) and
-  `limits.py` (per-address connection gating). `src/mta-in/src/delivery_milter.py`
-  is the Postfix milter that `docs/self-hosting.md` still describes.
+  session. In `src/mta-in/src/pymta/` (`src/mta-in/README.md`):
+  `smtp_protocol.py` (the `SMTP` subclass that enforces the line, command and
+  size limits), `handler.py` (EHLO, MAIL FROM, RCPT TO, DATA), `address.py`
+  (envelope address validation) and `limits.py` (per-address connection
+  gating).
 - The RFC 5322 and MIME parser, `src/jmap-email/jmap_email/`. `parser.py` is
   the core, `addresses.py` parses address lists, `filenames.py` sanitizes
   attachment filenames, `preview.py` extracts the preview text. The "Defense
@@ -119,15 +118,14 @@ Most important, report findings here first:
 - The frontend sanitizer and the code around it, listed above.
 
 Less important, but still in scope: the rest of `src/backend/`, the
-management commands, `src/mta-in/src/delivery_milter.py`, and
-`src/keycloak/bulk-role-membership/` (a Keycloak SPI in Java), and
-`src/keycloak/theme/` (TypeScript; it builds a Keycloak theme jar and has no
-runtime server code).
+management commands, `src/keycloak/bulk-role-membership/` (a Keycloak SPI
+in Java), and `src/keycloak/theme/` (TypeScript; it builds a Keycloak theme
+jar and has no runtime server code).
 
 Out of scope as a target, do not report findings here: `src/socks-proxy/` and
 `src/mpa/` hold no parser of ours. They wrap Dante and rspamd; report a bug
 in our configuration of them, not a bug inside them. The same applies to
-Postfix, Keycloak and OpenSearch. `src/e2e/`, `src/frontend/android/`,
+Keycloak and OpenSearch. `src/e2e/`, `src/frontend/android/`,
 `src/frontend/ios/`, `crowdin/`, the translation files, `core/migrations/`
 (schema history), the test suites (`core/tests/`, `core/factories.py`,
 `src/jmap-email/tests/`, `src/mta-in/tests/`), `src/keycloak/realm.json`
@@ -205,8 +203,7 @@ cd /src/src/mta-in
 /opt/venv/mta-in/bin/pytest -q --no-cov tests
 ```
 
-The Postfix milter has no server in this image. To send a crafted message
-by hand, connect to `localhost:25` with `nc` or a short `smtplib` script
+To send a crafted message by hand, connect to `localhost:25` with `nc` or a short `smtplib` script
 while `pymtactl status` says the server is up; `/var/log/pymta.log` holds
 the log of the server.
 

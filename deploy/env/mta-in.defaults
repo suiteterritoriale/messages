@@ -1,8 +1,21 @@
-# Shared by both inbound MTA implementations (mta-in and mta-in-py).
+# Inbound MTA (pymta).
 #
-# Keep this to values the dev stack genuinely needs to differ on. A line that
-# merely restates the shipped default means the default is never what CI runs
-# against, so a regression in it goes unnoticed.
+# Keep this to values the dev stack needs to differ on. A line that merely
+# restates the shipped default in src/pymta/settings.py means the default is
+# never what CI runs against, so a regression in it goes unnoticed.
+#
+# PYMTA_SMTP_HOSTNAME is left unset, so the shipped default (or a MYHOSTNAME
+# from the environment) applies.
+#
+# PROXY protocol stays off: the test suite connects to pymta directly, so the
+# TCP peer IS the client. Behind a load balancer, set
+# PYMTA_ENABLE_PROXY_PROTOCOL=true AND PYMTA_TRUSTED_PROXIES to the balancer's
+# IPs/CIDRs. With PROXY protocol on and no allowlist pymta refuses to start.
+# The SMTP port must then be reachable by the balancer only.
+#
+# A balancer WITHOUT PROXY protocol is not a supported configuration: every
+# session would bucket under the balancer's IP and every message would be
+# stamped with it as the sender's address.
 
 MDA_API_BASE_URL=http://backend-dev:8000/api/v1.0/
 MDA_API_SECRET=my-shared-secret-mda
@@ -12,6 +25,6 @@ MDA_API_SECRET=my-shared-secret-mda
 # Production uses the shipped default of 30.
 MDA_API_TIMEOUT=2
 
-# MAX_INCOMING_EMAIL_SIZE is deliberately unset so both images run on their
-# shipped default (10 MiB for pymta, 10240000 for Postfix). The attachment
-# sizes in tests/test_attachments.py are chosen to sit either side of it.
+# MAX_INCOMING_EMAIL_SIZE is deliberately unset so pymta runs on its shipped
+# default (10 MiB). The attachment sizes in tests/test_attachments.py are
+# chosen to sit either side of it.

@@ -460,7 +460,7 @@ class InboundHandler:
 
         # Anything but a clear "ok" defers. On a 207 the MDA delivered to some
         # recipients only: a retry of the whole envelope reaches the rest,
-        # with duplicates for the others. The Postfix milter does the same.
+        # with duplicates for the others.
         # Permanent refusals: see ``mda_async._PERMANENT_STATUSES``.
         #
         # ``logged``: the outcome line stands in for the ``reject`` line.

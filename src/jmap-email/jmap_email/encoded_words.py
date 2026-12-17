@@ -29,9 +29,9 @@ _WORD = re.compile(
 _SPACE = re.compile(rb"[ \t\r\n]*")
 _Q_ESCAPE = re.compile(rb"=([0-9A-Fa-f]{2})|_")
 # rspamd turns the C0 controls other than white space, and DEL, into "?" and
-# keeps the C1 controls. Removing them would show "viagra" for "via\x01gra",
-# which rspamd scanned as "via?gra", so they become "?" here too. White space
-# and NEL stay: the parser makes them a space.
+# keeps the C1 controls. Removing them would show "invoice" for
+# "inv\x01oice", which rspamd scanned as "inv?oice", so they become "?" here
+# too. White space and NEL stay: the parser makes them a space.
 _CONTROL = re.compile("[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f]")
 
 

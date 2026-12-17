@@ -168,6 +168,60 @@ class TestUnreadableContent:
             assert "unreadable" not in message.get_stmsg_headers()
 
 
+@pytest.mark.django_db
+class TestEncodingProblem:
+    """A part the parser does not show as the spam filter read it (empty, or
+    text read in the fallback charset) takes a banner, not a blank."""
+
+    @pytest.mark.parametrize(
+        ("part", "flagged"),
+        [
+            # Damaged base64: rspamd decodes it to garbage, the part is empty.
+            (
+                b"Content-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n"
+                b"\r\n<a href=https://evil.test>pay</a>\r\n",
+                True,
+            ),
+            (
+                b"Content-Type: application/pdf; name=a.pdf\r\n"
+                b"Content-Transfer-Encoding: base64;\r\n\r\nJVBERi0=\r\n",
+                True,
+            ),
+            # Not UTF-8 though it says so: read in the fallback charset.
+            (b"Content-Type: text/plain; charset=utf-8\r\n\r\ncaf\xe9\r\n", True),
+            (b"Content-Type: text/plain; charset=utf-8\r\n\r\ncaf\xc3\xa9\r\n", False),
+        ],
+    )
+    def test_marker(self, part, flagged):
+        """The marker rides ``stmsg_headers``, apart from ``unreadable``."""
+        raw = (
+            b"From: a@example.com\r\nSubject: hi\r\nMIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\n" + part + b"--b--\r\n"
+        )
+        fake_blob = MagicMock()
+        fake_blob.get_content.return_value = raw
+        message = models.Message()
+        message.id = "test-id"
+        message.postmark = None
+        with patch.object(
+            models.Message, "blob", new_callable=PropertyMock, return_value=fake_blob
+        ):
+            assert message.has_encoding_problem() is flagged
+            headers = message.get_stmsg_headers()
+            assert headers.get("encoding-problem") == ("true" if flagged else None)
+            assert "unreadable" not in headers
+
+    def test_blobless_message_is_not_flagged(self):
+        """A draft skeleton has no part to flag."""
+        message = models.Message()
+        message.postmark = None
+        with patch.object(
+            models.Message, "blob", new_callable=PropertyMock, return_value=None
+        ):
+            assert not message.has_encoding_problem()
+
+
 class TestGetStmsgHeaders:
     """``get_stmsg_headers`` projects ``postmark`` for the API."""
 

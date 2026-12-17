@@ -1010,10 +1010,18 @@ class AttachmentSerializer(serializers.ModelSerializer):
     cid = serializers.CharField(
         read_only=True, allow_null=True, help_text="Content-ID for inline images"
     )
+    isEncodingProblem = serializers.SerializerMethodField(
+        help_text="The content is withheld: it was not read as the spam filter "
+        "read it, and the attachment downloads empty."
+    )
 
     def get_sha256(self, obj):
         """Convert binary SHA256 to hex string."""
         return obj.sha256.hex() if obj.sha256 else None
+
+    def get_isEncodingProblem(self, obj) -> bool:  # pylint: disable=invalid-name,unused-argument
+        """An uploaded attachment is stored as given."""
+        return False
 
     class Meta:
         model = models.Attachment
@@ -1025,6 +1033,7 @@ class AttachmentSerializer(serializers.ModelSerializer):
             "sha256",
             "created_at",
             "cid",
+            "isEncodingProblem",
         ]
         read_only_fields = fields
 
@@ -1384,6 +1393,12 @@ class MessageBodyItemSerializer(serializers.Serializer):
     partId = serializers.CharField()
     type = serializers.CharField()
     content = serializers.CharField(allow_blank=True)
+    isEncodingProblem = serializers.BooleanField(
+        required=False,
+        help_text="Present and true when the part is not shown as the spam "
+        "filter read it: an empty content is withheld, other text was read in "
+        "a guessed charset.",
+    )
 
     def create(self, validated_data):
         """Do not allow creating instances from this serializer."""
@@ -1523,6 +1538,7 @@ class MessageSerializer(serializers.ModelSerializer):
                         "type": attachment["type"],
                         "cid": attachment.get("cid"),
                         "sha256": attachment.get("sha256"),
+                        "isEncodingProblem": bool(attachment.get("isEncodingProblem")),
                     }
                 )
             return stripped_attachments

@@ -42,7 +42,20 @@ export const AttachmentList = ({ attachments, spamReport = null }: AttachmentLis
                 </div>
             )}
             <div className="thread-attachment-list__body">
-                {attachments.map((attachment) => <AttachmentItem key={`attachment-${attachment.name}-${attachment.size}-${attachment.created_at}`} attachment={attachment} canDownload={!spamReport} canPreview={!spamReport} />)}
+                {attachments.map((attachment) => {
+                    // Withheld by the server: there is nothing to open.
+                    const isWithheld = "isEncodingProblem" in attachment && attachment.isEncodingProblem;
+                    return (
+                        <AttachmentItem
+                            key={`attachment-${attachment.name}-${attachment.size}-${attachment.created_at}`}
+                            attachment={attachment}
+                            canDownload={!spamReport && !isWithheld}
+                            canPreview={!spamReport && !isWithheld}
+                            variant={isWithheld ? "error" : "default"}
+                            errorMessage={isWithheld ? t("Not available: this file could not be read safely.") : undefined}
+                        />
+                    );
+                })}
             </div>
         </section>
     )

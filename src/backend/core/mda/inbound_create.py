@@ -289,7 +289,7 @@ def _record_transport_security(postmark: dict, envelope: dict) -> None:
     this is only what a list view or a query needs.
 
     ``"tls": "unknown"`` when the message came through an MTA that did not
-    say (no ``tls_version`` key: the deprecated Postfix image, or an mta-in
+    say (no ``tls_version`` key: the removed Postfix image, or an mta-in
     older than this field). Not ``"none"``, which would be a claim, and not
     nothing, which a reader takes for "fine".
 
@@ -740,10 +740,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     models.Correspondent.objects.get_or_create(
                         email=email,
                         mailbox=mailbox,  # Associate correspondent with the recipient mailbox
-                        defaults={
-                            "name": _correspondent_name(name, email),
-                            "email": email,
-                        },
+                        defaults={"name": _correspondent_name(name, email), "email": email},
                     )
                 )
                 if created:
