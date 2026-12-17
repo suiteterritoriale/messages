@@ -56,19 +56,23 @@ def test_first_and_last_sender(messages, expected):
 
 @pytest.mark.parametrize(
     "name",
-    [
-        "support@bank.test",
-        "Support (support@bank.test)",
-        "support＠bank.test",
-        None,
-        "",
-    ],
+    ["support@bank.test", "Support (support@bank.test)", "support＠bank.test"],
 )
 def test_address_stands_for_a_name_not_to_show(name):
     """Clients show these values as they are: a name holding an "@" must not
-    read as another address, and no name is no reason to show nothing."""
+    read as another address."""
     thread = _thread(({"name": name, "email": "x@evil.test"}, {}), (BOB, {}))
 
     thread.update_stats()
 
     assert thread.sender_names == ["x@evil.test", "Bob"]
+
+
+@pytest.mark.parametrize("name", [None, "", "  "])
+def test_local_part_stands_for_no_name(name):
+    """No name is no reason to show nothing."""
+    thread = _thread(({"name": name, "email": "x@evil.test"}, {}), (BOB, {}))
+
+    thread.update_stats()
+
+    assert thread.sender_names == ["x", "Bob"]
