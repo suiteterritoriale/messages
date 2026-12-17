@@ -29,7 +29,7 @@ jobs:
       context: "deploy/python-uv"
 
   # Inbound MTA (pymta). Published as the distroless image, the one
-  # `make test-mta-in-py-e2e` runs. The `runtime-prod` target of the same
+  # `make test-mta-in-e2e` runs. The `runtime-prod` target of the same
   # Dockerfile adds a shell and is not published.
   docker-publish-mta-in-py:
     needs: docker-publish-python-uv

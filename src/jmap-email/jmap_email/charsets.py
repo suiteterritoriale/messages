@@ -84,8 +84,13 @@ def read(data: bytes, label: str) -> str | None:
     """``data`` decoded from charset ``label``, or None if the label is not
     in ``CHARSETS`` or the bytes are not valid in that charset."""
     codec_name = codec(label)
-    text = None if codec_name is None else decode(data, codec_name)
-    return None if text is None or "\N{REPLACEMENT CHARACTER}" in text else text
+    if codec_name is None or _iso_2022_jp_unsafe(data, codec_name):
+        return None
+    # Strict: a U+FFFD the sender wrote is text, not a decoding error.
+    try:
+        return data.decode(codec_name)
+    except UnicodeDecodeError:
+        return None
 
 
 def decode(data: bytes, codec_name: str) -> str | None:
@@ -98,7 +103,7 @@ def decode(data: bytes, codec_name: str) -> str | None:
     shown if it holds a non-ASCII byte, an escape RFC 1468 does not define,
     two escapes in a row, SO or SI: ICU decodes those differently.
     """
-    if codec_name == "iso2022_jp" and _ISO_2022_JP_UNSAFE.search(data):
+    if _iso_2022_jp_unsafe(data, codec_name):
         return None
     if codec_name in _MULTIBYTE:
         return data.decode(codec_name, _MULTIBYTE_ERRORS)
@@ -108,6 +113,10 @@ def decode(data: bytes, codec_name: str) -> str | None:
 _ISO_2022_JP_UNSAFE = re.compile(
     rb"[\x0e\x0f\x80-\xff]|\x1b(?!\(B|\(J|\$@|\$B)|\x1b(?:\(B|\(J|\$@|\$B)\x1b"
 )
+
+
+def _iso_2022_jp_unsafe(data: bytes, codec_name: str) -> bool:
+    return codec_name == "iso2022_jp" and bool(_ISO_2022_JP_UNSAFE.search(data))
 
 
 def _with_next_byte(error: UnicodeError) -> tuple[str, int]:

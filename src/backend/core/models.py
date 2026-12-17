@@ -71,6 +71,7 @@ from core.mda.addresses import (
     normalize_address,
     normalize_domain,
 )
+from core.mda.refusal import WITHHELD_STRUCTURE_DEFECTS
 from core.mda.signing import generate_dkim_key as _generate_dkim_key
 from core.mda.utils import generate_mime_id, message_snippet
 from core.services.tiered_storage import TieredStorageService, sha256_advisory_lock
@@ -2480,6 +2481,9 @@ class Message(BaseModel):
     # parse. Distinguishes "no content" from "content we can no longer read",
     # which the empty cache alone cannot express.
     _parse_failed: bool = False
+    # True when the parser shows a multipart without its parts, as readers
+    # may split it otherwise (``WITHHELD_STRUCTURE_DEFECTS``).
+    _structure_withheld: bool = False
 
     class Meta:
         db_table = "messages_message"
@@ -2568,7 +2572,12 @@ class Message(BaseModel):
                 self._parse_failed = True
                 self._parsed_email_cache = {}
                 return self._parsed_email_cache
-            parsed = parse_email(raw, body_values=False)
+            parsed = parse_email(raw, body_values=False, extensions=True)
+            if parsed is not None:
+                defects = parsed.pop("_ext", {}).get("defects", ())
+                self._structure_withheld = not WITHHELD_STRUCTURE_DEFECTS.isdisjoint(
+                    defects
+                )
             if parsed is None:
                 # The bytes are intact but the parser refuses them — a
                 # message stored under looser rules than the ones in force
@@ -2600,10 +2609,11 @@ class Message(BaseModel):
         """True when a body part or attachment is not shown as the spam filter
         read it (the parser's ``isEncodingProblem``): withheld because its
         encoding is damaged or read otherwise by other readers, or text in a
-        charset that does not read it.
+        charset that does not read it. Also when a multipart is shown without
+        its parts, as readers may split it otherwise.
         """
         parsed = self.get_parsed_data()
-        return any(
+        return self._structure_withheld or any(
             part.get("isEncodingProblem")
             for field in ("textBody", "htmlBody", "attachments")
             for part in parsed.get(field) or []
@@ -2620,6 +2630,7 @@ class Message(BaseModel):
         """
         self._parsed_email_cache = None
         self._parse_failed = False
+        self._structure_withheld = False
 
     def get_parsed_field(self, field_name: str) -> Any:
         """Get a parsed field from the parsed JMAP Email object."""

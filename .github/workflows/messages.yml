@@ -164,7 +164,7 @@ jobs:
       - name: Create env files
         run: make create-env-files
       - name: Run mta-in pymta tests
-        run: make test-mta-in-py
+        run: make test-mta-in
 
   test-mta-in-py-e2e:
     runs-on: ubuntu-latest
@@ -176,7 +176,7 @@ jobs:
       - name: Create env files
         run: make create-env-files
       - name: Run pymta and the backend end to end
-        run: make test-mta-in-py-e2e
+        run: make test-mta-in-e2e
 
   fuzz-mta-in-py:
     runs-on: ubuntu-latest
@@ -219,7 +219,7 @@ jobs:
         run: make create-env-files
       - name: Run the pymta Hypothesis fuzz suite
         if: steps.changes.outputs.run == 'true'
-        run: make fuzz-mta-in-py
+        run: make fuzz-mta-in
 
   lint-front:
     runs-on: ubuntu-latest

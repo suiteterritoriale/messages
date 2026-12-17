@@ -3,7 +3,7 @@
 # backend. Runs in a compose project of its own, with a throwaway database,
 # and removes it afterwards.
 #
-# Usage: bin/test-mta-in-py-e2e [pytest args]
+# Usage: bin/test-mta-in-e2e [pytest args]
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

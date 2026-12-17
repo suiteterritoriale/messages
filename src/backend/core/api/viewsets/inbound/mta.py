@@ -392,7 +392,11 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
 
         # Only the delivering MTA may write ``Return-Path`` (RFC 5321 §4.4): we
         # write it below from the envelope MAIL FROM, so a sender's copy goes.
-        raw_data = remove_mime_headers(raw_data, names=["return-path"])
+        # ``X-StMsg-*`` is no longer read, but versions up to 0.10.0 read it
+        # as our verdicts: a sender's copy goes too, so a rollback is safe.
+        raw_data = remove_mime_headers(
+            raw_data, prefixes=["x-stmsg-"], names=["return-path"]
+        )
 
         def sanitize_header(header: str) -> str:
             # NUL and TAB alongside CR/LF: pymta forbids all four in these

@@ -58,6 +58,9 @@ class TestRead:
         assert charsets.read(b"caf\xe9", "iso-8859-1") == "caf\xe9"
         assert charsets.read(b"caf\xc3\xa9", "UTF-8") == "caf\xe9"
 
+    def test_a_replacement_character_the_sender_wrote(self):
+        assert charsets.read(b"a\xef\xbf\xbd", "utf-8") == "a\N{REPLACEMENT CHARACTER}"
+
     @pytest.mark.parametrize(
         ("data", "label"),
         [(b"caf\xe9", "utf-8"), (b"\x81", "windows-1252"), (b"\xb0", "gb2312")],
@@ -102,6 +105,9 @@ class TestDecode:
         text = charsets.decode(data, codec)
         assert text is not None
         assert _ascii_runs_in(text, icu)
+
+    def test_gb18030_four_bytes(self):
+        assert charsets.decode(b"\x810\x810.exe", "gb18030") == "\x80.exe"
 
     @pytest.mark.parametrize("codec", ["gbk", "cp950", "cp932", "euc_kr", "gb2312"])
     def test_a_lead_byte_takes_the_next_byte(self, codec):

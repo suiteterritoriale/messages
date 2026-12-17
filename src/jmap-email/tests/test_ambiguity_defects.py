@@ -537,6 +537,12 @@ class TestStructuralAmbiguity:
         found = defects_of(self._multipart(boundary, body))
         assert [d for d in found if d in self._DELIMITER_DEFECTS] == defects
 
+    def test_body_structure_holds_no_part_left_out(self):
+        raw = self._multipart(b"a", b"--a\n\nx\n--a--\n--a\n\ny\n--a--\n")
+        parsed = parse_email(raw, body_structure=True)
+        assert parsed["textBody"] == parsed["attachments"] == []
+        assert parsed["bodyStructure"]["subParts"] == []
+
     @pytest.mark.parametrize(
         ("boundary", "taken"),
         [

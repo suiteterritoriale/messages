@@ -10,8 +10,8 @@ only reported with ``--apply``.
 
 Rewritten:
 
-- ``Correspondent.name``: the characters a parsed name no longer holds
-  (``jmap_email.UNSAFE_NAME_CHARACTERS``) are removed. A correspondent is shared
+- ``Correspondent.name``, as a parsed name now reads
+  (``jmap_email.clean_display_name``). A correspondent is shared
   by every message of its mailbox and keeps the first name seen, so it is
   cleaned as stored, not reparsed. Done first, so the threads pick it up.
 - ``Message.subject`` and ``Message.has_attachments``, for messages we
@@ -31,7 +31,9 @@ and those whose Message-ID, date, sender or recipients now read otherwise.
 Threading, dedup and delivery state hang on these. Also counted: received
 messages repeating a Content-Type, a Content-Transfer-Encoding or a
 boundary, which only ``/submit/`` refuses, and messages with an attachment
-shown unnamed although its headers write a name the parser does not read.
+shown unnamed although its headers write a name the parser does not read,
+and correspondents whose address is now refused: a draft to them answers 400
+until the address is removed from it.
 
 Never recomputed: the verdicts in ``Message.postmark``. It records the
 authentication and spam verdicts made at delivery, against that day's DNS
@@ -55,11 +57,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.db.models import Q
 
 from jmap_email import (
     UNSAFE_NAME_CHARACTERS,
+    clean_display_name,
     find_header,
     first_msgid,
+    is_valid_addr_spec,
     parse_email,
     sent_at_to_datetime,
     single_from_address,
@@ -71,11 +76,10 @@ from core.mda.addresses import UNKNOWN_SENDER, address_local_part, ascii_lower
 from core.mda.inbound_create import stored_subject
 from core.mda.refusal import header_refusal, mime_header_refusal
 from core.mda.utils import message_snippet
-from core.utils import ThreadReindexDeferrer
 
-_NAME_TABLE = str.maketrans("", "", UNSAFE_NAME_CHARACTERS)
-# PostgreSQL text holds no NUL, so the class leaves it out.
-_UNSAFE_NAME_REGEX = "[" + UNSAFE_NAME_CHARACTERS.replace("\x00", "") + "]"
+# What ``clean_display_name`` changes, but spaces at either end. PostgreSQL
+# text holds no NUL, so the class leaves it out.
+_UNSAFE_NAME_REGEX = "[\t" + UNSAFE_NAME_CHARACTERS.replace("\x00", "") + "]"
 _RECIPIENT_FIELDS = {
     models.MessageRecipientTypeChoices.TO: "to",
     models.MessageRecipientTypeChoices.CC: "cc",
@@ -246,6 +250,7 @@ class Command(BaseCommand):
 
         report = _Report(options["examples"])
         self._clean_correspondent_names(report, apply)
+        self._report_invalid_correspondent_emails(report)
 
         done = 0
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -256,10 +261,9 @@ class Command(BaseCommand):
                 batch = list(threads[: min(batch_size, limit - done)])
                 if not batch:
                     break
-                with ThreadReindexDeferrer.defer():
-                    self._process(
-                        batch, pool, concurrency, max_blob_size, report, apply
-                    )
+                # Not deferred: each commit queues its threads for reindexing,
+                # so a run killed midway loses none.
+                self._process(batch, pool, concurrency, max_blob_size, report, apply)
                 done += len(batch)
                 last_id = batch[-1].id
                 # Flushed, so a run killed midway can be resumed.
@@ -281,16 +285,34 @@ class Command(BaseCommand):
 
     @staticmethod
     def _clean_correspondent_names(report, apply):
-        """Remove from stored names what the parser now removes."""
+        """Bring stored names to what the parser now gives."""
         correspondents = models.Correspondent.objects.filter(
             name__regex=_UNSAFE_NAME_REGEX
         ).only("id", "name", "email")
         for correspondent in correspondents.iterator(chunk_size=1000):
-            cleaned = correspondent.name.translate(_NAME_TABLE).strip()
-            correspondent.name = cleaned or address_local_part(correspondent.email)
+            cleaned = clean_display_name(correspondent.name) or address_local_part(
+                correspondent.email
+            )
+            if cleaned == correspondent.name:
+                continue
             report.add("correspondent name", correspondent.id)
             if apply:
-                correspondent.save(update_fields=["name"])
+                # Not save(): it validates the email too, which a correspondent
+                # stored under older address rules can fail.
+                models.Correspondent.objects.filter(id=correspondent.id).update(
+                    name=cleaned
+                )
+
+    @staticmethod
+    def _report_invalid_correspondent_emails(report):
+        """Correspondents whose address is now refused (an encoded-word
+        marker): a draft to one of them answers 400."""
+        correspondents = models.Correspondent.objects.filter(
+            Q(email__contains="=?") | Q(email__contains="?=")
+        ).only("id", "email")
+        for correspondent in correspondents.iterator(chunk_size=1000):
+            if not is_valid_addr_spec(correspondent.email):
+                report.add("correspondent email no longer valid", correspondent.id)
 
     def _process(self, batch, pool, concurrency, max_blob_size, report, apply):
         messages = list(
@@ -351,7 +373,17 @@ class Command(BaseCommand):
                 # between the two would leave a thread subject no run renames.
                 with transaction.atomic():
                     locked = models.Thread.objects.select_for_update().get(id=thread.id)
+                    # A split since the read moved them: the next run sees
+                    # them in their new thread, with its subject.
+                    here = set(
+                        locked.messages.filter(
+                            id__in=[message.id for message, _ in writes[thread.id]]
+                        ).values_list("id", flat=True)
+                    )
                     for message, fields in writes[thread.id]:
+                        if message.id not in here:
+                            report.add("moved to another thread, kept", message.id)
+                            continue
                         message.save(update_fields=fields)
                     changed = self._refresh(
                         locked, source, snippet, renamed[thread.id], stats

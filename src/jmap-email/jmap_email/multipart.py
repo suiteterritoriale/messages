@@ -340,9 +340,6 @@ def transfer_encoding(values: list[str]) -> str | None:
     return name if name in _TRANSFER_ENCODINGS else None
 
 
-# Base64 without what is not of its alphabet (RFC 2045 §6.8): groups of four,
-# the last padded.
-_BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
 _BASE64_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 _NOT_BASE64 = bytes(set(range(256)) - set(_BASE64_CHARS))
 # A "=" that is not before two hex digits or a line break (RFC 2045 §6.7).
@@ -354,7 +351,15 @@ def decode_base64(data: bytes) -> bytes | None:
     ``=`` other than the final padding, or an incomplete last group.
     Characters outside the base64 alphabet are ignored first."""
     chars = data.translate(None, _NOT_BASE64)
-    return binascii.a2b_base64(chars) if _BASE64.fullmatch(chars) else None
+    # Groups of four, the last padded (RFC 2045 §6.8). Not a regex: a
+    # repeated group keeps state per group, hundreds of MB for 5 MB.
+    if (
+        len(chars) % 4
+        or chars.find(b"=", 0, max(len(chars) - 2, 0)) != -1
+        or (chars[-2:-1] == b"=" and chars[-1:] != b"=")
+    ):
+        return None
+    return binascii.a2b_base64(chars)
 
 
 def looks_base64(data: bytes) -> bool:

@@ -454,6 +454,33 @@ class TestMTAInboundEmail:
 
     @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
     @patch("core.api.viewsets.inbound.mta.parse_email")
+    def test_sender_stmsg_headers_are_stripped(
+        self, mock_parse, mock_deliver, api_client, valid_jwt_token
+    ):
+        """Versions up to 0.10.0 read them as our verdicts, after a rollback."""
+        mock_parse.return_value = {"subject": "t"}
+        mock_deliver.return_value = True
+        forged = (
+            b"X-StMsg-Widget-Referer: https://attacker.test\r\n"
+            b"From: s@example.com\r\nSubject: t\r\n\r\nbody"
+        )
+        token = valid_jwt_token(
+            forged,
+            {"original_recipients": ["rcpt@example.com"], "sender": "s@example.com"},
+        )
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=forged,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert b"X-StMsg" not in mock_parse.call_args[0][0]
+
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    @patch("core.api.viewsets.inbound.mta.parse_email")
     def test_return_path_of_a_long_sender_keeps_its_brackets(
         self, mock_parse, mock_deliver, api_client, valid_jwt_token
     ):
@@ -672,6 +699,14 @@ class TestMTAInboundEmail:
                 b"--a\r\n\r\nshown\r\n--A\r\n\r\nscanned apart\r\n--a--\r\n",
                 "malformed_headers",
                 "A delimiter line may be read otherwise",
+            ),
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
+                b"Content-Type: multipart/mixed; boundary=a\r\n\r\npre\r\n--a\r\n"
+                b"Content-Type: text/plain\r\n\r\nx\r\n--a--\r\n",
+                "malformed_headers",
+                "A nested multipart reuses a boundary",
             ),
             # rspamd takes the multipart, other readers the first or the last.
             (

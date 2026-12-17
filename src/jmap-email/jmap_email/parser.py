@@ -466,8 +466,15 @@ def _clean_display_name(name: str) -> str:
     Controls are "?" already (``decode_rfc2047_header``); bidi controls are
     removed (see ``_BIDI_CONTROLS``).
     """
-    name_decoded = _strip_name_quotes(decode_rfc2047_header(name or ""))
-    return _one_line(name_decoded).translate(_NAME_INJECTION_TABLE).strip()
+    return clean_display_name(_strip_name_quotes(decode_rfc2047_header(name or "")))
+
+
+def clean_display_name(name: str) -> str:
+    """A decoded display name as the parser gives it: controls as "?", on
+    one line, without the characters of ``UNSAFE_NAME_CHARACTERS``. For
+    names a store kept from before."""
+    name = encoded_words.controls_as_question_marks(name)
+    return _one_line(name).translate(_NAME_INJECTION_TABLE).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -2030,6 +2037,7 @@ def _parse_message_content(
             "htmlBody": [],
             "attachments": [],
             "encoding_problems": {},
+            "withheld": True,
         }
 
     result["encoding_problems"] = counter.get("encoding_problems") or {}
@@ -2431,8 +2439,8 @@ def _parse_email(
         # document order. Scalar JMAP fields take ``[0]`` (first wins,
         # matching stdlib ``email.message.Message[name]`` semantics).
         decoded_by_name: dict[str, list[str]] = defaultdict(list)
-        # First-occurrence raw value per header name (surrogate-repaired
-        # but NOT RFC 2047 decoded), or for To, Cc and Bcc every occurrence
+        # First-occurrence raw value per header name (as on the wire, not
+        # RFC 2047 decoded), or for To, Cc and Bcc every occurrence
         # (``_parse_address_fields``). Used by ``parse_address`` /
         # ``parse_addresses`` to defend against the PortSwigger
         # "Splitting the Email Atom" smuggling technique: pre-decoding
@@ -2449,7 +2457,7 @@ def _parse_email(
         lower_headers: list[tuple[str, str]] = []
 
         for k, v in message.raw_items():
-            raw_value = _repair_surrogate_escaped(str(v))
+            wire_value = str(v)
             # Cap on individual header values, matching Postfix's
             # ``header_size_limit``. RFC 5322 §2.2.3 puts no limit on a
             # field ("may be indeterminately long" — folding makes it
@@ -2468,11 +2476,9 @@ def _parse_email(
             # Measured in octets, not characters: the value has already
             # been decoded from the wire, so a non-ASCII field is up to
             # 4x longer in bytes than in ``len()`` and a character count
-            # would let it past a cap named for bytes.
-            if (
-                len(raw_value.encode("utf-8", "surrogateescape"))
-                > options.max_header_value_bytes
-            ):
+            # would let it past a cap named for bytes. Counted before a byte
+            # that is not UTF-8 becomes a 3-octet U+FFFD.
+            if len(_octets(wire_value)) > options.max_header_value_bytes:
                 logger.warning(
                     "parse_email: header %s exceeds %d bytes; returning None",
                     k,
@@ -2483,17 +2489,20 @@ def _parse_email(
             # store (PostgreSQL rejects \x00 in TEXT) or smuggle past a
             # naive C-string parser. Strip before any decode + before
             # the value lands in wire_headers.
-            raw_value = _strip_nul_bytes(raw_value)
+            wire_value = _strip_nul_bytes(wire_value)
+            raw_value = _repair_surrogate_escaped(wire_value)
             decoded_value = decode_rfc2047_header(raw_value)
             key_lower = k.lower()
             wire_headers.append((k, decoded_value, raw_value))
             lower_headers.append((key_lower, decoded_value))
 
             decoded_by_name[key_lower].append(decoded_value)
+            # Unrepaired: the address parser measures its budget in wire
+            # octets, then repairs.
             if key_lower in _MERGED_ADDRESS_FIELDS:
-                raw_addr_headers.setdefault(key_lower, []).append(raw_value)
+                raw_addr_headers.setdefault(key_lower, []).append(wire_value)
             else:
-                raw_addr_headers.setdefault(key_lower, [raw_value])
+                raw_addr_headers.setdefault(key_lower, [wire_value])
 
         def _first_value(name: str) -> str:
             """Return the first decoded occurrence of ``name`` or ``""``.
@@ -2599,7 +2608,11 @@ def _parse_email(
             result["textBody"] = _strip_body_part_content(text_body)
             result["htmlBody"] = _strip_body_part_content(html_body)
         if body_structure:
-            result["bodyStructure"] = _build_body_structure(message, options)
+            tree = _build_body_structure(message, options)
+            if tree is not None and body_parts.get("withheld"):
+                # No part the body projections leave out.
+                tree["subParts"] = []
+            result["bodyStructure"] = tree
 
         # ─── Extensions (project-specific) ───
         if extensions:

@@ -1,7 +1,7 @@
 """Shared settings for the Hypothesis fuzz suite (``test_*_fuzz.py``).
 
-Excluded from the default selection. Run with ``make fuzz-mta-in-py``, or
-``make fuzz-mta-in-py-intensive`` for the long soak.
+Excluded from the default selection. Run with ``make fuzz-mta-in``, or
+``make fuzz-mta-in-intensive`` for the long soak.
 """
 
 from __future__ import annotations

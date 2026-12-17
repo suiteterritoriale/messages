@@ -15,8 +15,8 @@ The server is pymta, in `src/pymta`: an SMTP server on asyncio and the standard 
 | Compose service | `mta-in-py` (host port `8920`) |
 | Image | `Dockerfile`, published as `mta-in-py` |
 | Prometheus metrics | `/metrics` on port `9100` |
-| Tests | `make test-mta-in-py` |
-| Lint | `make lint-mta-in-py` |
+| Tests | `make test-mta-in` |
+| Lint | `make lint-mta-in` |
 
 It runs as a stateless, queue-less SMTP front-end. After receiving an email through SMTP each message is processed synchronously during the SMTP session by:
 
@@ -88,13 +88,13 @@ Received: from mx.sender.example ([203.0.113.9])
 
 One writer, in the MDA, for three reasons: the header and `Return-Path` stay in a fixed order above everything the sender sent, which is what the MDA's spam rules and `Authentication-Results` reader rely on; pymta does not copy a 35 MiB body to put a line in front of it; and pymta adds nothing of its own to the message (it only removes the dot-stuffing and rewrites bare line endings, see *Line endings* below). The same facts are kept in the queued message's envelope and given to rspamd as `TLS-Version` / `TLS-Cipher`.
 
-`make test-mta-in-py-e2e` checks this over a real SMTP session, pymta and the backend running together.
+`make test-mta-in-e2e` checks this over a real SMTP session, pymta and the backend running together.
 
 **Redelivery and duplicates.** There is no queue here, so any `4xx` at the end of DATA has the sender resend the whole message later: after a partial delivery (`207`), an MDA timeout, or a shutdown that cut the session. The MDA drops a redelivered copy by its `Message-ID`, per mailbox, including when the first copy is still in its inbound queue. A message that has **no `Message-ID`** is not recognised and is stored again each time. This is accepted: such mail is rare, and a duplicate is not a loss. `core/tests/mda/test_inbound.py::test_without_a_message_id_a_redelivery_is_a_second_message` pins it.
 
 ## Images
 
-The `Dockerfile` has two production targets. `runtime-distroless-prod` is the one CI publishes as `mta-in-py` and the one `make test-mta-in-py-e2e` runs: no shell, no package manager, a read-only root filesystem and no writable mount at all. `runtime-prod` is the same server on Debian slim, for those who need a shell in the container; build it yourself.
+The `Dockerfile` has two production targets. `runtime-distroless-prod` is the one CI publishes as `mta-in-py` and the one `make test-mta-in-e2e` runs: no shell, no package manager, a read-only root filesystem and no writable mount at all. `runtime-prod` is the same server on Debian slim, for those who need a shell in the container; build it yourself.
 
 pymta holds each message in memory rather than spooling to disk, so concurrency times message size is a real memory ceiling, and it enforces a per-IP concurrent session cap. Both are covered below.
 
@@ -105,14 +105,14 @@ The `mta-in` image (Postfix + milter) is no longer built. Point the inbound publ
 ## Running
 
 ```bash
-make test-mta-in-py
-make lint-mta-in-py
-make fuzz-mta-in-py            # Hypothesis suite, about a minute
-make fuzz-mta-in-py-intensive  # the same with 10x the examples, about 10 minutes
-make test-mta-in-py-e2e        # pymta and the real backend together, over SMTP
+make test-mta-in
+make lint-mta-in
+make fuzz-mta-in            # Hypothesis suite, about a minute
+make fuzz-mta-in-intensive  # the same with 10x the examples, about 10 minutes
+make test-mta-in-e2e        # pymta and the real backend together, over SMTP
 ```
 
-`make test-mta-in-py` fails under 100% coverage of `src/pymta`, lines and branches. A branch that no test can reach is removed, not excused.
+`make test-mta-in` fails under 100% coverage of `src/pymta`, lines and branches. A branch that no test can reach is removed, not excused.
 
 ### How pymta is laid out
 
@@ -138,7 +138,7 @@ pymta first ran on [aiosmtpd](https://github.com/aio-libs/aiosmtpd) and `smtp_pr
 
 ### Fuzzing
 
-`tests/test_*_fuzz.py` are property tests, marked `fuzz` and left out of `make test-mta-in-py`. CI runs them as its own job (`fuzz-mta-in-py`), with fewer examples on a pull request. `FUZZ_EXAMPLES=n make fuzz-mta-in-py` sets the count.
+`tests/test_*_fuzz.py` are property tests, marked `fuzz` and left out of `make test-mta-in`. CI runs them as its own job (`fuzz-mta-in-py`), with fewer examples on a pull request. `FUZZ_EXAMPLES=n make fuzz-mta-in` sets the count.
 
 | File | What it throws at pymta | What must hold |
 |---|---|---|
@@ -233,8 +233,8 @@ No TLS session tickets are issued, in any version. OpenSSL encrypts them with a 
 | `PYMTA_LOG_LEVEL` | `INFO` | Root log level: `CRITICAL`, `ERROR`, `WARNING`, `INFO` or `DEBUG` |
 | `PYMTA_LOG_VERBOSE_LIBRARIES` | `false` | Let httpx/httpcore/asyncio log too. Debugging only: every MDA request is traced, headers included |
 | `PYMTA_LOG_SESSIONS` | `true` | One `session_closed` line per connection at INFO (see [Tracing a message](#tracing-a-message-that-never-arrived)). `false` drops it to DEBUG, and the `reject` lines with it, for a connection flood |
-| `EXEC_CMD` | `false` | Start pymta in the background, then run the container command (used by `make test-mta-in-py`) |
-| `EXEC_CMD_ONLY` | `false` | Skip startup entirely and exec the container command (used by `make lint-mta-in-py`) |
+| `EXEC_CMD` | `false` | Start pymta in the background, then run the container command (used by `make test-mta-in`) |
+| `EXEC_CMD_ONLY` | `false` | Skip startup entirely and exec the container command (used by `make lint-mta-in`) |
 
 `EXEC_CMD` and `EXEC_CMD_ONLY` are read by the entrypoint script of the dev and `runtime-prod` images. The distroless image has no shell and no such script: it runs the server and nothing else.
 

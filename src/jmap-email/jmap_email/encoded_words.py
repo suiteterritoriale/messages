@@ -42,7 +42,12 @@ def raw_text(value: bytes) -> str:
 
 def decode(value: bytes) -> str:
     """``value`` with its encoded words decoded and its controls as "?"."""
-    return _CONTROL.sub("?", _decoded(value))
+    return controls_as_question_marks(_decoded(value))
+
+
+def controls_as_question_marks(text: str) -> str:
+    """``text`` with the controls rspamd shows as "?" replaced so."""
+    return _CONTROL.sub("?", text)
 
 
 def _decoded(value: bytes) -> str:

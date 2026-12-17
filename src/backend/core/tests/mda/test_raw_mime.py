@@ -66,6 +66,13 @@ class TestRemoveMimeHeaders:
         assert b"X-C:" not in out
         assert b"X-B: 2" in out
 
+    def test_prefix_match(self):
+        raw = (
+            b"X-StMsg-Sender-Auth: pass\r\n\tfolded\r\nx-stmsg-a : 1\r\nX-StMsgs: k\r\n"
+        )
+        out = remove_mime_headers(raw + self.BODY, names=[], prefixes=["X-StMsg-"])
+        assert out == b"X-StMsgs: k\r\n" + self.BODY
+
     def test_name_does_not_match_value_substring(self):
         """Names match header NAMES only, never values."""
         raw = b"Subject: return-path: <x>\r\n" + self.BODY

@@ -66,6 +66,7 @@ from .options import (
 )
 from .parser import (
     UNSAFE_NAME_CHARACTERS,
+    clean_display_name,
     decode_rfc2047_header,
     parse_address,
     parse_addresses,
@@ -83,8 +84,9 @@ __all__ = [
     "parse_addresses",
     "parse_date",
     "decode_rfc2047_header",
-    # What the parser removes from display names, for names stored before
+    # Display names as the parser gives them, for names stored before
     "UNSAFE_NAME_CHARACTERS",
+    "clean_display_name",
     # Formatters
     "format_address",
     "format_address_list",

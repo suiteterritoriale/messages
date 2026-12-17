@@ -309,7 +309,7 @@ lint: \
   lint-back \
   lint-front \
   typecheck-front \
-  lint-mta-in-py
+  lint-mta-in
 .PHONY: lint
 
 lint-check:  ## run all linters in check mode (no auto-fix)
@@ -357,10 +357,10 @@ lint-front: ## run the frontend linter
 	@$(COMPOSE) run --rm frontend-tools npm run lint
 .PHONY: lint-front
 
-lint-mta-in-py: ## lint mta-in python sources
+lint-mta-in: ## lint mta-in python sources
 	$(COMPOSE_RUN) --rm -e EXEC_CMD_ONLY=true mta-in-py-test ruff format .
 	$(COMPOSE_RUN) --rm -e EXEC_CMD_ONLY=true mta-in-py-test ruff check . --fix
-.PHONY: lint-mta-in-py
+.PHONY: lint-mta-in
 
 
 # -- Tests
@@ -369,7 +369,7 @@ test: ## run all tests
 test: \
   test-back \
   test-front \
-  test-mta-in-py \
+  test-mta-in \
   test-mpa \
   test-socks-proxy
 .PHONY: test
@@ -409,21 +409,21 @@ test-front-amd64: ## run the frontend tests in amd64
 	$(COMPOSE) run --rm frontend-tools-amd64 npm run test -- $${args:-${1}}
 .PHONY: test-front-amd64
 
-test-mta-in-py: build-python-base ## run the mta-in tests (fails under 100% coverage)
+test-mta-in: build-python-base ## run the mta-in tests (fails under 100% coverage)
 	@$(COMPOSE) run --build --rm mta-in-py-test
-.PHONY: test-mta-in-py
+.PHONY: test-mta-in
 
-test-mta-in-py-e2e: build-python-base ## run pymta and the real backend together, over SMTP, on a throwaway database
-	@bin/test-mta-in-py-e2e
-.PHONY: test-mta-in-py-e2e
+test-mta-in-e2e: build-python-base ## run pymta and the real backend together, over SMTP, on a throwaway database
+	@bin/test-mta-in-e2e
+.PHONY: test-mta-in-e2e
 
-fuzz-mta-in-py: build-python-base ## run the pymta Hypothesis fuzz suite (about a minute; FUZZ_EXAMPLES=n to scale)
+fuzz-mta-in: build-python-base ## run the pymta Hypothesis fuzz suite (about a minute; FUZZ_EXAMPLES=n to scale)
 	@$(COMPOSE) run --build --rm -e EXEC_CMD_ONLY=true -e FUZZ_EXAMPLES mta-in-py-test pytest -q -m fuzz tests/
-.PHONY: fuzz-mta-in-py
+.PHONY: fuzz-mta-in
 
-fuzz-mta-in-py-intensive: ## run the pymta fuzz suite with 10x more examples (about 10 min)
-	@FUZZ_EXAMPLES=19000 $(MAKE) fuzz-mta-in-py
-.PHONY: fuzz-mta-in-py-intensive
+fuzz-mta-in-intensive: ## run the pymta fuzz suite with 10x more examples (about 10 min)
+	@FUZZ_EXAMPLES=19000 $(MAKE) fuzz-mta-in
+.PHONY: fuzz-mta-in-intensive
 
 
 test-mpa: build-python-base ## run the mpa tests

@@ -529,10 +529,12 @@ def _strip_stale_headers(raw_content: bytes) -> bytes:
     if raw_content.startswith((b"\n", b"\r\n")):
         return raw_content  # No header block at all
     # Lines ending in a lone CR (classic Mac OS): to the parser the whole
-    # message is one header, and stripping it would drop the body too.
+    # message is one header, and stripping it would drop the body too. One we
+    # regenerate is renamed instead, so its stale value is not read again.
     lines = raw_content.rstrip(b"\r\n")
     if b"\n" not in lines and LONE_CR_PATTERN.search(lines):
-        return raw_content
+        name = raw_content.split(b":", 1)[0].strip().lower()
+        return b"X-Stale-" + raw_content if name in STRIPPED_HEADERS else raw_content
     blank_line = HEADER_END_PATTERN.search(raw_content)
     header_end = blank_line.end(1) if blank_line else len(raw_content)
 

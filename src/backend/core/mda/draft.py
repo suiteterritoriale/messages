@@ -100,6 +100,12 @@ def _get_or_create_attachment_from_message_blob(
     try:
         # Extract attachment from original message MIME
         parsed_attachment = get_attachment_from_blob_id(blob_id, user)
+        if parsed_attachment.get("isEncodingProblem") or not parsed_attachment.get(
+            "content"
+        ):
+            # Withheld or empty: no content to forward, and a blob needs some.
+            logger.warning("Not forwarding empty attachment %s", blob_id)
+            return None
 
         # Use cid from parsed attachment if not provided
         if not cid:
