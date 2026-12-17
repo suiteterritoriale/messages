@@ -56,7 +56,7 @@ from typing import Any
 
 from django.conf import settings
 
-from jmap_email import single_from_address
+from jmap_email import first_address_email, single_from_address
 from jmap_email.types import JmapEmail
 from sentry_sdk import capture_exception
 
@@ -307,17 +307,20 @@ def _ar_dkim_outcome(ar_values: list[str], from_domain: str | None) -> str | Non
 
 
 def _from_header_domain(parsed_email: JmapEmail) -> str | None:
-    """Return the canonical domain of the RFC5322 From address, or ``None``
-    when the message has no single From address.
+    """Return the canonical domain of the RFC5322 From address, or ``None``.
+
+    The first address's: authors on that one domain still have its DMARC
+    policy applied (see ``_authenticatable_from_domain``), so a forgery stays
+    one. Only ``check_inbound_authentication`` requires a single author.
 
     ASCII-folded, never ``str.lower()``: this domain is compared against a
     DKIM ``d=`` for alignment, and Unicode folding would let two different
     domains compare equal.
     """
-    sender = single_from_address(parsed_email)
-    if sender is None:
+    from_email = first_address_email(parsed_email.get("from"))
+    if not from_email:
         return None
-    domain = normalize_domain(address_domain(sender["email"]).rstrip("."))
+    domain = normalize_domain(address_domain(from_email.strip()).rstrip("."))
     return domain or None
 
 

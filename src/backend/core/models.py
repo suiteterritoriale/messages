@@ -1378,6 +1378,21 @@ class Thread(BaseModel):
         "snippet",
     )
 
+    @staticmethod
+    def _sender_display_name(message_values):
+        """The name a thread lists a sender under. Clients show it as it is.
+
+        Senders are no longer given their local part as a name, so an unnamed
+        one is listed under its local part rather than nothing. A name that is
+        not to be shown (see ``display_name``) may read as another address: the
+        sender's own address replaces it.
+        """
+        name = message_values["sender__name"]
+        email = message_values["sender__email"]
+        if not (name or "").strip():
+            return address_local_part(email)
+        return display_name(name) or email
+
     def update_stats(
         self,
         source_message=None,
@@ -1593,12 +1608,9 @@ class Thread(BaseModel):
             )
 
             # First and last sender, of the active messages when there are any.
-            # Clients show these strings as they are: a sender whose name is
-            # not to be shown (see ``display_name``) gets its address here.
             pool = active_messages or message_data
             first_sender, last_sender = (
-                display_name(msg["sender__name"]) or msg["sender__email"]
-                for msg in (pool[0], pool[-1])
+                self._sender_display_name(msg) for msg in (pool[0], pool[-1])
             )
             self.sender_names = (
                 [first_sender]

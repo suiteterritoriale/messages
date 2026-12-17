@@ -121,6 +121,17 @@ def test_a_correspondent_name_reads_as_the_parser_gives_it():
     assert correspondent.name == "inv?oice x"
 
 
+def test_a_correspondent_name_with_nothing_left_is_removed():
+    """A correspondent is never named after its address."""
+    correspondent = factories.CorrespondentFactory(email="c@example.com", name="ok")
+    models.Correspondent.objects.filter(id=correspondent.id).update(name=_RLO)
+
+    _run("--apply")
+
+    correspondent.refresh_from_db()
+    assert correspondent.name is None
+
+
 def test_a_correspondent_with_an_address_now_refused_is_reported_not_fatal():
     """Saving the correspondent would validate its address and stop the run."""
     correspondent = factories.CorrespondentFactory(email="c@example.com", name="ok")

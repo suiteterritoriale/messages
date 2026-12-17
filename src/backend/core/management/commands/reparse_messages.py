@@ -11,9 +11,10 @@ only reported with ``--apply``.
 Rewritten:
 
 - ``Correspondent.name``, as a parsed name now reads
-  (``jmap_email.clean_display_name``). A correspondent is shared
-  by every message of its mailbox and keeps the first name seen, so it is
-  cleaned as stored, not reparsed. Done first, so the threads pick it up.
+  (``jmap_email.clean_display_name``), or none when nothing is left of it:
+  a correspondent is never named after its address. One is shared by every
+  message of its mailbox and keeps the first name seen, so it is cleaned as
+  stored, not reparsed. Done first, so the threads pick it up.
 - ``Message.subject`` and ``Message.has_attachments``, for messages we
   received. A message written here keeps what its draft set.
 - ``Thread.subject``, while it is the old subject of one of its messages:
@@ -72,7 +73,7 @@ from jmap_email import (
 
 from core import models
 from core.enums import BlobStorageLocationChoices, ChannelTypes
-from core.mda.addresses import UNKNOWN_SENDER, address_local_part, ascii_lower
+from core.mda.addresses import UNKNOWN_SENDER, ascii_lower
 from core.mda.inbound_create import stored_subject
 from core.mda.refusal import header_refusal, mime_header_refusal
 from core.mda.utils import message_snippet
@@ -288,11 +289,9 @@ class Command(BaseCommand):
         """Bring stored names to what the parser now gives."""
         correspondents = models.Correspondent.objects.filter(
             name__regex=_UNSAFE_NAME_REGEX
-        ).only("id", "name", "email")
+        ).only("id", "name")
         for correspondent in correspondents.iterator(chunk_size=1000):
-            cleaned = clean_display_name(correspondent.name) or address_local_part(
-                correspondent.email
-            )
+            cleaned = clean_display_name(correspondent.name) or None
             if cleaned == correspondent.name:
                 continue
             report.add("correspondent name", correspondent.id)

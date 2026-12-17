@@ -32,7 +32,7 @@ from core.ai.utils import (
     is_ai_summary_enabled,
     is_auto_labels_enabled,
 )
-from core.mda.addresses import UNKNOWN_SENDER, address_local_part, normalize_address
+from core.mda.addresses import UNKNOWN_SENDER, normalize_address
 from core.mda.inbound_auth import VERDICT_FORGED, VERDICT_UNVERIFIED, VERDICT_WEAK
 from core.services.importer.labels import (
     compute_labels_and_flags,
@@ -55,12 +55,14 @@ def stored_subject(parsed_email: JmapEmail) -> str | None:
     return subject[:255] if subject else subject
 
 
-def _correspondent_name(name: str | None, email: str) -> str:
-    """Name for a new correspondent: the display name cut to fit the column,
-    else the local part of the address. Uncut, a longer name fails validation
-    and the correspondent is lost."""
+def _correspondent_name(name: str | None) -> str | None:
+    """Name for a correspondent: the display name cut to fit the column, or
+    none, never the local part of the address. Uncut, a longer name fails
+    validation and the sender falls back to ``UNKNOWN_SENDER``."""
+    if not name:
+        return None
     max_length = models.Correspondent._meta.get_field("name").max_length  # noqa: SLF001
-    return (name or address_local_part(email))[:max_length]
+    return name[:max_length]
 
 
 @contextmanager
@@ -543,7 +545,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                 email=sender_email,
                 mailbox=mailbox,  # Associate correspondent with the recipient mailbox
                 defaults={
-                    "name": _correspondent_name(sender_name, sender_email),
+                    "name": _correspondent_name(sender_name),
                     "email": sender_email,  # Ensure correct casing is saved
                 },
             )
@@ -558,7 +560,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
             # name goes in the From of what it sends, and anyone can write a
             # message from it.
             elif normalize_address(sender_email) != normalize_address(str(mailbox)):
-                sender_correspondent.adopt_name(sender_name)
+                sender_correspondent.adopt_name(_correspondent_name(sender_name))
 
         except ValidationError as e:
             logger.error(
@@ -740,7 +742,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     models.Correspondent.objects.get_or_create(
                         email=email,
                         mailbox=mailbox,  # Associate correspondent with the recipient mailbox
-                        defaults={"name": _correspondent_name(name, email), "email": email},
+                        defaults={"name": _correspondent_name(name), "email": email},
                     )
                 )
                 if created:

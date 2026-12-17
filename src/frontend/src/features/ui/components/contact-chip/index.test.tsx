@@ -11,6 +11,18 @@ vi.mock("react-aria-components", () => ({
     Popover: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+vi.mock("@/features/providers/config", () => ({
+    useConfig: () => ({ CONTACTS_ENABLED: false }),
+}));
+
+vi.mock("@/features/auth", () => ({
+    useAuth: () => ({ user: null }),
+}));
+
+vi.mock("./use-address-book-contact", () => ({
+    useAddressBookContact: () => ({ isLoading: false, entry: undefined }),
+}));
+
 vi.mock("@gouvfr-lasuite/ui-components", async (importOriginal) => ({
     ...(await importOriginal<typeof import("@gouvfr-lasuite/ui-components")>()),
     UserAvatar: ({ fullName }: { fullName: string }) => <span data-testid="avatar">{fullName}</span>,

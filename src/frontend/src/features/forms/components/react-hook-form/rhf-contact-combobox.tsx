@@ -77,8 +77,8 @@ const toOption = ({ name, email, photoUrl }: Addressee): Option => ({
     value: email,
     render: () => (
         <SuggestionRow
-            avatar={<ContactAvatar fullName={name || email} photoUrl={photoUrl} size="small" />}
-            name={name}
+            avatar={<ContactAvatar fullName={MailHelper.displayName(name) || email} photoUrl={photoUrl} size="small" />}
+            name={MailHelper.displayName(name)}
             detail={email}
         />
     ),
