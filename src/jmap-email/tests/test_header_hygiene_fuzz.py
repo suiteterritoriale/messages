@@ -230,6 +230,7 @@ class TestRefusalCannotBeBypassed:
         if defects & MALFORMED_HEADER_SECTION:
             return
         names = _obs_reading(lines)
-        once_only = {"from", "subject", "to"}
+        # A repeated To is read as one list, so it is not named.
+        once_only = {"from", "subject"}
         expected = sorted(n for n in once_only if names.count(n) > 1)
         assert repeated_once_only_headers(parsed) == expected

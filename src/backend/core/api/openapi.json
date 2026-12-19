@@ -11195,7 +11195,7 @@
                     },
                     "isEncodingProblem": {
                         "type": "boolean",
-                        "description": "Present and true when the part is not shown as the spam filter read it: an empty content is withheld, other text was read in a guessed charset."
+                        "description": "Present and true when the part is not shown as the spam filter read it: an empty content is withheld, other text was read in the fallback charset (windows-1252)."
                     }
                 },
                 "required": [

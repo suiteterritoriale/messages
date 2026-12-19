@@ -42,7 +42,7 @@ from .filenames import sanitize_filename
 from .header_section import read_header_section
 from .options import DEFAULT_PARSE_OPTIONS, ParseOptions
 from .preview import preview_text
-from .types import EmailAddress, EmailBodyPart, JmapEmail
+from .types import EmailAddress, EmailBodyPart, EmailBodyPartExt, JmapEmail
 
 # Resource caps and their provenance live on
 # :class:`jmap_email.options.ParseOptions`; per-call overrides go through
@@ -139,8 +139,9 @@ class _Part(Message):
         # A multipart whose parts, or some of them, are left out (``_fill``).
         self.parts_left_out = False
         self.structure_defects: list[str] = []
-        # Its own defects, once found (``_part_defects``).
-        self.defects: list[str] | None = None
+        # Its own defects, once found (``_part_defects``). Not ``defects``:
+        # that is the stdlib's list of ``MessageDefect``.
+        self.own_defects: list[str] | None = None
         # Its ``Content-Disposition``, once read.
         self.disposition: dispositions.Disposition | None = None
 
@@ -1451,10 +1452,10 @@ def _part_defects(part: Message, options: ParseOptions) -> list[str]:
     """The defects of ``part`` itself, not of the parts in it: those of its
     structure, then the ambiguities found in it."""
     leaf = cast(_Part, part)
-    if leaf.defects is None:
-        leaf.defects = list(leaf.structure_defects)
-        _collect_ambiguity_defects(part, leaf.defects, options)
-    return leaf.defects
+    if leaf.own_defects is None:
+        leaf.own_defects = list(leaf.structure_defects)
+        _collect_ambiguity_defects(part, leaf.own_defects, options)
+    return leaf.own_defects
 
 
 def _names_and_extensions(part: Message) -> tuple[set[str], set[str]]:
@@ -1709,7 +1710,7 @@ def _body_text(
     return ("", "InvalidIso2022JpDefect") if text is None else (text, None)
 
 
-def _part_ext(defects: list[str]) -> dict[str, Any] | None:
+def _part_ext(defects: list[str]) -> EmailBodyPartExt | None:
     """A part's ``_ext``, None without defects."""
     return {"defects": list(defects)} if defects else None
 
@@ -2836,7 +2837,7 @@ def _parse_email(
             )
             for part in message.walk():
                 defects.extend(_part_defects(part, options))
-                withheld = withheld or cast(_Part, part).parts_left_out
+                withheld = withheld or part.parts_left_out
             _collect_message_ambiguity_defects(message, defects)
 
             ext: dict[str, Any] = {"defects": defects, "withheld": withheld}
