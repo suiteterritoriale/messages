@@ -399,8 +399,8 @@ class TestBuildJmapEmail:
 
     def test_attachments_stripped_of_parser_extensions(self):
         """Attachment parts keep their JMAP metadata but drop the
-        parser's ``content`` bytes and its ``sha256`` and ``isEncodingProblem``
-        extensions: none is strict JMAP, and raw bytes aren't
+        parser's ``content`` bytes and its ``sha256``, ``isEncodingProblem``
+        and ``defects`` extensions: none is strict JMAP, and raw bytes aren't
         JSON-serialisable."""
         parsed = {
             "subject": "x",
@@ -427,6 +427,7 @@ class TestBuildJmapEmail:
                     "content": b"\x89PNG\r\n",
                     "sha256": "deadbeef",
                     "isEncodingProblem": True,
+                    "_ext": {"defects": ["InvalidBase64Defect"]},
                 },
             ],
         }
@@ -440,6 +441,7 @@ class TestBuildJmapEmail:
         assert "content" not in email["attachments"][0]
         assert "sha256" not in email["attachments"][0]
         assert "isEncodingProblem" not in email["attachments"][0]
+        assert "_ext" not in email["attachments"][0]
         assert email["attachments"][0]["blobId"] is None
 
 

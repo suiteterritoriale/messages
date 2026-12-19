@@ -14,6 +14,16 @@ from messages import settings as settings_module
 from messages.settings import Base
 
 
+def test_an_unknown_accepted_defect_fails_at_startup():
+    class TestSettings(Base):
+        """Fake test settings."""
+
+        MESSAGES_INBOUND_ACCEPTED_DEFECTS = ["NulInHeaderDefect", "NoSuchDefect"]
+
+    with pytest.raises(ValueError, match="never refused: NoSuchDefect"):
+        TestSettings().post_setup()
+
+
 def test_invalid_settings_oidc_email_configuration():
     """
     The OIDC_FALLBACK_TO_EMAIL_FOR_IDENTIFICATION and OIDC_ALLOW_DUPLICATE_EMAILS settings

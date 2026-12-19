@@ -27,6 +27,7 @@ from core.api.viewsets.inbound.mta import (
     _split_enveloped_body,
 )
 from core.mda.inbound import DeliveryUnavailable
+from core.mda.refusal import REFUSABLE_DEFECTS
 from core.services.refused_recipients import list_refused_recipients
 
 # The view's trace header carries the time of ingest, so the tests that compare
@@ -700,6 +701,34 @@ class TestMTAInboundEmail:
                 "malformed_headers",
                 "A delimiter line may be read otherwise",
             ),
+            # Readers comparing the beginning of a line (RFC 2046 §5.1.1)
+            # split at "--a0", which neither rspamd 4.3.3 nor we do.
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
+                b"Content-Type: multipart/mixed; boundary=a0\r\n\r\n--a0\r\n"
+                b"Content-Type: text/plain\r\n\r\nx\r\n--a0--\r\n--a--\r\n",
+                "malformed_headers",
+                "A delimiter line may be read otherwise",
+            ),
+            # "--a--" closes "a": rspamd reads the inner header as text.
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
+                b"Content-Type: multipart/mixed; boundary=a--\r\n\r\n--a--\r\n"
+                b"Content-Type: text/plain\r\n\r\nx\r\n--a----\r\n--a--\r\n",
+                "malformed_headers",
+                "A delimiter line may be read otherwise",
+            ),
+            # Readers comparing the beginning of a line split "a" at "--a0".
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=a0\r\n\r\n--a0\r\n"
+                b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
+                b"Content-Type: text/plain\r\n\r\nx\r\n--a--\r\n--a0--\r\n",
+                "malformed_headers",
+                "A delimiter line may be read otherwise",
+            ),
             (
                 b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
                 b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
@@ -741,16 +770,6 @@ class TestMTAInboundEmail:
                 "malformed_headers",
                 "A MIME header holds a NUL",
             ),
-            # rspamd checks the extension of filename, the user saves filename*.
-            (
-                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
-                b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
-                b"Content-Type: application/octet-stream\r\n"
-                b"Content-Disposition: attachment; filename=r.pdf;\r\n"
-                b" filename*=utf-8''r.exe\r\n\r\nx\r\n--a--\r\n",
-                "malformed_headers",
-                "An attachment is named with two different extensions",
-            ),
         ],
     )
     @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
@@ -774,6 +793,96 @@ class TestMTAInboundEmail:
             "detail": detail,
         }
         mock_deliver.assert_not_called()
+
+    @staticmethod
+    def _nested(levels: int) -> bytes:
+        body = b"Content-Type: text/plain\r\n\r\ndeep\r\n"
+        for level in reversed(range(levels)):
+            boundary = b"L%d_" % level
+            body = (
+                b"Content-Type: multipart/mixed; boundary=" + boundary + b"\r\n\r\n"
+                b"--" + boundary + b"\r\n" + body + b"\r\n--" + boundary + b"--\r\n"
+            )
+        return b"From: a@x.example\r\nMIME-Version: 1.0\r\n" + body
+
+    @pytest.mark.parametrize(
+        ("raw", "detail"),
+        [
+            ("nested", "Multiparts are nested too deep"),
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+                + b"--b\r\n\r\nx\r\n" * 1000
+                + b"--b--\r\n",
+                "The message has too many MIME parts",
+            ),
+        ],
+    )
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_parts_past_the_parsers_limits_are_refused(
+        self, mock_deliver, raw, detail, api_client, valid_jwt_token
+    ):
+        """pymta answers 554 5.6.0 for this reason."""
+        raw = self._nested(33) if raw == "nested" else raw
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json() == {
+            "status": "error",
+            "reason": "mime_limits",
+            "detail": detail,
+        }
+        mock_deliver.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("accepted", "delivered"),
+        [
+            # The default: none.
+            (None, []),
+            (
+                sorted(REFUSABLE_DEFECTS),
+                ["repeated subject", "repeated from", "no boundary", "folded"],
+            ),
+            (["DuplicateFromDefect"], ["repeated from"]),
+            (
+                ["DuplicateScalarHeaderDefect", "NoBoundaryInMultipartDefect"],
+                ["repeated subject", "no boundary"],
+            ),
+            (["FirstHeaderLineIsContinuationDefect"], ["folded"]),
+        ],
+    )
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_only_the_defects_configured_are_accepted(
+        self, mock_deliver, accepted, delivered, api_client, valid_jwt_token, settings
+    ):
+        mock_deliver.return_value = True
+        if accepted is not None:
+            settings.MESSAGES_INBOUND_ACCEPTED_DEFECTS = accepted
+        messages = {
+            "repeated subject": b"From: a@x.example\r\nSubject: a\r\nSubject: b\r\n"
+            b"\r\nx\r\n",
+            "repeated from": b"From: a@x.example\r\nFrom: c@x.example\r\n\r\nx\r\n",
+            "no boundary": b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+            b"Content-Type: multipart/mixed\r\n\r\n--a\r\n\r\nx\r\n--a--\r\n",
+            "folded": b" X-A: b\r\nFrom: a@x.example\r\n\r\nx\r\n",
+        }
+        accepted = []
+        for name, raw in messages.items():
+            token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+            response = api_client.post(
+                "/api/v1.0/inbound/mta/deliver/",
+                data=raw,
+                content_type="message/rfc822",
+                HTTP_AUTHORIZATION=f"Bearer {token}",
+            )
+            if response.status_code == status.HTTP_200_OK:
+                accepted.append(name)
+        assert accepted == delivered
 
     @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
     def test_a_return_path_the_strip_misses_is_refused(
@@ -855,6 +964,75 @@ class TestMTAInboundEmail:
         mock_deliver.assert_called_once()
 
     @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_a_boundary_ending_in_dashes_is_delivered(
+        self, mock_deliver, api_client, valid_jwt_token
+    ):
+        """Foxmail writes them; rspamd 4.3.3 splits them as we do."""
+        mock_deliver.return_value = True
+        raw = (
+            b"From: a@x.example\r\nMIME-Version: 1.0\r\nContent-Type: "
+            b'multipart/alternative; boundary="----=_001_NextPart1_=----"\r\n\r\n'
+            b"------=_001_NextPart1_=----\r\nContent-Type: text/plain\r\n\r\nhi\r\n"
+            b"------=_001_NextPart1_=------\r\n"
+        )
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        mock_deliver.assert_called_once()
+
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    @pytest.mark.parametrize(
+        ("headers", "name"),
+        [
+            # rspamd checks the extension of filename, a client may save
+            # under filename*: the file is served under neither.
+            (
+                b"Content-Type: application/pdf\r\n"
+                b"Content-Disposition: attachment; filename=r.pdf;\r\n"
+                b" filename*=utf-8''r.exe\r\n",
+                None,
+            ),
+            # As rspamd and RFC 2183 name it: name only without filename.
+            (
+                b"Content-Type: application/pdf; name=r.exe\r\n"
+                b"Content-Disposition: attachment; filename=r.pdf\r\n",
+                "r.pdf",
+            ),
+        ],
+    )
+    def test_an_attachment_named_with_two_extensions_is_delivered(
+        self, mock_deliver, api_client, valid_jwt_token, headers, name
+    ):
+        mock_deliver.return_value = True
+        raw = (
+            b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+            b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
+            + headers
+            + b"\r\nx\r\n--a--\r\n"
+        )
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        attachments = mock_deliver.call_args[0][1]["attachments"]
+        assert [(a["type"], a["name"]) for a in attachments] == [
+            ("application/pdf", name)
+        ]
+
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
     def test_parser_extensions_are_not_passed_on(
         self, mock_deliver, api_client, sample_email, valid_jwt_token
     ):
@@ -896,6 +1074,39 @@ class TestMTAInboundEmail:
 
         assert response.status_code == status.HTTP_200_OK
         mock_deliver.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("second", "reply_to"),
+        [
+            # ezmlm: the list's Reply-To, then the author's. Readers take
+            # either: none is shown, a reply goes to the sender.
+            (b"Reply-To: author@x.example\r\n", []),
+            (
+                b"Reply-To: list@x.example\r\n",
+                [{"name": None, "email": "list@x.example"}],
+            ),
+        ],
+    )
+    @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
+    def test_a_repeated_reply_to_is_delivered(
+        self, mock_deliver, second, reply_to, api_client, valid_jwt_token
+    ):
+        mock_deliver.return_value = True
+        raw = (
+            b"From: author@x.example\r\nTo: b@x.example\r\n"
+            b"Reply-To: list@x.example\r\n" + second + b"Subject: s\r\n\r\nbody\r\n"
+        )
+        token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
+
+        response = api_client.post(
+            "/api/v1.0/inbound/mta/deliver/",
+            data=raw,
+            content_type="message/rfc822",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert mock_deliver.call_args[0][1]["replyTo"] == reply_to
 
     @pytest.mark.parametrize(
         "sender",

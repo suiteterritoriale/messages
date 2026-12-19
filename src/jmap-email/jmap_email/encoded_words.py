@@ -3,8 +3,10 @@
 Only strictly valid words are decoded: ``=?charset?B?base64?=`` with
 complete base64 groups, or ``=?charset?Q?text?=`` with the characters RFC
 2047 §4.2 allows. If a ``=?`` appears anywhere outside such words, readers
-may not agree on where the words are, so the whole value is left as
-written.
+may not agree on where the words are, so the value is left as written,
+without its words: rspamd 4.3.3 loses the words that a ``=?`` it cannot
+close follows (``a =?utf-8?Q?secret?= =?utf-8?Q??= c`` is
+``a =?utf-8?Q??= c`` to it).
 
 White space between two decoded words is dropped. Consecutive words in the
 same charset are decoded together, so a character split across two words
@@ -58,7 +60,13 @@ def _decoded(value: bytes) -> str:
         value[start:end] for start, end in zip(edges[::2], edges[1::2], strict=True)
     ]
     if any(b"=?" in gap for gap in gaps):
-        return raw_text(value)
+        # rspamd skips the white space after a word up to a "=?".
+        kept = [gaps[0]]
+        for index, gap in enumerate(gaps[1:], 1):
+            rest = gap.lstrip(b" \t\r\n")
+            last = index == len(gaps) - 1
+            kept.append(rest if rest.startswith(b"=?") or not (rest or last) else gap)
+        return raw_text(b"".join(kept))
     # Runs of words to decode together, as lists of word indexes.
     groups: list[list[int]] = []
     for index, word in enumerate(words):

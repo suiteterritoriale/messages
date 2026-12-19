@@ -9,7 +9,8 @@ out=${2:-$msgdir.rspamd.jsonl}
 here=$(cd "$(dirname "$0")" && pwd)
 image=rspamd/rspamd:4.3.3
 
-docker run --rm \
+# As the caller, so files only the caller may read are read.
+docker run --rm --user "$(id -u):$(id -g)" \
     -v "$here/jmapdiff.lua:/usr/share/rspamd/lualib/rspamadm/jmapdiff.lua:ro" \
     -v "$msgdir:/msgs:ro" \
     --entrypoint sh "$image" \

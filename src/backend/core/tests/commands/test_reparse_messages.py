@@ -107,6 +107,33 @@ def test_apply_writes_what_differs_and_only_once():
     assert "subject" not in output
 
 
+@pytest.mark.parametrize(
+    ("args", "raw", "reindexed"),
+    [
+        # Nothing stored changes, but the body shown (and indexed) may have.
+        (("--apply",), b"From: a@example.com\r\nSubject: s\r\n\r\nhi\r\n", True),
+        ((), b"From: a@example.com\r\nSubject: s\r\n\r\nhi\r\n", False),
+        # Unparseable: nothing to index anew.
+        (("--apply",), b"From: a@x\r\nX-Big: " + b"a" * 200_000 + b"\r\n\r\n", False),
+    ],
+)
+def test_a_thread_reparsed_is_reindexed(
+    args, raw, reindexed, settings, django_capture_on_commit_callbacks
+):
+    settings.OPENSEARCH_INDEX_THREADS = True
+    thread, _ = _thread(raw=raw, subject="s")
+
+    with (
+        patch(
+            "core.management.commands.reparse_messages.enqueue_thread_reindex"
+        ) as enqueue,
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        _run(*args)
+
+    assert enqueue.call_args_list == ([call(thread.id)] if reindexed else [])
+
+
 def test_a_correspondent_name_reads_as_the_parser_gives_it():
     """A control is "?", as rspamd showed it, not deleted; a line break is a
     space."""
@@ -232,6 +259,23 @@ def test_unparseable_and_refused_messages_are_reported():
     assert f"would be refused: duplicate_headers: 1 ({refused.id})" in output
 
 
+@pytest.mark.parametrize(
+    "repeated",
+    [b"Subject: again\r\n", b"Return-Path: <a@x.test>\r\nReturn-Path: <b@x.test>\r\n"],
+)
+@pytest.mark.parametrize("accepted", [True, False])
+def test_a_repeated_header_accepted_is_not_reported_as_refused(
+    settings, repeated, accepted
+):
+    if accepted:
+        settings.MESSAGES_INBOUND_ACCEPTED_DEFECTS = ["DuplicateScalarHeaderDefect"]
+    _thread(raw=_RAW.replace(b"\r\n\r\n", b"\r\n" + repeated + b"\r\n"))
+
+    output, _writes = _run()
+
+    assert ("would be refused: duplicate_headers" in output) is not accepted
+
+
 def test_received_repeated_mime_header_is_reported():
     raw = _RAW.replace(
         b"\r\n\r\n",
@@ -305,6 +349,35 @@ def test_widget_referer_moves_to_postmark():
     output, _writes = _run("--apply")
 
     assert "message widget-referer" not in output
+
+
+def test_widget_referer_keeps_a_postmark_written_meanwhile():
+    """The postmark is read before the blobs are parsed: what another writer
+    adds in between stays."""
+    raw = b"X-StMsg-Widget-Referer: https://example.com/contact\r\n" + _RAW
+    _t1, widget = _thread(
+        raw=raw,
+        channel=factories.ChannelFactory(type="widget"),
+        postmark={"auth": "none"},
+    )
+    check = Command._check
+
+    def check_then_write(message, *args):
+        fields = check(message, *args)
+        models.Message.objects.filter(id=message.id).update(
+            postmark={"auth": "none", "spam": True}
+        )
+        return fields
+
+    with patch.object(Command, "_check", staticmethod(check_then_write)):
+        _run("--apply")
+
+    widget.refresh_from_db()
+    assert widget.postmark == {
+        "auth": "none",
+        "spam": True,
+        "widget-referer": "https://example.com/contact",
+    }
 
 
 def test_a_date_and_a_sender_that_read_otherwise_are_reported():

@@ -169,6 +169,12 @@
     margin: 0;
 }
 
+.attachment-item-notice {
+    font-size: var(--c--globals--font--sizes--xs);
+    color: var(--c--contextuals--content--semantic--warning--tertiary);
+    margin: 0;
+}
+
 .attachment-item-drive-upload-button-container {
     position: relative;
 }

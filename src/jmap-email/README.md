@@ -112,12 +112,24 @@ through `compose_email` is harmless.
 These fields are NOT in RFC 8621 — they expose information the parser
 already computes so consumers don't have to re-walk the message:
 
-- `_ext.defects`: the damage found in the message and its parts, named
-  as the stdlib names it (`CloseBoundaryNotFoundDefect`, …), plus the
-  parser-ambiguity markers below; useful for message-store quarantine
-  policies (the Mailman pattern).
+- `_ext.defects`: the damage found in the message and its parts, under
+  the stdlib's names where one exists (`CloseBoundaryNotFoundDefect`, …),
+  plus the parser-ambiguity markers below; useful for message-store quarantine
+  policies (the Mailman pattern). Each part with `isEncodingProblem`
+  has one here.
+- `_ext.withheld`: parts are left out of `textBody`, `htmlBody` and
+  `attachments`: a multipart shown without its parts, parts past the
+  limits, or the whole body. A part listed but not shown has
+  `isEncodingProblem` instead.
 - `_ext.resent` — Resent-* typed projection (see below). Present only
   when the wire carries at least one Resent-* header.
+
+Every `EmailBodyPart` (in `textBody`, `htmlBody`, `attachments`, and
+`bodyStructure`, a multipart included) with defects of its own also
+carries `_ext: {"defects": [...]}`, so that a reader can tell which
+part to hide or warn about. It is present without `extensions=True`.
+A text part's charset defect is on its `textBody` or `htmlBody` entry
+only: it comes from reading its text.
 
 #### Parser-ambiguity markers
 
@@ -138,8 +150,9 @@ hand you a parse without telling you, so each construct also lands in
 | --- | --- | --- |
 | `DuplicateFromDefect` | more than one `From` | one identity for the filter that authenticated the message, another for the human who reads it (CERT VU#517845) |
 | `MalformedFromAddressDefect` | a `From` domain not in its current RFC 5322 form: white space or a comment between its dots (`bank .test`), a source route, a byte that is no UTF-8, or a non-ASCII domain IDNA maps to another (`bank.test` with a zero-width space before the dot) | rspamd checks DMARC on a domain that cannot fail (`bank .test`) while the reader is shown `bank.test` |
-| `MultipleFromAddressesDefect` | a `From` field with more than one entry rspamd reads as an address: one with an `@` or a `<` outside quotes and comments (`ceo@bank.test, x@evil.test`, `ceo@bank.test, <>`) | rspamd checks no DMARC on it (RFC 9989 §11.5) while the reader is shown `ceo@bank.test` among the senders |
-| `DuplicateScalarHeaderDefect` | any other RFC 5322 §3.6 max=1 header twice | `Subject`, `Date`, `Message-ID`, … — first wins here, last may win elsewhere |
+| `MultipleFromAddressesDefect` | a `From` field with more than one address as rspamd counts them: in each entry, outside quotes and comments, one per `<…>` pair, else one if it holds an `@` or a `<` (`ceo@bank.test, x@evil.test`, `ceo@bank.test, <>`, `John <j@x.test> <k@y.test>`) | rspamd checks no DMARC on it (RFC 9989 §11.5) while the reader is shown `ceo@bank.test` among the senders |
+| `DuplicateScalarHeaderDefect` | any other RFC 5322 §3.6 max=1 header twice, but To, Cc and Bcc (read as one list) and Reply-To (see the next row) | `Subject`, `Date`, `Message-ID`, …: first wins here, last may win elsewhere |
+| `ConflictingReplyToDefect` | `Reply-To` fields that differ (ezmlm writes the list's, then the author's) | rspamd reads the first, other readers may take another: `replyTo` is `[]`, so a reply goes to the sender. Fields that agree are shown |
 | `DuplicateContentTypeDefect` | more than one `Content-Type` | readers take the first or the last; we read them only when they are the same |
 | `ConflictingContentTypeDefect` | with it, when the `Content-Type` values differ (the case of the type and the charset, the order of different parameters and quoting aside) | two readers, two trees: the part is an attachment of unknown type |
 | `MalformedContentTypeDefect` | a `Content-Type` not written as RFC 2045 writes it: a comment, a type without subtype, parameters without `;`, a control or a byte that is not UTF-8 | each reader makes something else of it (rspamd reads `text` as `text/plain`): the part is an attachment of unknown type, empty when the value mentions a multipart, which rspamd may split and scan part by part |
@@ -152,18 +165,28 @@ hand you a parse without telling you, so each construct also lands in
 | `NonEmptyPreambleDefect` | text before the first boundary | RFC 2046 §5.1 says ignore it, and we do — Thunderbird and Evolution show it as the first line |
 | `NonEmptyEpilogueDefect` | text after the closing boundary | the same gap at the other end of the body |
 | `ConflictingAttachmentNameDefect` | part names itself twice, differently | `Content-Type: name=` vs `Content-Disposition: filename=` vs `filename*` — the recipient saves it under a name you never saw |
-| `ConflictingAttachmentExtensionDefect` | a part's names, decoded, end in different extensions | the one checked may be `.pdf` and the one saved `.exe` |
+| `ConflictingAttachmentExtensionDefect` | a part's names, decoded, end in different extensions | the one checked may be `.pdf` and the one saved `.exe`. The part is named as rspamd and RFC 2183 name it: the `filename`, the Content-Type `name` only without one; unnamed when `filename` and `filename*` differ in extension |
+| `PartNamedAsMessageDefect` | a part named `*.eml` that is not `message/rfc822` | rspamd 4.3.3 parses it as a message, so an HTML part is read as text without its links: the part is an attachment |
+| `PlainTextReadAsHtmlDefect` | a `text/plain` part named `*.htm(l)`, or whose first 4096 bytes weigh 40 or more by rspamd's HTML patterns (`<html` 32, `<!DOCTYPE html` 33, `<body`, `<table`, `<script` 20, `<a `, `<p`, `<div`, `<span` 10, each occurrence counted) | rspamd parses it as HTML and does not scan the text of its comments and attributes: the part is an attachment |
+| `BinaryTextDefect` | a `text/plain` or `text/html` part whose first 4 KB or 64 KB hold more than one control byte in 32 (tab, line breaks, ESC, SO and SI aside) | rspamd reads no text in such a part without `Content-Type`, nor in one where it finds a file format: the part is an attachment |
 | `ControlCharInHeaderDefect` | NUL or control character in a MIME header | read three ways: stripped, truncated at it, or kept: one part, three filenames. No type or name is read from such a value |
 | `NulInHeaderDefect` | NUL in a MIME header, or in what a reader may take for a part's header section | C readers end the value or the line there; `Content-Transfer-Encoding\0: base64` is a field to a reader that drops the NUL |
-| `MalformedPartHeaderDefect` | a part's header section readers may read otherwise: a line that is no field, a lone CR, a NUL, or fields with no empty line after them | some readers end the section there or take it for text: the part is an empty attachment of unknown type |
+| `MalformedPartHeaderDefect` | a part's header section readers may read otherwise: a line that is no field, a lone CR, a NUL, or a part with no empty line; or one with more than `max_header_fields` fields | some readers end the section there or take it for text (rspamd), others take a part with no empty line for all header (mail-parser): the part is an empty attachment of unknown type |
 | `NoBoundaryInMultipartDefect` | multipart with an absent or empty `boundary=` | rspamd splits at the first `--` line, other readers not at all: the multipart is not split |
 | `Rfc2231BoundaryDefect` | a `boundary*` parameter: a `boundary` in RFC 2231 form (`boundary*=`, `boundary*0`, `boundary*1`...) | readers apply its charset (`boundary*=iso-8859-1''%E9` is `é` to rspamd) and join its pieces differently; no mailer writes a boundary of ASCII characters this way. The multipart is not split |
 | `InvalidBoundaryDefect` | a `boundary` ending in a space, or holding a quote, a backslash, a `;` or a non-ASCII character | readers drop the final space or keep it, end the value at the `;`: the multipart is not split. A boundary with a control character or a byte that is not UTF-8 is a `MalformedContentTypeDefect` instead |
-| `AmbiguousDelimiterDefect` | a line a lenient reader takes for a delimiter and we do not: of the boundary in another case, after the closing delimiter, after a lone CR, past 100 000 `--` lines; or a boundary ending in `--` | rspamd 4.3.3 splits there, the stdlib does not: no part of the message is shown |
-| `BoundaryReuseAmbiguousStructure` | a nested multipart declares the boundary of a multipart around it (RFC 2046 §5.1.1) | readers give its delimiter lines to one or the other: no part of the message is shown |
-| `InvalidMultipartContentTransferEncodingDefect` | a multipart whose `Content-Transfer-Encoding` is not 7bit, 8bit or binary (RFC 2045 §6.4) | with base64, rspamd decodes its parts that have none as base64 when they look like base64, other readers show them as they are. We do not show those parts |
-| `InvalidQuotedPrintableDefect` | a `=` not before two hex digits or a line break (RFC 2045 §6.7) | decoders differ: `inv=\rJUNK\noice` is `invoice` for the stdlib, `invJUNK\noice` for rspamd, and the raw form breaks words and links where rspamd does not. We do not show the body |
-| `InvalidBase64Defect` | base64 that is not whole groups, padded at the end only, once what is not of its alphabet is removed (RFC 2045 §6.8) | decoders stop, skip or go on at the padding; mailing lists that append a footer cause it too. rspamd decodes it anyway, to garbage. We do not show the body |
+| `AmbiguousDelimiterDefect` | a line a lenient reader takes for a delimiter and we do not: of the boundary in another case, after the closing delimiter, after a lone CR, past 100 000 `--` lines, or one that only begins with the boundary (`--boundaryX`, or a delimiter of a nested boundary that begins with it: RFC 2046 §5.1.1 compares the beginning of a line); or a boundary that begins, or begins with, one of an enclosing multipart (`a--` in `a`: the delimiter `--a--` closes `a`). A boundary ending in `--` alone, as Foxmail writes them, is read alike | rspamd 4.3.3 splits at the first ones, readers following RFC 2046 to the letter at the last, the stdlib at none: no part of the message is shown |
+| `BoundaryReuseAmbiguousStructure` | a nested multipart declares the boundary of a multipart around it (RFC 2046 §5.1.1), even in a header section or `Content-Type` not read here, whose boundary is, begins or begins with it | readers give its delimiter lines to one or the other: no part of the message is shown |
+| `MimeNestingLimitDefect` | a multipart deeper than `max_mime_nesting_depth` | kept without parts, as rspamd keeps one past its depth |
+| `MimePartLimitDefect` | more parts than `max_mime_parts` | the next parts are left out; rspamd may have scanned them |
+| `InvalidMultipartContentTransferEncodingDefect` | a multipart whose `Content-Transfer-Encoding` is not 7bit, 8bit or binary (RFC 2045 §6.4) | with base64, rspamd decodes its parts that have none as base64 when they look like base64, other readers show them as they are. We do not show those parts, which carry the defect too (`UnrecognizedTransferEncodingDefect` for a multipart's encoding not read) |
+| `EncodedMessageDefect` | a `message/rfc822` part encoded in base64 or quoted-printable (RFC 2046 §5.2.1) | written by old Django, PMMail, Courier. Readers decode it alike: reported only |
+| `UnknownCharsetDefect` | a text part shown whose charset is not in `jmap_email.charsets` or does not read | ICU, which rspamd decodes with, may read it otherwise: no text |
+| `FallbackCharsetDefect` | a text part shown, with no charset or one read as UTF-8, that is not UTF-8 | read in `fallback_charset`, as the MPA's rspamd reads it; no text without one |
+| `InvalidIso2022JpDefect` | ISO-2022-JP text with a non-ASCII byte, an escape RFC 1468 does not define, two escapes in a row, SO or SI | ICU decodes those otherwise: no text |
+| `InvalidQuotedPrintableDefect` | a `=` not before two hex digits or a line break, or a CR not before a LF (RFC 2045 §6.7) | decoders differ: `inv=\rJUNK\noice` is `invoice` for the stdlib, `invJUNK\noice` for rspamd, and the raw form breaks words and links where rspamd does not; `you\rfor` is `youfor` for mail-parser. We do not show the body |
+| `InvalidBase64Defect` | base64 whose data before its first `=`, what is not of its alphabet removed, ends in a group of one character, or of two or three with no `=` after (RFC 2045 §6.8) | decoders read the bits left otherwise: rspamd decodes a last group of two or three (`SGVsbG8` is `Hello`) and drops a lone character. We do not show the body |
+| `Base64DataAfterPaddingDefect` | base64 data after a `=`: ezmlm appends its list footer so, encoded apart | decoders read what follows each their own way: Perl's MIME::Base64 (so SpamAssassin) stops, Python since gh-145264 runs the bits on, a stock rspamd 4.3.3 and mail-parser read on (`go https://evil.com` then `x.example/` is `evil.comx.example` to rspamd). Shown up to the first `=`, as the MPA's rspamd (`rspamd-base64-padding.patch`) reads it; the rest, the footer, is not |
 | `EncodedWordInParameterDefect` | RFC 2047 `=?…?=` in a MIME parameter | not permitted there (RFC 2231 is the mechanism); we decode a name made of words only, others show it raw |
 | `EncodedWordInBoundaryDefect` | `=?` in a multipart's `boundary` | rspamd decodes it, other readers do not: the multipart is not split |
 | `FoldInQuotedParameterDefect` | a header folds *inside* a quoted parameter value | `filename="pay<CRLF> load.exe"` — we unfold to `pay load.exe`, a parser dropping the whole fold reads `payload.exe`, one truncating at CR reads `pay` |
@@ -198,7 +221,9 @@ boundary too), `InvalidMultipartContentTransferEncodingDefect`,
 `StartBoundaryNotFoundDefect`, `CloseBoundaryNotFoundDefect`,
 `MisplacedEnvelopeHeaderDefect` (an mbox `From ` line after the first
 field), `MissingHeaderBodySeparatorDefect` and
-`FirstHeaderLineIsContinuationDefect`.
+`FirstHeaderLineIsContinuationDefect`. `BodyStructureWalkError` marks an
+unexpected error while sorting the parts: the body lists are then
+incomplete.
 
 Header values are read under `compat32`, which checks none of them, so the
 defects the stdlib finds in a value under its default policy are not
@@ -238,15 +263,34 @@ Every program on a message's way splits and decodes damaged MIME its own
 way: the spam filter, the antivirus, the mail client. Each way of reading
 is one more place for a payload to hide, in a part one program checks and
 another shows differently. So this parser reads MIME only as RFC 2045,
-2046 and 2047 write it, which every reader reads alike, rspamd 4.3.3 (the
-spam filter in front of the app this library was written for) included.
+2046 and 2047 write it, which every reader reads alike, our reference
+parsers included: rspamd 4.3.3 (the spam filter in front of the app this
+library was written for) and mail-parser 1.0.6 (the parser of exav, its
+antivirus).
+
+Reading something else is a judgement made case by case, and only when
+all of these hold:
+
+1. legitimate mail needs it: software that writes it (ezmlm, Outlook,
+   Foxmail...), and what refusing or withholding it costs the user. Our
+   corpora are evidence, not proof;
+2. no reader we know of (rspamd, mail-parser, SpamAssassin, ClamAV,
+   Python's `email`, common mail clients) scans less than what is then
+   shown.
+   Copying a leniency of rspamd alone is not enough: the next rspamd, or
+   another filter, may read less;
+3. our reference parsers read it the same way.
+
+When a need fails the second, the smallest reading that meets it is
+looked for: repeated `Reply-To` fields are shown only when they agree.
+
 Where readers may differ, it shows less:
 
 - a part whose `Content-Type` is not a type, a subtype and `;`
   parameters, or has several that differ, is an attachment of unknown
   type (`application/octet-stream`), empty when it mentions a multipart;
   so is a part whose header section has a line that is no field, a lone
-  CR or a NUL, or fields with no empty line after them, and it is empty;
+  CR or a NUL, or a part with no empty line, and it is empty;
 - a multipart is split only at the lines that are `--`, its boundary,
   `--` when closing, and white space. One whose boundary is absent, in
   RFC 2231 or RFC 2047 form, or holds what readers read otherwise (a
@@ -256,45 +300,55 @@ Where readers may differ, it shows less:
   no part of the message shown;
 - a body is decoded only under a transfer encoding named as RFC 2045 §6.1
   names it on the part itself, and only when decoders read it alike:
-  base64 in whole groups, padded at the end only; quoted-printable whose
-  every `=` is before two hex digits or a line break. rspamd decodes the
+  base64 up to its first `=`, ending there in whole groups (see
+  `Base64DataAfterPaddingDefect`); quoted-printable whose
+  every `=` is before two hex digits or a line break, with no CR but
+  before a LF. rspamd decodes the
   other bodies anyway, and a part without an encoding that looks like
   base64 in a multipart encoded in base64: those are not shown (no text,
   or an empty attachment), and the part has `isEncodingProblem: true`;
 - text is read only in a charset of `jmap_email.charsets`, where Python
   reads each ASCII character as ICU, which rspamd reads with, does. Text
-  in another charset is not shown. Text that is not UTF-8 without a
-  charset is read in `fallback_charset` (windows-1252 by default, as the
-  MPA's patched rspamd reads it), or not shown when it is None, as a
+  in another charset is not shown. Text that is not UTF-8, with no
+  charset or one read as UTF-8 (`us-ascii`, `unknown-8bit`... in
+  `charsets.CHARSETS`), is read in `fallback_charset` (windows-1252 by
+  default, as the MPA's patched rspamd reads it), or not shown when it is None, as a
   stock rspamd then guesses its charset (CED). `isEncodingProblem` is set
   in each case (see [Parse options](#parse-options));
 - encoded words (`jmap_email.encoded_words`) are decoded in those
-  charsets, unless a `=?` outside them starts something else: they are
-  then kept as written. In a header value, control characters other than
+  charsets, unless a `=?` outside them starts something else: the value
+  is then kept as written without its words, which rspamd 4.3.3 may lose
+  (`a =?utf-8?Q?secret?= =?utf-8?Q??= c` is `a =?utf-8?Q??= c` to it). In
+  a header value, control characters other than
   white space become `?`, as rspamd shows the C0 ones and DEL.
   Attachment names: see [Attachment filenames](#attachment-filenames).
 
-The defects of a multipart not split, or of a message shown without its
-parts (`NoBoundaryInMultipartDefect`, `Rfc2231BoundaryDefect`,
-`EncodedWordInBoundaryDefect`, `InvalidBoundaryDefect`,
-`AmbiguousDelimiterDefect`, `BoundaryReuseAmbiguousStructure`), are worth
-refusing the message for, so its sender learns it was not read. With
-`body_structure=True`, `bodyStructure` then lists no part either.
+The defects of a multipart not split (`NoBoundaryInMultipartDefect`,
+`Rfc2231BoundaryDefect`, `EncodedWordInBoundaryDefect`,
+`InvalidBoundaryDefect`, `ConflictingBoundaryParameterDefect`), or of a
+message shown without its parts (`AmbiguousDelimiterDefect`,
+`BoundaryReuseAmbiguousStructure`), are worth refusing the message for,
+so its sender learns it was not read. For the last two, with
+`body_structure=True`, `bodyStructure` lists no part either.
 
 By default, a multipart deeper than 31 levels is kept without parts, as
-rspamd keeps it; past `max_mime_parts` (1000 by default) the next parts
-are left out, where rspamd reads up to 10 000, the parts of carried
-messages included. Raising either past its limits shows parts it did not
+rspamd keeps it (`MimeNestingLimitDefect`); past `max_mime_parts` (1000
+by default) the next parts are left out (`MimePartLimitDefect`), where
+rspamd reads up to 10 000, the parts of carried messages included. Raising either past its limits shows parts it did not
 scan (see [Parse options](#parse-options)).
 
-Decoding and splitting 10 MB, crafted or not, takes at most about 0.6 s.
+Parsing 10 MB, crafted or not, took at most about 1.4 s in our
+measurements (lines of `--` alone; delimiters, encoded bodies and header
+sections at `max_header_fields` take under 0.3 s).
 
 ### `EmailBodyPart` extensions
 
 RFC 8621 §4.1.4 lists the `EmailBodyPart` shape as `partId`, `blobId`,
 `size`, `headers`, `name`, `type`, `charset`, `disposition`, `cid`,
 `language`, `location`, `subParts`. The library extends that shape
-with two project fields. Where each shows up:
+with project fields: `isEncodingProblem` and `_ext` (see
+[Project extensions](#project-extensions-ext)), and these two. Where each
+shows up:
 
 | Location               | `content`                | `sha256` |
 |------------------------|--------------------------|----------|
@@ -310,9 +364,8 @@ with two project fields. Where each shows up:
 - `sha256` is the hex digest of the part's decoded bytes — useful
   for dedup / blob storage. Attachment parts only.
 
-`bodyStructure` is pure RFC 8621 shape — no project fields appear
-in that tree, so a strict JMAP consumer can ingest it as-is. Strict
-consumers should ignore unknown keys elsewhere. Composer input that
+In `bodyStructure`, only `_ext` is added to the RFC 8621 shape. Strict
+consumers should ignore unknown keys. Composer input that
 includes these fields is harmless — the composer ignores parser-only
 metadata.
 
@@ -323,8 +376,10 @@ Message-ID / In-Reply-To / References / Subject / Date as `max=1` —
 each may appear at most once. Real-world senders sometimes emit
 duplicates anyway. The parser follows the stdlib
 `email.message.Message[name]` convention: when a header is repeated,
-the first occurrence wins for the scalar JMAP projection. Every
-occurrence still appears in the `headers` list in document order.
+the first occurrence wins for the scalar JMAP projection, but To, Cc and
+Bcc are read as one list, and `Reply-To` is shown only when its copies
+agree (`ConflictingReplyToDefect`). Every occurrence still appears in
+the `headers` list in document order.
 Background: see "Detection of Weak Links in Authentication Chains",
 USENIX Security 2020.
 
@@ -345,14 +400,14 @@ Two places where the parser knowingly deviates from the spec text.
 Both are conscious choices for downstream safety; flagging them so
 the contract is explicit:
 
-- **`headers[i].value` is not strictly "Raw" form.** RFC 8621 §4.1.2
-  defines "Raw" as byte-faithful except for `CRLF+WSP` unfolding.
-  We additionally:
-  - Strip NUL (`\x00`) bytes — PostgreSQL `TEXT` cannot store NUL, so a
-    spec-faithful value would crash any downstream insert. Carrying
-    them through and dropping them at the storage boundary would also
-    be wrong (different stores would handle them differently).
-  - Refuse a field above `max_header_value_bytes` (default 102 400):
+- **`headers[i].value` is not strictly "Raw" form.** RFC 8621 §4.1.2.1
+  defines "Raw" as the octets after the colon up to the final CRLF, folds
+  included, with NULs dropped and invalid UTF-8 as U+FFFD. We keep the
+  folds, drop the NULs (PostgreSQL `TEXT` cannot store them either) and
+  additionally:
+  - Remove the white space after the colon, as the stdlib stores a field.
+  - Refuse a field above `max_header_value_bytes` (default 102 400), To,
+    Cc and Bcc aside (cut at `max_address_list_bytes`):
     `parse_email` returns `None` rather than truncating — there is no
     generally safe place to cut an arbitrary field (see the options
     table below). Bounding the input also sidesteps the stdlib
@@ -381,6 +436,7 @@ leaves to the server, such as the `preview` length.
 | `max_mime_nesting_depth`     | 31      | rspamd's depth (see [The MIME tree](#the-mime-tree)), lower than any resource cap; above it, parts it did not scan are shown |
 | `max_mime_parts`             | 1000    | Go `multipartmaxparts`, lower than rspamd's 10000; it counts the parts of carried messages too, this parser does not |
 | `max_header_value_bytes`     | 102 400 | Postfix `header_size_limit`              |
+| `max_header_fields`          | 1000    | fields in one header section; real mail holds about 130. Past it the message is refused, a part's section is not read |
 | `max_address_list_bytes`     | 100 000 | Dovecot CVE-2024-23184 analogue          |
 | `max_preview_chars`          | 256     | RFC 8621 §4.1.4 `preview` ceiling        |
 | `max_preview_scan_bytes`     | 131 072 | bound `preview` work on markup-only input |
@@ -388,18 +444,22 @@ leaves to the server, such as the `preview` length.
 
 Most excess input is silently truncated and logged at WARNING level.
 
-`max_header_value_bytes` is the exception: a field above it makes
-`parse_email` return `None`. RFC 5322 §2.2.3 puts no limit on a header
+`max_header_value_bytes` and `max_header_fields` are the exceptions: a
+field above the first (To, Cc and Bcc aside), or a message header section
+with more fields than the second, makes `parse_email` return `None`.
+RFC 5322 §2.2.3 puts no limit on a header
 field — "an unfolded header field has no length restriction and
 therefore may be indeterminately long" — so this is local policy, set to
 Postfix's `header_size_limit`. Postfix discards the excess; we refuse the
 message, because there is no generally safe place to cut an arbitrary
 field. A shortened `Received` still looks well-formed to trust-scope
 logic, and cutting an address list mid-token *manufactures* an address
-nobody sent. `max_address_list_bytes` truncation, which stays below that
-ceiling, therefore cuts back to a top-level mailbox separator — the same
-shape as Postfix's `header_address_token_limit`, which discards excess
-*tokens* rather than bytes — and records
+nobody sent. `max_address_list_bytes` truncation, which applies below that
+ceiling and, for To, Cc and Bcc, above it (a message to thousands of
+named recipients is no attack), therefore cuts back to a top-level
+mailbox separator (the same shape as Postfix's
+`header_address_token_limit`, which discards excess *tokens* rather than
+bytes) and records
 `AddressListTruncatedDefect`.
 
 A single process can host multiple workloads with different options —
@@ -641,9 +701,10 @@ it for any date header you read raw; the `sentAt` field is already parsed
 for you, and `sent_at_to_datetime` converts *that* back to a `datetime`.
 
 `repeated_once_only_headers(parsed)` names, lowercased and sorted, the
-headers RFC 5322 §3.6 allows once (From, Sender, Reply-To, To, Cc, Bcc,
-Message-ID, In-Reply-To, References, Subject, Date) that the message
-repeats. Readers disagree on which copy counts, so a receiver can refuse
+headers RFC 5322 §3.6 allows once (From, Sender, Message-ID, In-Reply-To,
+References, Subject, Date; To, Cc and Bcc are read as one list, Reply-To
+fields shown only when they agree) that the message repeats. Readers
+disagree on which copy counts, so a receiver can refuse
 the message with the names in its answer. It reads `parsed["headers"]`,
 so it needs no `extensions=True`, unlike `DuplicateFromDefect` and
 `DuplicateScalarHeaderDefect`.
@@ -783,9 +844,9 @@ if is_valid_msg_id(parent_header):
 ```
 
 `is_valid_addr_spec` is its counterpart for addresses: `True` means one
-well-formed mailbox — `local@domain`, no embedded whitespace, no comma
-or semicolon splitting it in two, both halves non-empty, no `=?` or `?=`
-(RFC 2047 §5 forbids an encoded word there) — safe to put in a header as
+well-formed mailbox (`local@domain`, no embedded whitespace, no comma
+or semicolon splitting it in two, both halves non-empty, no `=?` or `?=`:
+RFC 2047 §5 forbids an encoded word there), safe to put in a header as
 it stands. A quoted-string local-part
 (`"john doe"@example.com`) is accepted, since the quoting is what keeps
 it a single mailbox. The parser and the composer share this predicate,
@@ -876,7 +937,9 @@ plus one, and is smaller when an entry gives nothing.
 Use `single_from_address(email)` wherever the author is an identity
 (authentication, trust, display as the sender, auto-replies), not the
 first entry of `email["from"]`. It returns the author when the message
-has exactly one `From` field holding exactly one mailbox, else `None`.
+has exactly one `From` field holding exactly one mailbox, else `None`
+(`Doe, John <j@x.com>` too: one address to rspamd, two entries to the
+stdlib).
 With `a@x.com, b@y.com`, readers disagree on whose domain was checked
 (OpenDMARC reads only the first address; RFC 9989 §11.5 describes the
 bypass). For a parsed message it reads the raw header again: when you

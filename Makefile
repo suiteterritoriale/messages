@@ -457,6 +457,11 @@ rspamd-diff-jmap-email: ## compare jmap-email with rspamd 4.3.3 on the .eml file
 	@src/jmap-email/tools/rspamd-diff/run.sh "$(MSGDIR)"
 .PHONY: rspamd-diff-jmap-email
 
+mailparser-diff-jmap-email: ## compare jmap-email with mail-parser 1.0.6 on the .eml files of MSGDIR (PYTHON: one with jmap-email installed)
+	@test -n "$(MSGDIR)" || { echo "usage: make mailparser-diff-jmap-email MSGDIR=dir"; exit 1; }
+	@src/jmap-email/tools/mailparser-diff/run.sh "$(MSGDIR)"
+.PHONY: mailparser-diff-jmap-email
+
 release-jmap-email: ## publish jmap-email to PyPI (interactive: TestPyPI → smoke install → PyPI)
 	@bin/release-jmap-email.sh
 .PHONY: release-jmap-email

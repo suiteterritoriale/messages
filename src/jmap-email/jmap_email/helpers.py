@@ -22,7 +22,7 @@ from typing import Any
 
 from .addresses import STRIPPED_HEADER_CHARS, is_valid_addr_spec
 from .options import DEFAULT_PARSE_OPTIONS, ParseOptions
-from .parser import _RFC5322_SINGLETON_HEADERS, parse_address
+from .parser import _SHOWN_ONCE_HEADERS, parse_address
 from .types import EmailAddress
 
 __all__ = [
@@ -97,7 +97,8 @@ def single_from_address(
     authors, and readers disagree on which one counts (OpenDMARC checks
     only the first; RFC 9989 §11.5 describes the bypass). A From field
     with an entry that is not a mailbox, or a second From field, is
-    refused for the same reason.
+    refused for the same reason: ``Doe, John <j@x.com>`` is one address to
+    rspamd and two entries to the stdlib.
 
     For a parsed message (it has ``headers``), the raw From field is
     parsed again with :func:`jmap_email.parse_address`, which accepts
@@ -270,14 +271,16 @@ def find_headers(parsed_email: dict[str, Any], name: str) -> list[str]:
     ]
 
 
-# RFC 5322 §3.6: the fields a message may carry at most once. Gmail refuses
-# a message that repeats any of them.
-_ONCE_ONLY_HEADERS = _RFC5322_SINGLETON_HEADERS | {"from"}
+# RFC 5322 §3.6: the fields a message may carry at most once, but those read
+# as one when repeated. Gmail refuses a message that repeats any of them.
+_ONCE_ONLY_HEADERS = _SHOWN_ONCE_HEADERS | {"from"}
 
 
 def repeated_once_only_headers(parsed_email: dict[str, Any]) -> list[str]:
     """Return, lowercased and sorted, the names of the top-level headers
-    that RFC 5322 §3.6 allows once and that occur more than once.
+    that RFC 5322 §3.6 allows once and that occur more than once: those of
+    ``DuplicateFromDefect`` and ``DuplicateScalarHeaderDefect``. To, Cc and
+    Bcc are read as one list, Reply-To fields shown only when they agree.
 
     Readers disagree on which occurrence counts: a filter can check one
     ``From`` while the reader is shown the other (RFC 6376 §8.15)."""

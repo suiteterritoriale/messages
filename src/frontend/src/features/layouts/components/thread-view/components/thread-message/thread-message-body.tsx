@@ -15,7 +15,7 @@ import { getNativeServerUrl, toNativeMediaUrl } from "@/features/native/media-ur
 import { EXTERNAL_IMAGES_CONSENT_KEY } from "@/features/config/constants";
 import { handle } from "@/features/utils/errors";
 import { isWithheld, renderBodyParts } from "./renderers";
-import { linkifyHtml } from "./renderers/linkify";
+import { htmlSourceText, linkifyHtml } from "./renderers/linkify";
 import {
     findAnchorTarget,
     findFollowedLink,
@@ -186,8 +186,15 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
         }
         // Otherwise, mixed content (plain text + images, etc.) - use rendered content directly
 
-        // Turn bare URLs (text not already wrapped in a link) into anchors
-        return linkifyHtml(htmlContent);
+        // Turn bare URLs (text not already wrapped in a link) into anchors,
+        // only those the sources show whole: not across a tag the browser
+        // dropped.
+        const sources = hasHtmlPart
+            ? bodyParts
+                .filter(part => part.type === "text/html" || part.type === "text/plain")
+                .map(part => part.type === "text/html" ? htmlSourceText(part.content) : part.content)
+            : undefined;
+        return linkifyHtml(htmlContent, sources);
     }, [bodyParts, cidToBlobUrlMap, externalImageOptions, t]);
 
     const wrappedHtml = useMemo(() => {

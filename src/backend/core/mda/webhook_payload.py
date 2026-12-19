@@ -28,9 +28,9 @@ def _utcdate(value: Any) -> Optional[str]:
 def _strip_body_part(part: Dict[str, Any]) -> Dict[str, Any]:
     """A JMAP ``EmailBodyPart`` without our parser's project extensions.
 
-    ``content`` (raw bytes on attachment parts), ``sha256`` and
-    ``isEncodingProblem`` are parser extensions, NOT RFC 8621 (a text
-    part's flag is in ``bodyValues``). Attachment bytes in particular are
+    ``content`` (raw bytes on attachment parts), ``sha256``,
+    ``isEncodingProblem`` and ``_ext`` are parser extensions, NOT RFC
+    8621 (a text part's flag is in ``bodyValues``). Attachment bytes in particular are
     never embedded in the JSON body — JMAP keeps them behind a
     ``blobId`` (which we don't have at webhook-fire time), and raw bytes
     aren't JSON-serialisable anyway. Receivers that need the bytes use
@@ -39,7 +39,7 @@ def _strip_body_part(part: Dict[str, Any]) -> Dict[str, Any]:
     return {
         k: v
         for k, v in part.items()
-        if k not in ("content", "sha256", "isEncodingProblem")
+        if k not in ("content", "sha256", "isEncodingProblem", "_ext")
     }
 
 
@@ -55,8 +55,8 @@ def build_jmap_email(
     ``parse_email`` already returns a strict JMAP Email object
     (RFC 8621 §4.1), so this is mostly a copy. We stamp ``receivedAt``
     (the moment the webhook fires) and strip the parser's project
-    extensions (``_ext`` and per-part ``content`` / ``sha256``) so the
-    body is strict JMAP.
+    extensions (``_ext`` and per-part ``content``, ``sha256``,
+    ``isEncodingProblem``, ``_ext``) so the body is strict JMAP.
 
     Storage-time fields are populated only when the persisted ``Message``
     exists — i.e. the non-blocking ``message.delivered`` path, which fires

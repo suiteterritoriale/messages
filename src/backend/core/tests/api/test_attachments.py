@@ -179,6 +179,61 @@ class TestBlobAPI:
         # Should be denied
         assert response.status_code == status.HTTP_403_FORBIDDEN
 
+    @pytest.mark.parametrize(
+        ("headers", "content_type", "disposition"),
+        [
+            (
+                b'Content-Type: application/pdf; name="invoice.pdf"\r\n',
+                "application/pdf",
+                'attachment; filename="invoice.pdf"',
+            ),
+            # Firefox would save it as invoice.js.
+            (
+                b'Content-Type: text/javascript; name="invoice"\r\n',
+                "application/octet-stream",
+                'attachment; filename="invoice"',
+            ),
+            (
+                b'Content-Type: application/hta; name=".invoice"\r\n',
+                "application/octet-stream",
+                'attachment; filename="invoice"',
+            ),
+            # Named from its type, by a fixed table.
+            (
+                b"Content-Type: application/pdf\r\n",
+                "application/pdf",
+                'attachment; filename="unnamed.pdf"',
+            ),
+        ],
+    )
+    def test_a_name_without_extension_downloads_untyped(
+        self, api_client, user_mailbox, headers, content_type, disposition
+    ):
+        client, _ = api_client
+        raw = (
+            b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+            b"--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n"
+            b"--b\r\n" + headers + b"Content-Disposition: attachment\r\n\r\n"
+            b"x\r\n--b--\r\n"
+        )
+        thread = factories.ThreadFactory()
+        factories.ThreadAccessFactory(thread=thread, mailbox=user_mailbox)
+        message = factories.MessageFactory(
+            thread=thread,
+            blob=factories.BlobFactory(
+                mailbox=user_mailbox, content=raw, content_type="message/rfc822"
+            ),
+            has_attachments=True,
+        )
+
+        url = reverse("blob-download", kwargs={"pk": f"msg_{message.id}_0"})
+        response = client.get(url)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response["Content-Type"] == content_type
+        assert response["Content-Disposition"] == disposition
+
     def test_download_malformed_blob_id_returns_400(self, api_client):
         """Non-UUID, non-``msg_`` pk must surface as 400, not 500."""
         client, _ = api_client

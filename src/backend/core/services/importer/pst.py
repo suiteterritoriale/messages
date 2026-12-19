@@ -62,21 +62,21 @@ PR_IPM_SENTMAIL_ENTRYID = 0x35E4
 PR_IPM_WASTEBASKET_ENTRYID = 0x35E3
 PR_IPM_OUTBOX_ENTRYID = 0x35E2
 
-# MAPI property tags — sender: who sent the message (MS-OXCMAIL Sender).
+# MAPI property tags, sender: who sent the message (MS-OXCMAIL Sender).
 PR_SENDER_ENTRYID = 0x0C19
 PR_SENDER_NAME = 0x0C1A
 PR_SENDER_EMAIL_ADDRESS = 0x0C1F
 PR_SENDER_SMTP_ADDRESS = 0x5D01
 PR_SENDER_ADDRTYPE = 0x0C1E
 
-# MAPI property tags — sent-representing: on whose behalf (MS-OXCMAIL From).
+# MAPI property tags, sent-representing: on whose behalf (MS-OXCMAIL From).
 PR_SENT_REPRESENTING_ENTRYID = 0x0041
 PR_SENT_REPRESENTING_NAME = 0x0042
 PR_SENT_REPRESENTING_ADDRTYPE = 0x0064
 PR_SENT_REPRESENTING_EMAIL_ADDRESS = 0x0065
 PR_SENT_REPRESENTING_SMTP_ADDRESS = 0x5D02
 
-# MAPI property tags — the mailbox that received the message. Read only to
+# MAPI property tags: the mailbox that received the message. Read only to
 # pair X.500 DNs with SMTP addresses.
 PR_RECEIVED_BY_EMAIL_ADDRESS = 0x0076
 PR_RECEIVED_BY_SMTP_ADDRESS = 0x5D07
@@ -642,8 +642,8 @@ def _detect_folder_type_by_name(folder_name: str) -> str:
 _SENT_TIME_ATTRS = ("delivery_time", "client_submit_time")
 # The record's own times, a last resort for a ``Date``: they may only date the
 # copy into the archive, but still beat having no date at all. Kept out of the
-# plan ordering — a resumed import restarts at a positional cursor, so an
-# order changed between versions needs a new ``PST_PLAN_VERSION`` — and a
+# plan ordering (a resumed import restarts at a positional cursor, so an
+# order changed between versions needs a new ``PST_PLAN_VERSION``), and a
 # message lacking a sent time
 # (mostly a draft) is best imported last anyway: its parents already exist.
 _RECORD_TIME_ATTRS = ("creation_time", "modification_time")
@@ -1514,8 +1514,8 @@ def reconstruct_eml(
 
     # Bound peak memory: never materialize an attachment (or the running total
     # of them) beyond the per-message size limit. A crafted PST could otherwise
-    # hold a multi-GB attachment that OOMs the worker before ``deliver`` — which
-    # would reject the oversized message anyway — ever gets to check the size.
+    # hold a multi-GB attachment that OOMs the worker before ``deliver`` (which
+    # would reject the oversized message anyway) ever gets to check the size.
     attachment_budget = settings.MAX_INCOMING_EMAIL_SIZE
 
     # A body stored only as RTF is kept as an attachment: the app shows no RTF.

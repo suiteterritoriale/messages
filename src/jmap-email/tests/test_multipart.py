@@ -313,13 +313,15 @@ class TestSplitEdgeCases:
                 "a",
                 ([b"x"], b"", b"--b\r\n", True, True, False),
             ),
-            # A boundary ending in "--".
+            # A boundary ending in "--", as Foxmail writes them: read alike
+            # alone. In a multipart of the boundary without them, the
+            # parser flags it (``_fill``).
             (
                 b"--a--\r\ny\r\n--a--\r\nz",
                 "a--",
-                ([b"y", b"z"], b"", b"", True, False, True),
+                ([b"y", b"z"], b"", b"", True, False, False),
             ),
-            (b"--a----\r\ny", "a--", ([], b"", b"y", True, True, True)),
+            (b"--a----\r\ny", "a--", ([], b"", b"y", True, True, False)),
         ],
     )
     def test_split(self, body, boundary, expected):
@@ -395,17 +397,62 @@ class TestSplit:
     def test_ambiguous(self, body):
         assert _split(body).ambiguous
 
-    def test_a_boundary_ending_in_dashes_is_ambiguous(self):
-        assert _split(b"--b--\r\none\r\n--b----\r\n", "b--").ambiguous
+    def test_a_boundary_ending_in_dashes_alone_is_no_ambiguity(self):
+        """rspamd 4.3.3 splits it as we do (checked with rspamadm)."""
+        assert not _split(b"--b--\r\none\r\n--b----\r\n", "b--").ambiguous
 
     def test_text_after_the_boundary_is_no_delimiter(self):
         """rspamd takes the whole line, but trailing white space, as the
         boundary, so it does not split there either."""
         body = b"--b\r\none\r\n--b x\r\ntwo\r\n--b--\r\n"
         assert _parts(body) == [b"one\r\n--b x\r\ntwo"]
-        assert not _split(body).ambiguous
-        found = _split(b"--b\r\none\r\n--b--x\r\n")
-        assert (found.closed, found.ambiguous) == (False, False)
+        assert not _split(b"--b--x\r\n").closed
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"--b\r\none\r\n--b x\r\ntwo\r\n--b--\r\n",
+            b"--b\r\none\r\n--bx\r\ntwo\r\n--b--\r\n",
+            b"--b\r\none\r\n--BX\r\ntwo\r\n--b--\r\n",
+            b"--b\r\none\r\n--b--x\r\n",
+            b"--b\r\none\r\n--b----\r\n",
+            # In the preamble and the epilogue as well.
+            b"--bx\r\n--b\r\none\r\n--b--\r\n",
+            b"--b\r\none\r\n--b--\r\n--bx\r\n",
+            # A nested boundary that begins with this one.
+            b"--b\r\nContent-Type: multipart/mixed; boundary=b0\r\n\r\n"
+            b"--b0\r\none\r\n--b0--\r\n--b--\r\n",
+        ],
+    )
+    def test_a_line_that_begins_with_the_boundary_is_ambiguous(self, body):
+        """RFC 2046 §5.1.1 compares only the beginning of a line."""
+        assert _split(body).ambiguous
+
+    @pytest.mark.parametrize(
+        ("body", "boundary"),
+        [
+            (b"--b \t\r\none\r\n--b--  \r\n", "b"),
+            (b"--b\r\none\r\n--a\r\n-- b\r\n---b\r\n--\r\n--b--\r\n", "b"),
+            # A nested boundary this one begins with.
+            (
+                b"--b0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n"
+                b"--b\r\none\r\n--b--\r\n--b0--\r\n",
+                "b0",
+            ),
+        ],
+    )
+    def test_other_lines_are_not_ambiguous(self, body, boundary):
+        found = _split(body, boundary)
+        assert found.found and not found.ambiguous
+
+    def test_only_lines_of_the_multipart_count(self):
+        body = b"--a\r\n--b\r\none\r\n--b--\r\n--a\r\n--bx\r\n--a--\r\n"
+        lines = multipart.Lines(body)
+        outer = multipart.split(lines, 0, len(body), "a")
+        start, end = outer.parts[0]
+        assert not multipart.split(lines, start, end, "b").ambiguous
+        start, end = outer.parts[1]
+        assert multipart.split(lines, start, end, "b").ambiguous
 
     def test_past_max_delimiters(self, monkeypatch):
         monkeypatch.setattr(multipart, "MAX_DELIMITERS", 2)
@@ -466,7 +513,7 @@ class TestPartSection:
 
     @pytest.mark.parametrize(
         ("part", "body"),
-        [(b"\r\nbody", b"body"), (b"\nbody", b"body"), (b"just text", b"just text")],
+        [(b"\r\nbody", b"body"), (b"\nbody", b"body"), (b"", b"")],
     )
     def test_no_header_section(self, part, body):
         section = self._section(part)
@@ -483,6 +530,11 @@ class TestPartSection:
             # readers, text to others.
             b"Content-Type: text/html",
             b"text\rContent-Type: text/html",
+            # Text with no empty line: all header to mail-parser, a body to
+            # rspamd.
+            b"just text",
+            b"line1\r\nline2",
+            b"no header\x00",
             b" folded first\r\n\r\nbody",
             b"X-A: b\r\nnot a field\r\n\r\nbody",
             b"X-A: b\rX-B: c\r\n\r\nbody",
@@ -570,19 +622,53 @@ class TestPartSection:
         assert not multipart.part_section(b"A: b\n\nbody", 0, 5).alike
 
     @pytest.mark.parametrize(
-        ("part", "nul"),
+        ("part", "nul", "alike"),
         [
-            (b"X-A: b\x00\r\n\r\nbody", True),
-            (b"X-A: b\r\n\r\nbo\x00dy", False),
-            (b"X-A: b\x00", True),
-            (b"text\x00", False),
-            (b"\r\nX-A: b\x00", False),
+            (b"X-A: b\x00\r\n\r\nbody", True, False),
+            (b"X-A: b\r\n\r\nbo\x00dy", False, True),
+            (b"X-A: b\x00", True, False),
+            # Not read, but no field to a reader that reads it as a body.
+            (b"text\x00", False, False),
+            (b"text\rX-A: b\x00", True, False),
+            (b"\r\nX-A: b\x00", False, True),
         ],
     )
-    def test_nul(self, part, nul):
+    def test_nul(self, part, nul, alike):
         section = self._section(part)
-        assert section.nul is nul
-        assert section.alike is not nul
+        assert (section.nul, section.alike) == (nul, alike)
+
+
+class TestNamesBoundaryOf:
+    @pytest.mark.parametrize(
+        ("part", "boundaries", "expected"),
+        [
+            (b"Content-Type: multipart/mixed; boundary=a", (b"x", b"a"), True),
+            (b'Content-Type: multipart/mixed; boundary="A B"', (b"a b",), True),
+            (b"Content-Type: multipart/mixed (c); boundary=a\r\n\r\nx", (b"a",), True),
+            # One begins the other.
+            (b"Content-Type: multipart/mixed; boundary=ab", (b"a",), True),
+            (b"Content-Type: multipart/mixed; boundary=a", (b"ab",), True),
+            (b"Content-Type: multipart/mixed; boundary=b", (b"a",), False),
+            (b'Content-Type: multipart/mixed; boundary=""', (b"a",), False),
+            (b"Content-Type: text/plain; boundary=a", (b"a",), False),
+            # In its body: a multipart in it.
+            (
+                b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n"
+                b"Content-Type: multipart/mixed; boundary=a",
+                (b"a",),
+                True,
+            ),
+            # Only its body names a multipart: it is not split.
+            (
+                b"Content-Type: text/plain\r\n\r\n"
+                b"Content-Type: multipart/mixed; boundary=a",
+                (b"a",),
+                False,
+            ),
+        ],
+    )
+    def test_names_boundary_of(self, part, boundaries, expected):
+        assert multipart.names_boundary_of(part, 0, len(part), boundaries) is expected
 
 
 class TestTransferEncoding:
@@ -647,32 +733,81 @@ class TestDecodeBase64:
         expected = base64.b64decode(data.translate(None, b" \t\r\n!"))
         assert multipart.decode_base64(data) == expected
 
-    @pytest.mark.parametrize(
-        "data",
-        [
-            b"aGk",
-            b"aGk=aGk=",
-            b"aGk==",
-            b"a",
-            b"aG=k",
-            b"====",
-            b"aGk=\nhello",
-            b"aGk=\r\nbG8=\r\n",
-            b"a-b",
-            b"Q",
-            b"QQ=",
-            b"QQ=\n",
-            b"QQ=x",
-            b"QQ==QQ==",
-            b"QQ=\x80\x80x",
-            b"Q!Q",
-            b"QQ!=x",
-            b"QQQ!=Q",
-            b"Q\xff\xfeQ",
-            b"=QQ",
-            b"QUJD" * 50 + b"\r\n" + b"QQ=xQUJD" * 3 + b"QUJ",
-        ],
-    )
+    # Data after a "=": decoded up to it, the rest dropped.
+    UP_TO_THE_PADDING = [
+        (b"aGk=\nhello", b"hi"),
+        (b"QQ==QQ==", b"A"),
+        (b"QQQ!=Q", b"A\x04"),
+        (b"=YWJj", b""),
+        (b"=QQ", b""),
+        (b"abc=a", b"i\xb7"),
+        (b"ab==cd", b"i"),
+        (b"ab=ab==", b"i"),
+        (b"ab==a", b"i"),
+        (b"aG=k", b"h"),
+        (b"QQ=x", b"A"),
+        (b"QQ=\x80\x80x", b"A"),
+        (b"QQ!=x", b"A"),
+        (b"YQ=YWJjZA==", b"a"),
+        (b"aGk=aGk=", b"hi"),
+        (b"aGk=\r\nbG8=\r\n", b"hi"),
+        (b"YWJj\nZw==\naGk=\n", b"abcg"),
+        (b"QQ==!!x", b"A"),
+        (b"YWI=Y2Q=", b"ab"),
+        (b"YWI=dGVzdA==", b"ab"),
+        (b"YQ=ZYWJj", b"a"),
+        (b"YQ=\nZYWJj", b"a"),
+        (b"YQ==YWJj", b"a"),
+        (b"YQ===YWJj", b"a"),
+        (b"aGV5DQo=\nQQMA\n", b"hey\r\n"),
+        # ezmlm: the footer, "\r\n----", encoded apart.
+        (b"aGVsbG8NCg==\nDQotLS0t\n", b"hello\r\n"),
+        (b"YW=I=Y2Q", b"a"),
+        (b"YQ=!YWJj", b"a"),
+        (b"YQ=\r\n=YWJj", b"a"),
+        (b"QUJD" * 50 + b"\r\n" + b"QQ=xQUJD" * 3 + b"QUJ", b"ABC" * 50 + b"A"),
+    ]
+    # Ending in a group of 1, or of 2 or 3 with no "=" after.
+    NOT_DECODED = [
+        b"aGk",
+        b"a",
+        b"a===",
+        b"YWJja===",
+        b"Y=WJj",
+        b"a-b",
+        b"Q",
+        b"Q!Q",
+        b"Q\xff\xfeQ",
+        b"YWJjZA",
+        b"YWJjZ",
+        b"YWJjZGU",
+    ]
+    PADDED = [
+        (b"aGk==", b"hi"),
+        (b"ab===", b"i"),
+        (b"====", b""),
+        (b"QQ=", b"A"),
+        (b"QQ=\n", b"A"),
+        (b"YWJjZA=", b"abcd"),
+        (b"YWJjZA==", b"abcd"),
+        (b"YWJjZGU=", b"abcde"),
+    ]
+
+    @pytest.mark.parametrize(("data", "decoded"), UP_TO_THE_PADDING)
+    def test_data_after_a_padding_is_dropped(self, data, decoded):
+        assert multipart.decode_base64(data) == decoded
+        assert multipart.base64_after_padding(data)
+
+    @pytest.mark.parametrize(("data", "decoded"), PADDED)
+    def test_padded_at_the_end(self, data, decoded):
+        assert multipart.decode_base64(data) == decoded
+        assert not multipart.base64_after_padding(data)
+
+    @pytest.mark.parametrize("data", [b"aGk=", b"QQ==\n", b"YWJj", b"QQ=\n"])
+    def test_nothing_after_padding(self, data):
+        assert not multipart.base64_after_padding(data)
+
+    @pytest.mark.parametrize("data", NOT_DECODED)
     def test_not_decoded(self, data):
         assert multipart.decode_base64(data) is None
 
@@ -687,7 +822,10 @@ class TestLooksBase64:
             (b"Invoice\r\nPayNow\r\n", True),
             (b"  aGk=  \r\n\tbG8=\t\n\n", True),
             (b"a=b=c", True),
+            (b"aGk=\t\r\n bG8=", True),
+            (b"aGk=\r\n \r\nbG8=", True),
             (b"aGk= bG8=", False),
+            (b"aGk=\r\nbG8=\t=", False),
             (b"aGk=\r\nb-8=", False),
             (b"\xc3\xa9", False),
             (b"", False),
@@ -738,6 +876,10 @@ class TestDecodeQuotedPrintable:
             b"= \r\n",
             b"x=",
             b"x=4",
+            # A lone CR: mail-parser drops it, Python keeps it.
+            b"you\rfor",
+            b"price.\r=\r\n",
+            b"a\r",
         ],
     )
     def test_not_decoded(self, data):

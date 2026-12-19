@@ -3,13 +3,14 @@ no charset, an unknown one, or a UTF-8 or ASCII one, used instead of the one
 CED detects from its content (text parts, RFC 2231 parameters, names in
 archives). An application that shows the message can then read such text
 exactly as rspamd scanned it. The /checkv2 reply names it, as configured, in
-"fallback_charset". Unset, nothing changes.
+"fallback_charset". Unset, nothing changes. A configuration loaded without it
+(from Lua, for one) leaves it as set: removing it takes a restart.
 
 diff --git a/src/libmime/mime_encoding.c b/src/libmime/mime_encoding.c
 index 992cd2e..554ca2f 100644
 --- a/src/libmime/mime_encoding.c
 +++ b/src/libmime/mime_encoding.c
-@@ -797,6 +797,32 @@ rspamd_ced_name_substitute(const char *ced_name)
+@@ -797,6 +797,36 @@ rspamd_ced_name_substitute(const char *ced_name)
  	return ced_name;
  }
 
@@ -27,10 +28,14 @@ index 992cd2e..554ca2f 100644
 +		canon = rspamd_mime_detect_charset(&tok, pool);
 +	}
 +
++	if (charset != NULL && canon == NULL) {
++		return FALSE;
++	}
++
 +	g_free(fallback_charset);
 +	fallback_charset = canon ? g_strdup(canon) : NULL;
 +
-+	return charset == NULL || canon != NULL;
++	return TRUE;
 +}
 +
 +const char *
@@ -42,7 +47,7 @@ index 992cd2e..554ca2f 100644
  const char *
  rspamd_mime_charset_find_by_content(const char *in, gsize inlen,
  									bool check_utf8)
-@@ -811,6 +837,10 @@ rspamd_mime_charset_find_by_content(const char *in, gsize inlen,
+@@ -811,6 +841,10 @@ rspamd_mime_charset_find_by_content(const char *in, gsize inlen,
  		}
  	}
 
@@ -64,7 +69,7 @@ index a6565b9..5c4f619 100644
 +/**
 + * Sets the charset rspamd_mime_charset_find_by_content returns for data that
 + * is not valid UTF-8, instead of detecting one; NULL restores detection
-+ * @return FALSE if the charset is unknown, detection is then kept
++ * @return FALSE if the charset is unknown, the one set before is then kept
 + */
 +gboolean rspamd_mime_charset_set_fallback(const char *charset,
 +										  rspamd_mempool_t *pool);
@@ -119,11 +124,12 @@ index b2c15e4..2d6e14d 100644
 
  #include "maps/map.h"
  #include "maps/map_helpers.h"
-@@ -975,6 +976,15 @@ rspamd_config_post_load(struct rspamd_config *cfg,
+@@ -975,6 +976,16 @@ rspamd_config_post_load(struct rspamd_config *cfg,
  	rspamd_regexp_library_init(cfg);
  	rspamd_multipattern_library_init(cfg->hs_cache_dir);
 
-+	if (!rspamd_mime_charset_set_fallback(cfg->fallback_charset, cfg->cfg_pool)) {
++	if (cfg->fallback_charset != NULL &&
++		!rspamd_mime_charset_set_fallback(cfg->fallback_charset, cfg->cfg_pool)) {
 +		msg_err_config("unknown fallback_charset: %s", cfg->fallback_charset);
 +
 +		if (opts & RSPAMD_CONFIG_INIT_VALIDATE) {

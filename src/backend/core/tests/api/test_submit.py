@@ -582,6 +582,11 @@ class TestSubmitValidation:
                 b'Content-Type: text/plain; name="a\x00b"\r\n',
                 "A MIME header holds a NUL",
             ),
+            # Each receiver may reply to another; inbound, none is shown.
+            (
+                b"Reply-To: a@example.com\r\nReply-To: b@example.com\r\n",
+                "Reply-To headers differ",
+            ),
             (
                 b"Content-Type: multipart/mixed\r\n",
                 "A multipart has no boundary",
@@ -598,8 +603,11 @@ class TestSubmitValidation:
                 b'Content-Type: multipart/mixed; boundary="a "\r\n',
                 "A boundary is not one readers agree on",
             ),
+            # Readers comparing the beginning of a line split "a" at "--a0".
             (
-                b"Content-Type: multipart/mixed; boundary=a--\r\n",
+                b"Content-Type: multipart/mixed; boundary=a0\r\n\r\n"
+                b"--a0\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n"
+                b"--a\r\n\r\nx\r\n--a--\r\n--a0--\r\n",
                 "A delimiter line may be read otherwise",
             ),
             # dkimpy refuses the field: the message would go out unsigned.
@@ -684,6 +692,29 @@ class TestSubmitDispatch:
         msg.id = uuid.uuid4()
         msg.recipients.values_list.return_value = ["attendee@example.com"]
         return msg
+
+    @patch(TASK_MOCK)
+    @patch(PREPARE_MOCK, return_value=True)
+    @patch(CREATE_MSG_MOCK)
+    def test_reply_to_copies_that_are_the_same_are_accepted(
+        self, mock_create, _mock_prepare, _mock_task, client, auth_header, mailbox
+    ):
+        mock_create.return_value = self._fake_message()
+        mime = MINIMAL_MIME.replace(
+            b"\r\n\r\n",
+            b"\r\nReply-To: a@example.com\r\nReply-To: a@example.com\r\n\r\n",
+            1,
+        )
+        assert mime.count(b"Reply-To") == 2
+        response = client.post(
+            SUBMIT_URL,
+            data=mime,
+            content_type="message/rfc822",
+            HTTP_X_MAIL_FROM=str(mailbox.id),
+            HTTP_X_RCPT_TO="attendee@example.com",
+            **auth_header,
+        )
+        assert response.status_code == 202, response.content
 
     @patch(TASK_MOCK)
     @patch(PREPARE_MOCK, return_value=True)

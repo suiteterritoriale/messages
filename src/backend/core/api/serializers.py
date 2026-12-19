@@ -1397,7 +1397,7 @@ class MessageBodyItemSerializer(serializers.Serializer):
         required=False,
         help_text="Present and true when the part is not shown as the spam "
         "filter read it: an empty content is withheld, other text was read in "
-        "a guessed charset.",
+        "the fallback charset (windows-1252).",
     )
 
     def create(self, validated_data):
@@ -1487,15 +1487,23 @@ class MessageSerializer(serializers.ModelSerializer):
         """
         return message_snippet(instance.get_parsed_data())
 
+    @staticmethod
+    def _body_parts(instance, field):
+        """The parser's body parts, without its per-part ``_ext``."""
+        return [
+            {k: v for k, v in part.items() if k != "_ext"}
+            for part in instance.get_parsed_field(field) or []
+        ]
+
     @extend_schema_field(MessageBodyItemSerializer(many=True))
     def get_textBody(self, instance):  # pylint: disable=invalid-name
         """Return the list of text body parts (JMAP style)."""
-        return instance.get_parsed_field("textBody") or []
+        return self._body_parts(instance, "textBody")
 
     @extend_schema_field(MessageBodyItemSerializer(many=True))
     def get_htmlBody(self, instance):  # pylint: disable=invalid-name
         """Return the list of HTML body parts (JMAP style)."""
-        return instance.get_parsed_field("htmlBody") or []
+        return self._body_parts(instance, "htmlBody")
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_draftBody(self, instance):  # pylint: disable=invalid-name
@@ -2069,7 +2077,7 @@ class MailboxAdminSerializer(serializers.ModelSerializer):
         many=True, read_only=True
     )  # accesses is the related_name
     can_reset_password = serializers.BooleanField(read_only=True)
-    # ``Mailbox.own_correspondent`` is ``SET_NULL, null=True`` — an alias mailbox (or
+    # ``Mailbox.own_correspondent`` is ``SET_NULL, null=True``: an alias mailbox (or
     # one whose correspondent was deleted) has none, so the nested field must be nullable.
     contact = CorrespondentSerializer(
         source="own_correspondent", read_only=True, allow_null=True
