@@ -23,7 +23,7 @@ FUZZ_SETTINGS = {
     "deadline": None,  # No time limit per example
     "suppress_health_check": [HealthCheck.too_slow, HealthCheck.data_too_large],
     # Phases are Hypothesis's defaults on purpose. ``shrink`` and
-    # ``explain`` cost nothing on a green run — they only engage once a
+    # ``explain`` cost nothing on a green run: they only engage once a
     # failure exists, which is exactly when you want a minimal example
     # rather than the raw generated blob. ``reuse`` replays a stored
     # failure until it is fixed, which is what makes an intermittent
@@ -220,7 +220,7 @@ class TestHeaderValueFuzzing:
     @settings(**FUZZ_SETTINGS)
     def test_decode_email_header_shaped_input_never_crashes(self, text):
         """Same contract on header-shaped input. ``evil_text`` never forms a
-        well-formed encoded-word, so it never reaches the charset lookup —
+        well-formed encoded-word, so it never reaches the charset lookup,
         which is where a sender-chosen codec can reject the decode call."""
         result = decode_rfc2047_header(text)
         assert isinstance(result, str)
@@ -236,7 +236,7 @@ class TestHeaderValueFuzzing:
     @settings(**FUZZ_SETTINGS)
     def test_parse_date_shaped_input_never_crashes(self, date_str):
         """Same contract, but on input that actually reaches the stdlib's
-        ``datetime`` construction — out-of-range years and numeric zones
+        ``datetime`` construction, out-of-range years and numeric zones
         included. See ``evil_date`` for why ``evil_text`` cannot."""
         result = parse_date(date_str)
         assert result is None or hasattr(result, "year")

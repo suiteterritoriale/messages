@@ -25,24 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raw header byte that is not UTF-8 is U+FFFD, as rspamd reads it, no
   longer the whole value read as Latin-1.
 - Encoded words are decoded only as RFC 2047 writes them, in a charset of
-  `jmap_email.charsets`; otherwise they are kept as written. Controls in
+  `jmap_email.charsets`; otherwise they are kept as written. A value with
+  a `=?` outside words shows none of its words, as rspamd. Controls in
   decoded header values are `?`, as rspamd shows them; subjects and
   display names are on one line, without bidi controls.
 - A message id longer than 998 characters is dropped.
 - **Breaking:** the MIME tree is split and decoded here, no longer by the
-  stdlib, and only where every reader does it alike, rspamd 4.3.3
-  included. Where readers may differ, less is shown (see "The MIME tree"
-  in the README):
-  - a `Content-Type` or part header section not written as RFC 2045
-    writes it gives an attachment of type `application/octet-stream`;
-  - a multipart whose boundary or delimiter lines readers may read
-    otherwise is not split, or shows no part;
-  - a body under a transfer encoding not named as RFC 2045 names it, or
-    whose base64 or quoted-printable is damaged, is not shown and sets
-    `isEncodingProblem`. uuencode is not decoded;
-  - text is read only in a charset of `jmap_email.charsets`; text that is
-    not valid UTF-8 is read in `fallback_charset`;
-  - `max_mime_nesting_depth` defaults to 31, the deepest rspamd splits.
+  stdlib, and only where every reader does it alike. Where readers may
+  differ, less is shown: an `application/octet-stream` attachment, a
+  multipart not split, a body not shown (see "The MIME tree" in the
+  README). Base64 is decoded up to its first `=`, uuencode is not
+  decoded. `max_mime_nesting_depth` defaults to 31.
 - **Breaking:** a part is named only from one `Content-Disposition` and
   one `Content-Type` written as RFC 2045 writes them, the name written
   once, in a charset where a dot is never part of another character; else
@@ -50,11 +43,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another extension. `disposition` is `inline` or `attachment`.
 - **Breaking:** `_ext.defects` no longer holds the stdlib's body defects.
   `EmptyBoundaryDefect` is now `NoBoundaryInMultipartDefect`.
+- **Breaking:** `DuplicateScalarHeaderDefect` and
+  `repeated_once_only_headers` leave out To, Cc, Bcc (read as one list)
+  and Reply-To (`ConflictingReplyToDefect`).
 - **Breaking:** `compose_email` refuses a `from` without exactly one
   address.
 
 ### Added
 
+- `_ext.withheld`: parts are left out of the body projections.
+- `ParseOptions.max_header_fields` (1000): a message with more header
+  fields is rejected, a part with more shows no header. To, Cc and Bcc
+  longer than `max_header_value_bytes` are cut, no longer rejected.
 - `ParseOptions.fallback_charset`: `windows-1252` by default, as the MPA's
   patched rspamd reads text that is not valid UTF-8; `None` for a stock
   rspamd, and such text is not shown.
@@ -63,13 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `single_from_address`, `repeated_once_only_headers`,
   `clean_display_name`, `UNSAFE_NAME_CHARACTERS`, `ascii_lower`,
   `normalize_address` and `normalize_domain`.
-- A defect for each case readers may read otherwise (see "Project
-  extensions" in the README), among them `InvalidAddressDefect`,
-  `MalformedFromAddressDefect`, `MultipleFromAddressesDefect`,
-  `MalformedContentTypeDefect`, `MalformedPartHeaderDefect`,
-  `AmbiguousDelimiterDefect`, `InvalidBoundaryDefect`,
-  `ConflictingAttachmentExtensionDefect`, `NulInHeaderDefect`,
-  `InvalidBase64Defect` and `InvalidQuotedPrintableDefect`.
+- A defect for each case readers may read otherwise, on the message and on
+  each part (`EmailBodyPart._ext.defects`): see "Project extensions" in
+  the README.
 
 ### Fixed
 
@@ -79,14 +75,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AttachmentError` instead of a bare `KeyError`.
 - A part with an RFC 2231 section number past the int digit limit no
   longer aborts the body walk.
+- A display name loses single quotes only when they enclose it
+  (`O'Brien` is kept).
+- An address field of quotes ending in a backslash is read in linear time.
 
 ### Testing
 
 - 100% line and branch coverage, enforced.
-- `tools/rspamd-diff` compares what is shown with what rspamd 4.3.3
-  scanned: on the SpamAssassin public corpus and 20000 generated hostile
-  messages, no accepted message shows a part, a word or an attachment
-  name rspamd did not scan.
+- `tools/rspamd-diff` and `tools/mailparser-diff` compare what is shown
+  with what rspamd 4.3.3 and mail-parser 1.0.6 scanned. On the
+  SpamAssassin public corpus, Apache mailing lists and 30000 generated
+  hostile messages, no accepted message shows a part, a word or an
+  attachment name rspamd did not scan.
 
 ## [0.3.1] - 2026-09-11
 

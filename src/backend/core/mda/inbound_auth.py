@@ -75,6 +75,7 @@ from core.mda.dmarc import (
     evaluate_dmarc,
     identifiers_aligned,
 )
+from core.mda.refusal import distinct_field_values
 from core.mda.signing import DKIM_PASS, DKIM_POLICY, verify_dkim_signatures
 from core.mda.spf import SPFCheck, evaluate_spf, spf_identity
 from core.mda.utils import headers_blocks
@@ -361,7 +362,10 @@ def _repeated_single_headers(parsed_email: JmapEmail) -> set[str]:
 
     The parser shows the first, while a DKIM signature covers the last, so a
     From, Subject or Content-Type added above a validly signed one would
-    display unauthenticated.
+    display unauthenticated. To, Cc and Bcc are shown merged (and accepted,
+    see ``refusal.py``): a recipient added above the signed field would be
+    shown as verified. Reply-To copies that are the same are not counted:
+    the one shown is the one signed.
     """
     counts: dict[str, int] = {}
     for header in parsed_email.get("headers") or []:
@@ -369,7 +373,15 @@ def _repeated_single_headers(parsed_email: JmapEmail) -> set[str]:
             name = str(header.get("name", "")).lower()
             if name in _SINGLE_HEADERS:
                 counts[name] = counts.get(name, 0) + 1
-    return {name for name, count in counts.items() if count > 1}
+    return {
+        name
+        for name, count in counts.items()
+        if count > 1
+        and (
+            name != "reply-to"
+            or len(distinct_field_values(parsed_email, "reply-to")) > 1
+        )
+    }
 
 
 def _authenticatable_from_domain(parsed_email: JmapEmail) -> str | None:

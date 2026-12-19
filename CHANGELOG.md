@@ -214,8 +214,6 @@ and this project adheres to
   starts with the next, and the form opens it instead of failing to save
 - `compose_email` writes a sub-minute offset in UTC instead of an empty
   `Date:`, and refuses a year before 100, which read back as a two-digit year
-- `backfill_postmark` and `backfill_thread_snippets` read a bare `--before`
-  date as midnight UTC and report an impossible date as an error
 - Startup check `core.E007` refuses duration settings over 100 years (e.g.
   `TRASHBIN_CUTOFF_DAYS=999999`), which made the task using them fail
 - Silent login and the "empty trash" progress no longer stay stuck when the
@@ -247,28 +245,13 @@ and this project adheres to
   bodies itself (libpff could return memory it never wrote)
 - Never show a contact name holding an "@", in the app or in push
   notifications: the address is shown instead
-- Refuse inbound and submitted mail that rspamd may read otherwise than the
-  app, with `550 5.7.1 Message not RFC 5322 compliant: duplicate headers`
-  (or `malformed headers`). Imported mail is kept. Refused:
-  - a header RFC 5322 allows once, repeated (a repeated To, Cc or Bcc is
-    read as one list); a Content-Type, Content-Transfer-Encoding or
-    boundary repeated with another value (the submit API refuses any
-    repeat);
-  - a folded first line, a line that is not a header, a lone CR (only the
-    submit API sees one: pymta writes a CRLF in its place);
-  - a From with more than one address, or whose domain is not in its
-    current form (`bank .test`, a source route, a byte that is not UTF-8,
-    a domain IDNA maps to another);
-  - a multipart readers split differently, at any depth: no boundary, one
-    holding an encoded word or written in RFC 2231 form, one ending in a
-    space or `--` or holding a quote, a backslash, a `;` or a non-ASCII
-    character, delimiter lines readers do not agree on, a nested multipart
-    reusing an enclosing boundary. A boundary with a control character is
-    not refused: the multipart is one unnamed attachment;
-  - a NUL in a MIME header (pymta still refuses a NUL anywhere with
-    `554 5.6.0`), an attachment named with two different extensions.
-- Refuse a submitted message with white space before a header's colon
-  (`From : x`), which dkimpy signs otherwise
+- Refuse inbound and submitted mail that rspamd or dkimpy may read otherwise
+  than the app (repeated once-only headers, a malformed header section or
+  From, ambiguous multiparts...). Imported mail is kept.
+  `MESSAGES_INBOUND_ACCEPTED_DEFECTS` accepts some of them inbound. See
+  `docs/mail-parsing.md`
+- A file whose name has no extension downloads as
+  `application/octet-stream`, and the app warns about it
 - `X-StMsg-*` headers in stored messages are no longer read: verdicts come
   from `postmark` only, and the widget's Referer moves there. After the
   upgrade, once the inbound queue holds nothing queued before it, run
@@ -278,26 +261,14 @@ and this project adheres to
   its Referer
 - Read headers written with white space before the colon (`Subject : x`):
   the app ended the headers there
-- Show what rspamd 4.3.3 scanned, and less where readers disagree:
-  - an attachment is named only from one Content-Disposition and one
-    Content-Type written as RFC 2045 writes them, in a charset where a dot
-    is never part of another character; otherwise it is unnamed;
-  - a part with a Content-Disposition other than `inline` or `attachment`
-    is an attachment;
-  - a part whose headers readers read otherwise is an unnamed attachment;
-    a body whose transfer encoding is not written as RFC 2045 writes it,
-    or whose base64 or quoted-printable is damaged, is not shown.
-    uuencode is no longer decoded;
-  - text is read only in charsets Python reads as ICU does, else not
-    shown; text that is not valid UTF-8 is read in windows-1252; a raw
-    byte in a header that is not UTF-8 is U+FFFD;
-  - subjects and display names are on one line, without bidi controls,
-    their other controls shown as `?`. `reparse_messages --apply` applies
-    this to stored mail
-- The MPA image rebuilds ICU 76 with the fix for ICU-23165, and builds
-  rspamd 4.3.3 with an `options.fallback_charset` setting (windows-1252 in
-  development), so it reads text that is not valid UTF-8 as the app does.
-  A stock rspamd still works: see `docs/spam.md`
+- Show only what rspamd 4.3.3 scanned: a part, name, charset or link
+  readers may read otherwise is shown as an unnamed attachment, or not at
+  all. Subjects and display names are on one line, without bidi controls.
+  `reparse_messages --apply` applies this to stored mail. See
+  `docs/mail-parsing.md`
+- The MPA image rebuilds ICU 76 with the fix for ICU-23165, and patches
+  rspamd 4.3.3 to read invalid UTF-8 and base64 as the app does. A stock
+  rspamd still works: see `docs/mail-parsing.md`
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML
   redirect binding signature bypass) and CVE-2026-107889 (stored XSS on the
   login page)

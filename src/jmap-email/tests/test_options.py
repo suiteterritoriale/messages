@@ -29,6 +29,7 @@ class TestParseOptionsShape:
         assert defaults.max_mime_nesting_depth == 31  # rspamd's depth
         assert defaults.max_mime_parts == 1000  # Go multipartmaxparts
         assert defaults.max_header_value_bytes == 102_400  # Postfix header_size_limit
+        assert defaults.max_header_fields == 1000
         assert defaults.max_address_list_bytes == 100_000
 
     def test_default_preview_cap_is_the_rfc_ceiling(self):
@@ -153,7 +154,8 @@ class TestCustomOptionsOnParseEmail:
         """``levels`` nested ``multipart/mixed``, a text leaf at the bottom."""
         body = b"Content-Type: text/plain\r\n\r\ndeep\r\n"
         for level in reversed(range(levels)):
-            boundary = b"L%d" % level
+            # "L1" would begin "L10": one boundary may not begin another.
+            boundary = b"L%d_" % level
             body = (
                 b"Content-Type: multipart/mixed; boundary=" + boundary + b"\r\n\r\n"
                 b"--" + boundary + b"\r\n" + body + b"\r\n--" + boundary + b"--\r\n"
@@ -180,9 +182,12 @@ class TestCustomOptionsOnParseEmail:
         is kept, in ``bodyStructure`` too. 33: the deepest is not split, and
         that is logged."""
         with caplog.at_level(logging.WARNING, logger="jmap_email.parser"):
-            parsed = parse_email(self._nested_multipart(levels), body_structure=True)
+            parsed = parse_email(
+                self._nested_multipart(levels), body_structure=True, extensions=True
+            )
         assert self._texts(parsed) == texts
         assert ("parts dropped" in caplog.text) == (not texts)
+        assert ("MimeNestingLimitDefect" in parsed["_ext"]["defects"]) == (not texts)
         node = parsed["bodyStructure"]
         while node["subParts"]:
             node = node["subParts"][0]
@@ -195,15 +200,39 @@ class TestCustomOptionsOnParseEmail:
         """The multipart and its 9 leaves fill a 10-part cap exactly."""
         with caplog.at_level(logging.WARNING, logger="jmap_email.parser"):
             parsed = parse_email(
-                self._flat_multipart(leaves), options=ParseOptions(max_mime_parts=10)
+                self._flat_multipart(leaves),
+                options=ParseOptions(max_mime_parts=10),
+                extensions=True,
             )
         assert len(parsed["textBody"]) == 9
         assert ("parts dropped" in caplog.text) == dropped
+        assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == dropped
 
     def test_parts_past_5000_are_the_callers_choice(self):
         raw = self._flat_multipart(6000)
         parsed = parse_email(raw, options=ParseOptions(max_mime_parts=7000))
         assert len(parsed["textBody"]) == 6000
+
+    @pytest.mark.parametrize(("fields", "read"), [(10, True), (11, False)])
+    def test_header_fields_past_the_cap_reject_the_message(self, fields, read):
+        raw = b"From: a@b.c\r\n" + b"X: y\r\n z\r\n" * (fields - 1) + b"\r\nbody\r\n"
+        parsed = parse_email(raw, options=ParseOptions(max_header_fields=10))
+        assert (parsed is not None) is read
+
+    @pytest.mark.parametrize(("fields", "read"), [(10, True), (11, False)])
+    def test_part_header_fields_past_the_cap_are_not_read(self, fields, read):
+        raw = (
+            b"From: a@b.c\r\nMIME-Version: 1.0\r\n"
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n"
+            + b"Content-Type: text/plain\r\n"
+            + b"X: y\r\n z\r\n" * (fields - 1)
+            + b"\r\nbody\r\n--b--\r\n"
+        )
+        parsed = parse_email(
+            raw, extensions=True, options=ParseOptions(max_header_fields=10)
+        )
+        assert ("MalformedPartHeaderDefect" not in parsed["_ext"]["defects"]) is read
+        assert ([b["type"] for b in parsed["textBody"]] == ["text/plain"]) is read
 
     def test_default_cap_rejects_an_over_long_header_value(self):
         """Rejected, not truncated: there is no safe cut point for an

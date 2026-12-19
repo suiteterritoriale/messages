@@ -26,6 +26,8 @@ Rewritten:
   Only reported for a message with no channel: one from a deleted widget
   channel cannot be told from mail received over SMTP, where the header is
   the sender's.
+- The search index of each thread with a message reparsed: what is shown
+  of a body (and so indexed) may have changed with nothing above.
 
 Reported only: messages that no longer parse, those SMTP would now refuse,
 and those whose Message-ID, date, sender or recipients now read otherwise.
@@ -56,6 +58,7 @@ import uuid
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
+from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.db.models import Q
@@ -77,6 +80,7 @@ from core.mda.addresses import UNKNOWN_SENDER, ascii_lower
 from core.mda.inbound_create import stored_subject
 from core.mda.refusal import header_refusal, mime_header_refusal
 from core.mda.utils import message_snippet
+from core.services.search.coalescer import enqueue_thread_reindex
 
 # What ``clean_display_name`` changes, but spaces at either end. PostgreSQL
 # text holds no NUL, so the class leaves it out.
@@ -334,6 +338,7 @@ class Command(BaseCommand):
         latest = {}
         renamed = defaultdict(dict)
         writes = defaultdict(list)
+        reparsed = set()
         oversized = set()
         if max_blob_size:
             for message in messages:
@@ -352,6 +357,7 @@ class Command(BaseCommand):
                 elif parsed is None:
                     report.add("unparseable", message.id)
                 else:
+                    reparsed.add(message.thread_id)
                     fields = self._check(message, parsed, recipients, report, renamed)
                     if fields:
                         writes[message.thread_id].append((message, fields))
@@ -383,12 +389,28 @@ class Command(BaseCommand):
                         if message.id not in here:
                             report.add("moved to another thread, kept", message.id)
                             continue
+                        if "postmark" in fields:
+                            # Into the postmark as it is now, not as read
+                            # before parsing: another writer may have changed it.
+                            current = (
+                                models.Message.objects.select_for_update()
+                                .values_list("postmark", flat=True)
+                                .get(id=message.id)
+                            )
+                            message.postmark = {
+                                **(current or {}),
+                                "widget-referer": message.postmark["widget-referer"],
+                            }
                         message.save(update_fields=fields)
                     changed = self._refresh(
                         locked, source, snippet, renamed[thread.id], stats
                     )
                     if changed:
                         locked.save(update_fields=changed)
+                    if thread.id in reparsed and settings.OPENSEARCH_INDEX_THREADS:
+                        transaction.on_commit(
+                            lambda tid=thread.id: enqueue_thread_reindex(tid)
+                        )
             else:
                 changed = self._refresh(
                     thread, source, snippet, renamed[thread.id], stats
@@ -400,7 +422,9 @@ class Command(BaseCommand):
     def _check(message, parsed, recipients, report, renamed):
         """Compare one message with its new parse; set on the instance what
         is ours to update, and return those fields."""
-        refusal = header_refusal(parsed)
+        refusal = header_refusal(
+            parsed, accepted=frozenset(settings.MESSAGES_INBOUND_ACCEPTED_DEFECTS)
+        )
         if refusal is not None:
             report.add(f"would be refused: {refusal['reason']}", message.id)
         # Refused by /submit/ even when the repeated values are the same,

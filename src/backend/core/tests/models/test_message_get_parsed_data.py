@@ -192,6 +192,28 @@ class TestEncodingProblem:
             (b"Content-Type: text/plain; charset=utf-8\r\n\r\ncaf\xc3\xa9\r\n", False),
             # A delimiter in another case: no part is shown.
             (b"\r\nshown\r\n--B\r\n\r\nscanned apart\r\n", True),
+            # A multipart shown without its parts (``_ext.withheld``).
+            (
+                b'Content-Type: multipart/mixed; boundary="x"; boundary="y"\r\n'
+                b"\r\n--x\r\n\r\nhi\r\n--x--\r\n",
+                True,
+            ),
+            (
+                b'Content-Type: multipart/mixed; boundary="x"\r\n\r\nno delimiter\r\n',
+                True,
+            ),
+            # Parts past the limit are left out.
+            (
+                b'Content-Type: multipart/mixed; boundary="x"\r\n\r\n'
+                + b"--x\r\n\r\np\r\n" * 1001
+                + b"--x--\r\n",
+                True,
+            ),
+            (
+                b'Content-Type: multipart/mixed; boundary="x"\r\n\r\n'
+                b"--x\r\n\r\nhi\r\n--x--\r\n",
+                False,
+            ),
         ],
     )
     def test_marker(self, part, flagged):

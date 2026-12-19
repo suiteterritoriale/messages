@@ -21,7 +21,8 @@ RUN apt-get update && apt-get source icu && rm -rf /var/lib/apt/lists/* && \
     DEB_BUILD_OPTIONS="nocheck nodoc" dpkg-buildpackage -B -uc -us && \
     mkdir /debs && cp ../libicu76_*.deb /debs/
 
-# rspamd, built from a pinned commit with rspamd-fallback-charset.patch. The
+# rspamd, built from a pinned commit with rspamd-fallback-charset.patch and
+# rspamd-base64-padding.patch (base64 decoded up to its first "=", as the app decodes it). The
 # directories are those of rspamd.com's packages (debian/rules), which also
 # build with LuaJIT and Hyperscan (vectorscan on arm64).
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS rspamd
@@ -38,12 +39,13 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY rspamd-fallback-charset.patch /build/
+COPY rspamd-fallback-charset.patch rspamd-base64-padding.patch /build/
 RUN git init -q . && \
     git fetch -q --depth 1 https://github.com/rspamd/rspamd.git "$RSPAMD_COMMIT" && \
     git checkout -q FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "$RSPAMD_COMMIT" && \
-    git apply /build/rspamd-fallback-charset.patch
+    git apply /build/rspamd-fallback-charset.patch && \
+    git apply /build/rspamd-base64-padding.patch
 
 RUN cmake -S . -B build \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo \

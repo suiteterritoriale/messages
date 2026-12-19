@@ -413,27 +413,27 @@ Content-Type: multipart/mixed; boundary="inner-mixed"
 Content-Type: multipart/alternative; boundary="alt"
 
 --alt
-Content-Type: multipart/mixed; boundary="alt-mixed"
+Content-Type: multipart/mixed; boundary="mixed-in-alt"
 
---alt-mixed
+--mixed-in-alt
 Content-Type: text/plain
 Content-Disposition: inline
 
 B: Text in alternative
 
---alt-mixed
+--mixed-in-alt
 Content-Type: image/jpeg
 Content-Disposition: inline
 
 C: Inline image data
 
---alt-mixed
+--mixed-in-alt
 Content-Type: text/plain
 Content-Disposition: inline
 
 D: More text after image
 
---alt-mixed--
+--mixed-in-alt--
 
 --alt
 Content-Type: multipart/related; boundary="rel"
@@ -802,12 +802,12 @@ class TestBoundaryReuseDefence:
     of the encapsulated parts").
     """
 
-    def test_a_child_without_a_header_section_is_opaque(self):
-        """The line break before a delimiter is the delimiter's, so the
-        child's header line has no empty line after it: some readers take
-        it for a header section, others for a text body. It is an empty
-        attachment of unknown type, and the parts after it the parent's."""
-        raw_email = (
+    @pytest.mark.parametrize(
+        "raw_email",
+        [
+            # The line break before a delimiter is the delimiter's, so the
+            # child's header line has no empty line after it: not read here,
+            # a multipart of "a" to mail-parser.
             b'Content-Type: multipart/mixed; boundary="a"\r\n'
             b"\r\n"
             b"--a\r\n"
@@ -816,10 +816,79 @@ class TestBoundaryReuseDefence:
             b"--a\r\n"
             b"Content-Type: text/plain\r\n"
             b"\r\n"
+            b"smuggled body\r\n",
+            # A Content-Type not read here (a comment after the type), the
+            # boundary of the grandparent.
+            b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: multipart/digest; boundary=b\r\n\r\n"
+            b"--b\r\n"
+            b"Content-Type: multipart/alternative (c); boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: text/plain\r\n\r\n"
             b"smuggled body\r\n"
+            b"--b--\r\n",
+            # The grandparent's, cut by the parent's delimiter.
+            b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+            b"--b\r\n"
+            b"Content-Type: multipart/alternative; boundary=a\r\n\r\n"
+            b"--b\r\n"
+            b"Content-Type: text/plain\r\n\r\n"
+            b"smuggled body\r\n"
+            b"--a--\r\n",
+            # In a multipart not read here (an unquoted "="), split by
+            # mail-parser.
+            b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: multipart/digest; boundary==b\r\n\r\n"
+            b"--=b\r\n"
+            b"Content-Type: multipart/alternative; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: text/plain\r\n\r\n"
+            b"smuggled body\r\n"
+            b"--=b--\r\n",
+        ],
+        ids=["no-empty-line", "malformed-content-type", "grandparent", "in-opaque"],
+    )
+    def test_a_child_not_read_that_names_an_enclosing_boundary(self, raw_email):
+        """Readers that take it for the multipart it names take the
+        delimiters around it for its own: no part is shown."""
+        defects: list[str] = []
+        content = _parse_message_content(_stdlib_message(raw_email), defects=defects)
+        assert (content["textBody"], content["attachments"]) == ([], [])
+        message = _stdlib_message(raw_email)
+        assert "BoundaryReuseAmbiguousStructure" in [
+            d for p in message.walk() for d in p.structure_defects
+        ]
+
+    def test_a_child_read_that_mentions_the_boundary_is_shown(self):
+        raw_email = (
+            b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"X-Note: multipart; boundary=a\r\n\r\n"
+            b"body\r\n"
+            b"--a--\r\n"
         )
         content = _parse_message_content(_stdlib_message(raw_email))
-        assert [p["content"] for p in content["textBody"]] == ["smuggled body\r\n"]
+        assert [p["content"] for p in content["textBody"]] == ["body"]
+
+    def test_a_child_not_read_that_names_another_boundary_is_opaque(self):
+        raw_email = (
+            b'Content-Type: multipart/mixed; boundary="a"\r\n'
+            b"\r\n"
+            b"--a\r\n"
+            b'Content-Type: multipart/mixed; boundary="b"\r\n'
+            b"\r\n"
+            b"--a\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"\r\n"
+            b"body\r\n"
+        )
+        content = _parse_message_content(_stdlib_message(raw_email))
+        assert [p["content"] for p in content["textBody"]] == ["body\r\n"]
         assert [(p["type"], p["content"]) for p in content["attachments"]] == [
             ("application/octet-stream", b"")
         ]

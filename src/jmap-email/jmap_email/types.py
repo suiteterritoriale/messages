@@ -96,11 +96,14 @@ class EmailBodyPart(TypedDict, total=False):
       text parts' content moves to ``bodyValues`` per spec).
     - ``sha256`` — hex digest of the part's decoded bytes. Present on
       attachment-class parts only. Useful for dedup / blob storage.
-    - ``isEncodingProblem`` — ``True`` on a part of ``textBody``,
+    - ``isEncodingProblem``: ``True`` on a part of ``textBody``,
       ``htmlBody`` or ``attachments`` whose content is not shown as the
       spam filter read it: withheld (empty), or text whose charset does
       not read it. Absent otherwise. A text part has the same flag in
       ``bodyValues``.
+    - ``_ext``: ``{"defects": [...]}``, the defects of the part itself
+      (a multipart's in ``bodyStructure``), as named in the message's
+      ``_ext.defects``, which holds them all. Absent when there are none.
     """
 
     partId: Required[str | None]
@@ -119,6 +122,13 @@ class EmailBodyPart(TypedDict, total=False):
     content: NotRequired[str | bytes]
     sha256: NotRequired[str]
     isEncodingProblem: NotRequired[bool]
+    _ext: NotRequired["EmailBodyPartExt"]
+
+
+class EmailBodyPartExt(TypedDict):
+    """A part's project extensions (``EmailBodyPart._ext``)."""
+
+    defects: list[str]
 
 
 class Attachment(TypedDict, total=False):
@@ -178,6 +188,9 @@ class JmapEmailExt(TypedDict, total=False):
     # The defects found in the message and its parts, by name (e.g.
     # ``"CloseBoundaryNotFoundDefect"``).
     defects: Required[list[str]]
+    # Parts left out of textBody, htmlBody and attachments: a multipart
+    # not split, parts past the limits, or the whole body.
+    withheld: Required[bool]
     # Resent-* typed projection — see :class:`JmapResentProjection`.
     resent: NotRequired[JmapResentProjection]
 
@@ -232,6 +245,7 @@ __all__ = [
     "Attachment",
     "EmailAddress",
     "EmailBodyPart",
+    "EmailBodyPartExt",
     "EmailBodyValue",
     "EmailHeader",
     "JmapEmail",

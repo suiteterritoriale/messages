@@ -151,18 +151,11 @@ global → mail domain. (A future enhancement could add a per-mailbox layer.)
 > Note: there are no dedicated `RSPAMD_*` env vars — the rspamd URL and auth
 > live inside `SPAM_CONFIG` (`rspamd_url`, `rspamd_auth`).
 
-### rspamd's fallback charset
+### Patched rspamd
 
-The app reads text that claims UTF-8 (or names no charset) but is not valid
-UTF-8 as windows-1252. The MPA's rspamd reads it the same way, through its
-`options.fallback_charset` patch (`src/mpa/rspamd/`), and names that charset
-in each `/checkv2` reply.
-
-A stock rspamd guesses the charset of such text instead. Mail still flows,
-but the reader may see that text otherwise than rspamd scanned it, and each
-reply logs the error `rspamd fallback_charset is None`. This is the price of
-an rspamd other than the MPA's; set `options.fallback_charset` to
-`windows-1252` on a patched one.
+The MPA's rspamd is patched to read text and base64 as the app does. A
+stock rspamd still works, at a cost: see
+[mail-parsing.md](./mail-parsing.md#rspamd-patches).
 
 ## Sender authentication (DKIM / DMARC)
 
@@ -228,7 +221,8 @@ repeated header field that may occur only once (`From:`, `Sender:`,
 `Reply-To:`, `To:`, `Cc:`, `Bcc:`, `Subject:`, `Date:`, `Message-ID:`,
 `In-Reply-To:`, `References:`, `MIME-Version:`, `Content-Type:`,
 `Content-Transfer-Encoding:`), is never verified: the UI shows the first
-field, while a DKIM signature covers the last one. Apart from `From:`, the
+field (`To:`, `Cc:` and `Bcc:` merged), while a DKIM signature covers the
+last one. `Reply-To:` copies that differ only in white space count as one. Apart from `From:`, the
 From domain is still evaluated, so a DMARC fail still shows as forged.
 
 > **SPF is not surfaced as a standalone verdict.** It feeds DMARC (natively in

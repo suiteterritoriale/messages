@@ -23,6 +23,7 @@ from lasuite.configuration.values import SecretFileValue
 from sentry_sdk.integrations.django import DjangoIntegration
 
 from core.enums import ThreadingSenderAuth, TrashbinAllowEmpty
+from core.mda.refusal import REFUSABLE_DEFECTS
 from core.utils import (
     JSONValue,
     OptionalBooleanValue,
@@ -1314,6 +1315,15 @@ class Base(Configuration):
         environ_prefix=None,
     )
 
+    # The jmap_email defects of ``core.mda.refusal.REFUSABLE_DEFECTS`` for
+    # which inbound mail is accepted, not refused at SMTP time; none by
+    # default, so a defect added to that list later is refused.
+    MESSAGES_INBOUND_ACCEPTED_DEFECTS = values.ListValue(
+        [],
+        environ_name="MESSAGES_INBOUND_ACCEPTED_DEFECTS",
+        environ_prefix=None,
+    )
+
     # How long (seconds) a mailbox/organization's computed storage usage is
     # cached at the service layer (the quota gauge and entitlements). The
     # computation is ~100ms for a large mailbox, so caching keeps the sidebar
@@ -2010,6 +2020,14 @@ class Base(Configuration):
             raise ValueError(
                 "OIDC_STORE_REFRESH_TOKEN_KEY must be set when "
                 "OIDC_STORE_REFRESH_TOKEN is enabled."
+            )
+
+        unknown = set(cls.MESSAGES_INBOUND_ACCEPTED_DEFECTS) - REFUSABLE_DEFECTS
+        if unknown:
+            raise ValueError(
+                "MESSAGES_INBOUND_ACCEPTED_DEFECTS names defects that are never "
+                f"refused: {', '.join(sorted(unknown))}. Known: "
+                f"{', '.join(sorted(REFUSABLE_DEFECTS))}."
             )
 
         # Checked at boot: a bad value would otherwise only fail when a mail

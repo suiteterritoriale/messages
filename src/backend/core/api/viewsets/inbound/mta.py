@@ -442,7 +442,11 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
             )
 
         # Refused while pymta still holds the session, so the sender is told.
-        refusal = header_refusal(parsed_email, starts_folded=starts_folded)
+        refusal = header_refusal(
+            parsed_email,
+            starts_folded=starts_folded,
+            accepted=frozenset(settings.MESSAGES_INBOUND_ACCEPTED_DEFECTS),
+        )
         if refusal is not None:
             logger.warning(
                 "Refused inbound email: %s [mta_session=%s]",

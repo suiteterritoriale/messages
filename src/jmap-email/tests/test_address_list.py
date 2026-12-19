@@ -362,7 +362,7 @@ PINS = [
     ("semicolon-separates-name-addr", "A <a@x.com>; B <b@y.com>", [("A", "a@x.com"), ("B", "b@y.com")], NONE),
     ("semicolon-spoof-is-two-entries", "victim@bank.com; <attacker@evil.co>", [("", "victim@bank.com"), ("", "attacker@evil.co")], NONE),
     ("semicolon-in-quoted-name", '"User; Name" <user@example.com>', [("User; Name", "user@example.com")], ("User; Name", "user@example.com")),
-    ("semicolon-in-single-quoted-name", "';hello world' <test@example.com>", [("hello world", "test@example.com")], NONE),
+    ("semicolon-in-single-quoted-name", "';hello world' <test@example.com>", [("hello world'", "test@example.com")], NONE),
     # groups
     ("group", "Team: a@x.com, B <b@y.com>;", [("", "a@x.com"), ("B", "b@y.com")], NONE),
     ("group-one-member-is-no-single-mailbox", "Team: a@x.com;", [("", "a@x.com")], NONE),
@@ -821,7 +821,7 @@ class TestEmailAddressParsing:
         """``parse_addresses`` filters per-entry: tuples failing the
         addr-spec shape check (no ``@``, encoded-word residue, embedded
         CR/LF, …) are silently dropped. Callers can't compare
-        ``len(result)`` to ``input.count(",") + 1`` and expect a match —
+        ``len(result)`` to ``input.count(",") + 1`` and expect a match:
         documented behaviour, pin it."""
         addresses = parse_addresses(
             "good@example.com, no-at-sign-here, also-good@example.com"
@@ -1058,14 +1058,22 @@ class TestEmailAddressParsing:
         assert name == "John's Company"
         assert email == "john@example.org"
 
-    def test_parse_address_strips_dangling_single_quote(self):
+    def test_parse_address_keeps_a_dangling_single_quote(self):
         """Regression (fuzz-found): the ``;`` of ``';hello world'`` is a
         separator, so the list has two entries and the second name keeps
-        only its closing quote. That quote is stripped too."""
+        only its closing quote, which quotes nothing."""
         assert parse_address("';hello world' <test@example.com>") == ("", "")
         [(name, email)] = parse_addresses("';hello world' <test@example.com>")
         assert email == "test@example.com"
-        assert name == "hello world"
+        assert name == "hello world'"
+
+    @pytest.mark.parametrize(
+        "name",
+        ["'John Doe' via Group", "'t Hooft", "Rock 'n'", "'", "''x"],
+    )
+    def test_quotes_not_around_the_whole_name_are_kept(self, name):
+        """Google Groups writes ``'John Doe' via Group``."""
+        assert parse_address(f'"{name}" <j@x.test>') == (name, "j@x.test")
 
     def test_parse_addresses_strips_single_quotes(self):
         """Test that single quotes are stripped from multiple addresses."""
@@ -1352,7 +1360,7 @@ class TestAddressEdgeCasesFuzzing:
 class TestAddrSpecMailboxCount:
     """The invariant behind :func:`is_valid_addr_spec`.
 
-    The predicate's job is not "looks like an address" — it is "this is
+    The predicate's job is not "looks like an address", it is "this is
     **one** mailbox, safe to place in a header as it stands". So the
     property to hold it to is arithmetic: put an accepted value next to
     one other recipient in a mailbox-list, and a reader must count
@@ -1388,7 +1396,7 @@ class TestAddrSpecMailboxCount:
 
         A comma or a paren inside ``[...]`` is legal dtext, but a reader
         that does not track literal brackets cuts the list or opens a
-        comment there — which is how ``x@[a,b]`` next to a second
+        comment there, which is how ``x@[a,b]`` next to a second
         recipient collapsed to zero recovered mailboxes before those
         characters were rejected.
         """

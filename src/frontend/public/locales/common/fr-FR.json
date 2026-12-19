@@ -1025,6 +1025,7 @@
   "This email prefix is not allowed for personal mailboxes. Please choose a different prefix.": "Ce préfixe d'adresse n'est pas autorisé pour les boîtes aux lettres personnelles. Veuillez choisir un autre préfixe.",
   "This event has been cancelled": "Cet événement a été annulé",
   "This event has been cancelled by the organizer.": "Cet événement a été annulé par l'organisateur.",
+  "This file has no extension. Only open it if you trust the sender.": "Ce fichier n'a pas d'extension. Ne l'ouvrez que si vous faites confiance à l'expéditeur.",
   "This file looks suspicious": "Ce fichier semble suspect",
   "This is the mailbox owner, its access cannot be modified.": "Il s'agit du propriétaire de la boîte aux lettres, son accès ne peut pas être modifié.",
   "This is the only admin of this mailbox, you cannot therefore modify its access.": "C'est le seul administrateur de cette boîte aux lettres, vous ne pouvez donc pas modifier son accès.",

@@ -1025,6 +1025,7 @@
   "This email prefix is not allowed for personal mailboxes. Please choose a different prefix.": "This email prefix is not allowed for personal mailboxes. Please choose a different prefix.",
   "This event has been cancelled": "This event has been cancelled",
   "This event has been cancelled by the organizer.": "This event has been cancelled by the organizer.",
+  "This file has no extension. Only open it if you trust the sender.": "This file has no extension. Only open it if you trust the sender.",
   "This file looks suspicious": "This file looks suspicious",
   "This is the mailbox owner, its access cannot be modified.": "This is the mailbox owner, its access cannot be modified.",
   "This is the only admin of this mailbox, you cannot therefore modify its access.": "This is the only admin of this mailbox, you cannot therefore modify its access.",

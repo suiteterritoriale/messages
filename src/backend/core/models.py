@@ -71,7 +71,6 @@ from core.mda.addresses import (
     normalize_address,
     normalize_domain,
 )
-from core.mda.refusal import WITHHELD_STRUCTURE_DEFECTS
 from core.mda.signing import generate_dkim_key as _generate_dkim_key
 from core.mda.utils import generate_mime_id, message_snippet
 from core.services.tiered_storage import TieredStorageService, sha256_advisory_lock
@@ -2475,7 +2474,7 @@ class Message(BaseModel):
     #                                   applies the reply
     #   "widget-referer": "<url>"       page a widget form was sent from
     # Immutable ingest-time facts (ip/helo/hostname, MAIL FROM) live in
-    # headers in the blob instead — see the ingest paths. Keep values
+    # headers in the blob instead (see the ingest paths). Keep values
     # small and bounded; large/regenerated data (e.g. AI summaries) belongs in
     # its own field, never here. Surfaced via ``get_stmsg_headers``.
     postmark = models.JSONField(
@@ -2493,8 +2492,7 @@ class Message(BaseModel):
     # parse. Distinguishes "no content" from "content we can no longer read",
     # which the empty cache alone cannot express.
     _parse_failed: bool = False
-    # True when the parser shows a multipart without its parts, as readers
-    # may split it otherwise (``WITHHELD_STRUCTURE_DEFECTS``).
+    # True when the parser leaves parts out of the body (``_ext.withheld``).
     _structure_withheld: bool = False
 
     class Meta:
@@ -2586,10 +2584,7 @@ class Message(BaseModel):
                 return self._parsed_email_cache
             parsed = parse_email(raw, body_values=False, extensions=True)
             if parsed is not None:
-                defects = parsed.pop("_ext", {}).get("defects", ())
-                self._structure_withheld = not WITHHELD_STRUCTURE_DEFECTS.isdisjoint(
-                    defects
-                )
+                self._structure_withheld = parsed.pop("_ext")["withheld"]
             if parsed is None:
                 # The bytes are intact but the parser refuses them — a
                 # message stored under looser rules than the ones in force
@@ -2621,8 +2616,8 @@ class Message(BaseModel):
         """True when a body part or attachment is not shown as the spam filter
         read it (the parser's ``isEncodingProblem``): withheld because its
         encoding is damaged or read otherwise by other readers, or text in a
-        charset that does not read it. Also when a multipart is shown without
-        its parts, as readers may split it otherwise.
+        charset that does not read it. Also when parts are left out: a
+        multipart shown without its parts, parts past the parser's limits.
         """
         parsed = self.get_parsed_data()
         return self._structure_withheld or any(
@@ -2651,9 +2646,10 @@ class Message(BaseModel):
     def get_mime_headers(self) -> list[EmailHeader]:
         """Return the MIME headers as a JMAP ``EmailHeader[]`` list.
 
-        Each entry is ``{"name": <wire_case>, "value": <decoded>}`` in
-        document order. Use :func:`jmap_email.find_header` for
-        case-insensitive scalar lookups.
+        Each entry is ``{"name": <wire_case>, "value": <raw>}`` in
+        document order: folds kept, encoded words not decoded
+        (:func:`jmap_email.decode_rfc2047_header`). Use
+        :func:`jmap_email.find_header` for case-insensitive scalar lookups.
         """
         return self.get_parsed_data().get("headers", [])
 
@@ -4005,8 +4001,8 @@ class MessageTemplate(BaseModel):
         Resolve placeholder values from mailbox, user, and message context.
 
         Args:
-            mailbox: Mailbox object — provides `name` via its correspondent
-            user: User object — source of `user_name`, fallback for `name`,
+            mailbox: Mailbox object, provides `name` via its correspondent
+            user: User object, source of `user_name`, fallback for `name`,
                 and source of custom attributes
             message: Message object — provides `recipient_name` from TO recipients
 

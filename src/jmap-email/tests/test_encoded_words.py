@@ -86,17 +86,26 @@ class TestDecode:
         )
 
     @pytest.mark.parametrize(
-        "value",
+        ("value", "text"),
         [
             # A "=?" starting no word: a reader may read up to the next "?="
-            # as one.
-            b"a =?utf-8?Q?b?= =? c",
-            b"=?utf-8?Q?a=ZZ?= =?utf-8?Q?b?=",
-            b"=?=?utf-8?Q?b?=",
+            # as one, and rspamd 4.3.3 loses the words before one it cannot
+            # close ("a =? c", "a =?utf-8?Q??= c" to it), and the white
+            # space after them.
+            (b"a =?utf-8?Q?b?= =? c", "a =? c"),
+            (b"a =?utf-8?Q?secret?= =?utf-8?Q??= c", "a =?utf-8?Q??= c"),
+            (
+                b"a\r\n =?utf-8?Q?b?=\r\n =?utf-8?Q?c?=\r\n =?utf-8?Q??= d",
+                "a\r\n =?utf-8?Q??= d",
+            ),
+            (b"a =?utf-8?Q?b?= c =? d", "a  c =? d"),
+            (b"a =?utf-8?Q?b?= =?", "a =?"),
+            (b"=?utf-8?Q?a=ZZ?= =?utf-8?Q?b?=", "=?utf-8?Q?a=ZZ?= "),
+            (b"=?=?utf-8?Q?b?=", "=?"),
         ],
     )
-    def test_a_value_with_another_start_is_kept_whole(self, value):
-        assert encoded_words.decode(value) == value.decode()
+    def test_a_value_with_another_start_shows_no_word(self, value, text):
+        assert encoded_words.decode(value) == text
 
 
 def test_raw_text():

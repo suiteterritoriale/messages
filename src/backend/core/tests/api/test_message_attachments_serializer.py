@@ -1,4 +1,5 @@
-"""Tests for ``MessageSerializer.get_attachments`` name handling."""
+"""Tests for ``MessageSerializer``'s parsed parts: attachment names, body
+parts."""
 
 from unittest.mock import Mock
 
@@ -59,3 +60,16 @@ def test_get_attachments_passes_the_content_type_through(content_type, expected)
         [{"name": None, "size": 1, "type": content_type}]
     )
     assert result[0]["name"] == expected
+
+
+@pytest.mark.parametrize("field", ["textBody", "htmlBody"])
+def test_body_parts_leave_out_the_parser_extensions(field):
+    """A part's ``_ext`` (its defects) is the parser's, not the API's."""
+    instance = Mock()
+    part = {"partId": "1", "type": "text/plain", "content": ""}
+    instance.get_parsed_field.return_value = [
+        {**part, "isEncodingProblem": True, "_ext": {"defects": ["X"]}}
+    ]
+    result = getattr(MessageSerializer(), f"get_{field}")(instance)
+    assert result == [{**part, "isEncodingProblem": True}]
+    instance.get_parsed_field.assert_called_once_with(field)

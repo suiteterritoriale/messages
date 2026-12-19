@@ -625,17 +625,17 @@ def build_inbound_pipeline(ctx: InboundContext) -> List[Step]:
     """Standard pipeline for an inbound message.
 
     Order matters:
-      1. Before-spam user webhooks — may DROP, RETRY, or set is_spam.
-      2. ``arc`` — holds (RETRY) a message whose *trusted* ARC seal couldn't
+      1. Before-spam user webhooks: may DROP, RETRY, or set is_spam.
+      2. ``arc``: holds (RETRY) a message whose *trusted* ARC seal couldn't
          be verified due to a DNS failure (only when an allowlist is set).
-      3. ``hardcoded_rules`` — header-match, ``arc`` and ``sender_trust``
+      3. ``hardcoded_rules``: header-match, ``arc`` and ``sender_trust``
          rules per config.
-      4. ``rspamd`` — fills the gap if nothing decided spam yet, and
+      4. ``rspamd``: fills the gap if nothing decided spam yet, and
          caches symbols for the next step. An ``inbox`` rule keeps the
          message out of Junk, unless the antivirus flagged it.
-      5. ``inbound_auth`` — DKIM / DMARC verdict, recorded in the postmark
+      5. ``inbound_auth``: DKIM / DMARC verdict, recorded in the postmark
          (unless a ``sender_trust`` rule already needed it).
-      6. After-spam user webhooks — see the verdict, may override it,
+      6. After-spam user webhooks: see the verdict, may override it,
          may add labels, may DROP/RETRY.
     """
     # Imported here to avoid the inbound_pipeline ↔ dispatch_webhooks

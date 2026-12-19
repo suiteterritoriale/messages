@@ -72,8 +72,9 @@ class ParseOptions:
         can be shown while rspamd did not scan them.
     max_header_value_bytes : int
         Maximum octet-length of a single header value. A message
-        carrying a longer field is **rejected** — ``parse_email``
-        returns ``None`` — rather than truncated: there is no generally
+        carrying a longer field is **rejected** (``parse_email``
+        returns ``None``) rather than truncated (To, Cc and Bcc aside:
+        they are cut at ``max_address_list_bytes``): there is no generally
         safe cut point for an arbitrary field, and a byte cut can
         manufacture a value that was never sent (a shortened address
         list re-parses to a different address). Also guards the
@@ -84,6 +85,13 @@ class ParseOptions:
         policy, sourced from Postfix's ``header_size_limit``. Postfix
         discards the excess; we refuse, because it is rewriting a header
         where we assert identity from one. Default: 102 400.
+    max_header_fields : int
+        Maximum number of fields in one header section. A message whose
+        own section holds more is **rejected** (``parse_email`` returns
+        ``None``); a part's is not read (``MalformedPartHeaderDefect``).
+        Each field costs work and memory: 10 MB of short fields took
+        seconds and a gigabyte. Real mail holds about 130 at most.
+        Default: 1000.
     max_address_list_bytes : int
         Maximum byte-length of an address-list value handed to
         :func:`jmap_email.parse_addresses`. Cap protects against the
@@ -121,6 +129,7 @@ class ParseOptions:
     max_mime_nesting_depth: int = 31
     max_mime_parts: int = 1000
     max_header_value_bytes: int = 102_400
+    max_header_fields: int = 1000
     max_address_list_bytes: int = 100_000
     # 256 = RFC 8621 §4.1.4 ceiling for ``preview`` (a hard MUST NOT).
     max_preview_chars: int = 256

@@ -110,7 +110,7 @@ class TestDisplayNameFuzzing:
         assert name.count("?") >= sum(c in AS_QUESTION_MARK for c in text)
 
 
-TYPE_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")
+TYPE_RE = re.compile(r"[!#$%&'*+\-.^_`{|}~0-9a-z]+/[!#$%&'*+\-.^_`{|}~0-9a-z]+")
 
 type_byte = st.one_of(
     st.sampled_from(

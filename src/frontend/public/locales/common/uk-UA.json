@@ -897,6 +897,7 @@
   "This email prefix is not allowed for personal mailboxes. Please choose a different prefix.": "Цей префікс електронної пошти не дозволено для особистих поштових скриньок. Будь ласка, оберіть інший префікс.",
   "This event has been cancelled": "Цю подію скасовано",
   "This event has been cancelled by the organizer.": "Організатор скасував цю подію.",
+  "This file has no extension. Only open it if you trust the sender.": "Цей файл не має розширення. Відкривайте його тільки якщо ви довіряєте відправнику.",
   "This file looks suspicious": "Цей файл виглядає підозріло",
   "This is the mailbox owner, its access cannot be modified.": "Це власник поштової скриньки, доступ до неї не можна змінити.",
   "This is the only admin of this mailbox, you cannot therefore modify its access.": "Це єдиний адміністратор цієї поштової скриньки, тому ви не можете змінити доступ до неї.",

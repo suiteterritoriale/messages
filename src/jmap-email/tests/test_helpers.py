@@ -65,6 +65,11 @@ class TestSingleFromAddress:
             "victim@bank.com, <attacker@evil.co",
             "Team: a@x.com;",
             "<a@x.com> <b@y.com>",
+            "John <a@x.com> <b@y.com>",
+            "a@x.com, b@",
+            # One address to rspamd, two entries to the stdlib.
+            "Doe, John <j@x.com>",
+            "a@x.com, garbage",
             "",
         ],
     )
@@ -218,7 +223,9 @@ class TestHeaderLookup:
 
 
 class TestRepeatedOnceOnlyHeaders:
-    def test_names_every_repeated_field_of_rfc5322_3_6(self):
+    def test_names_every_repeated_field_of_rfc5322_3_6_shown_once(self):
+        """To, Cc and Bcc are read as one list, Reply-To fields shown only
+        when they agree."""
         once_only = [
             "From",
             "Sender",
@@ -232,9 +239,10 @@ class TestRepeatedOnceOnlyHeaders:
             "Subject",
             "Date",
         ]
+        merged = {"reply-to", "to", "cc", "bcc"}
         raw = "".join(f"{n}: x\r\n{n.upper()}: y\r\n" for n in once_only).encode()
         assert repeated_once_only_headers(parse_email(raw + b"\r\nb\r\n")) == sorted(
-            n.lower() for n in once_only
+            n.lower() for n in once_only if n.lower() not in merged
         )
 
     def test_fields_allowed_more_than_once_are_not_named(self):

@@ -124,8 +124,8 @@ def check_hardcoded_rules(
     sender_trust: Optional[Callable[[], Optional[SenderTrust]]] = None,
 ) -> Optional[str]:
     """Apply the per-domain ``rules`` list; return the first matching rule's
-    normalized action — ``"spam"`` (Junk), ``"ham"`` (deliver), ``"inbox"``
-    (no Junk over the spam score, still scanned) or ``"drop"`` (discard) — or
+    normalized action (``"spam"`` (Junk), ``"ham"`` (deliver), ``"inbox"``
+    (no Junk over the spam score, still scanned) or ``"drop"`` (discard)), or
     ``None`` if nothing matched.
 
     Rules are evaluated in list order (first match wins) and are of three

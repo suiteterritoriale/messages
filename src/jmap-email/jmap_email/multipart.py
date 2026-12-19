@@ -162,6 +162,11 @@ class Lines:
         self.body = body
         # The text of each line, and where the dashes of the lines with it are.
         self.by_text: dict[bytes, list[int]] = {}
+        # Where the dashes of all of them are, in order, and their text.
+        self.dashes: list[int] = []
+        self.texts: list[bytes] = []
+        # One object for a text: a line repeated does not take memory again.
+        same: dict[bytes, bytes] = {}
         self.overflow = False
         count = 0
         # Read as found: a list of every "--" line of a 10 MiB body of them
@@ -180,7 +185,23 @@ class Lines:
                 self.overflow = True
                 break
             count += 1
+            text = same.setdefault(text, text)
             self.by_text.setdefault(text, []).append(dash)
+            self.dashes.append(dash)
+            self.texts.append(text)
+
+    def prefixed(self, key: bytes, start: int, end: int) -> bool:
+        """Whether a line in ``body[start:end]`` begins with "--" and
+        boundary ``key`` (lowercased) and is no delimiter line of it: one
+        RFC 2046 §5.1.1 takes for a delimiter, as it compares only the
+        beginning of a line (``--boundaryX``, a nested boundary that begins
+        with this one)."""
+        exact = {key, key + b"--"}
+        first = bisect.bisect_left(self.dashes, start)
+        for text in self.texts[first : bisect.bisect_left(self.dashes, end)]:
+            if text.startswith(key) and text not in exact:
+                return True
+        return False
 
     def candidates(self, key: bytes, start: int, end: int) -> list[int]:
         """The lines of the delimiters of boundary ``key`` (lowercased) in
@@ -198,9 +219,9 @@ class Split(NamedTuple):
     """The parts of a multipart body as ``(start, end)`` offsets, what is
     before the first delimiter and after the closing one, and whether a
     lenient reader could split it otherwise: at a line we did not take, in
-    another case, after the closing delimiter, or past ``MAX_DELIMITERS``;
-    or with a boundary ending in "--", whose delimiter lines it reads as
-    closing ones."""
+    another case, after the closing delimiter, at a line that only begins
+    with the boundary, or past ``MAX_DELIMITERS``; or with a boundary ending
+    in "--", whose delimiter lines it reads as closing ones."""
 
     parts: list[tuple[int, int]]
     preamble: tuple[int, int]
@@ -245,7 +266,11 @@ def split(lines: Lines, start: int, end: int, written: str) -> Split:
             closed = True
             epilogue = (line.end(), end)
             break
-    ambiguous = lines.overflow or taken < len(candidates) or delimiter.endswith(b"--")
+    ambiguous = (
+        lines.overflow
+        or taken < len(candidates)
+        or lines.prefixed(delimiter[2:].lower(), start, end)
+    )
     if part_start is None:
         return Split([], (start, end), (end, end), False, False, ambiguous)
     if not closed:
@@ -268,6 +293,9 @@ _LONE_CR = re.compile(rb"\r(?!\n)")
 # RFC 5322 §2.2 ``ftext`` and its colon, or a folded line.
 _HEADER_LINE = re.compile(rb"[\x21-\x39\x3b-\x7e]+:.*|[ \t]+[^ \t].*")
 _FIELD_START = re.compile(rb"[\x21-\x39\x3b-\x7e]+:")
+# A line that is no continuation, so may start a field.
+_UNFOLDED_LINE = re.compile(rb"(?:^|\n)[^ \t]")
+_BOUNDARY_VALUE = re.compile(rb'boundary\s*=\s*(?:"([^"]*)"|([^";\s]+))')
 
 
 class PartSection(NamedTuple):
@@ -282,26 +310,43 @@ class PartSection(NamedTuple):
     nul: bool = False
 
 
-def part_section(body: bytes, start: int, end: int) -> PartSection:
+def part_section(
+    body: bytes, start: int, end: int, max_fields: int | None = None
+) -> PartSection:
     """The header section of the part ``body[start:end]``.
 
-    A part that starts with a line break has no header section. Neither
-    does one with no empty line whose first line is not a field. Otherwise
-    every line up to the first empty one must be a field or a continuation,
-    with no lone CR or NUL, for the section to be read.
+    A part that starts with a line break has no header section. One with
+    no empty line does not read unless empty: it is all header to
+    mail-parser, a body to rspamd when its first line is not a field.
+    Otherwise every line up to the first empty one must be a field or a
+    continuation, with no lone CR or NUL, and there must be at most
+    ``max_fields`` fields, for the section to be read.
     """
     if body.startswith(b"\r\n", start) or body.startswith(b"\n", start):
         return PartSection([], start + (2 if body[start] == 13 else 1), True)
     empty = _EMPTY_LINE.search(body, start, end)
     if empty is None:
-        alike = not (
+        # Readers that do not take it all for header may still find fields
+        # in it: from its first line, or past a lone CR.
+        header = bool(
             _FIELD_START.match(body, start, end) or _LONE_CR.search(body, start, end)
         )
-        return PartSection([], start, alike, not alike and b"\x00" in body[start:end])
+        return PartSection(
+            [], start, start == end, header and b"\x00" in body[start:end]
+        )
     section = body[start : empty.start()]
-    lines = re.split(rb"\r?\n", section)
     # Some readers end a name or value at a NUL.
     nul = b"\x00" in section
+    if (
+        max_fields is not None
+        and section.count(b"\n") >= max_fields
+        and next(
+            itertools.islice(_UNFOLDED_LINE.finditer(section), max_fields, None),
+            None,
+        )
+    ):
+        return PartSection([], start, False, nul)
+    lines = re.split(rb"\r?\n", section)
     alike = (
         not _LONE_CR.search(section)
         and not nul
@@ -324,6 +369,26 @@ def part_section(body: bytes, start: int, end: int) -> PartSection:
     )
 
 
+def names_boundary_of(
+    body: bytes, start: int, end: int, boundaries: tuple[bytes, ...]
+) -> bool:
+    """Whether the lines of the part ``body[start:end]`` up to its first
+    empty one, which a lenient reader takes for its header section, name a
+    multipart, and the part holds a boundary that is, begins or begins
+    with one of ``boundaries`` (lowercased): its own, or one of a multipart
+    in it, which that reader splits too."""
+    empty = _EMPTY_LINE.search(body, start, end)
+    if b"multipart" not in body[start : empty.start() if empty else end].lower():
+        return False
+    part = body[start:end].lower()
+    values = {quoted or token for quoted, token in _BOUNDARY_VALUE.findall(part)}
+    return any(
+        value.startswith(other) or other.startswith(value)
+        for value in values - {b""}
+        for other in boundaries
+    )
+
+
 # ---------------------------------------------------------------------------
 # Transfer encodings
 # ---------------------------------------------------------------------------
@@ -343,37 +408,51 @@ def transfer_encoding(values: list[str]) -> str | None:
 _BASE64_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 _NOT_BASE64 = bytes(set(range(256)) - set(_BASE64_CHARS))
 # A "=" that is not before two hex digits or a line break (RFC 2045 §6.7).
-_BAD_QP = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r?\n)")
+# Or a CR not before a LF: mail-parser drops it, rspamd and Python keep it.
+_BAD_QP = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r?\n)|\r(?!\n)")
 
 
 def decode_base64(data: bytes) -> bytes | None:
-    """A decoded base64 body, or None if decoders could disagree on it: a
-    ``=`` other than the final padding, or an incomplete last group.
-    Characters outside the base64 alphabet are ignored first."""
+    """A decoded base64 body, up to its first ``=`` (RFC 2045 §6.8: the
+    end of the data), what is not of the alphabet skipped. Every decoder
+    reads that much alike; past it, some stop (Perl's MIME::Base64, so
+    SpamAssassin), others go on, each its own way. The MPA's rspamd stops
+    there too (rspamd-base64-padding.patch). None when the data before it
+    ends in a group of one character, or of two or three with no ``=``
+    after: decoders read the bits left otherwise."""
     chars = data.translate(None, _NOT_BASE64)
-    # Groups of four, the last padded (RFC 2045 §6.8). Not a regex: a
-    # repeated group keeps state per group, hundreds of MB for 5 MB.
-    if (
-        len(chars) % 4
-        or chars.find(b"=", 0, max(len(chars) - 2, 0)) != -1
-        or (chars[-2:-1] == b"=" and chars[-1:] != b"=")
-    ):
+    end = chars.find(b"=")
+    if end != -1:
+        chars = chars[:end]
+    rest = len(chars) % 4
+    if rest == 1 or (rest and end == -1):
         return None
-    return binascii.a2b_base64(chars)
+    return binascii.a2b_base64(chars + b"=" * (-rest % 4))
+
+
+def base64_after_padding(data: bytes) -> bool:
+    """Whether base64 ``data`` has data after its first ``=``: lists append
+    their footer so, encoded apart. It is not decoded (``decode_base64``)."""
+    return b"=" in data.translate(None, _NOT_BASE64).rstrip(b"=")
 
 
 def looks_base64(data: bytes) -> bool:
     """Whether rspamd 4.3.3 decodes ``data`` with the base64 of the
     multipart it is in: base64 characters, white space only at either end
     of a line, and at least one character."""
-    return bool(data.translate(None, b" \t\r\n")) and all(
-        not line.strip(b" \t").translate(None, _BASE64_CHARS)
-        for line in re.split(rb"[\r\n]", data)
+    return (
+        _NOT_BASE64_OR_SPACE.search(data) is None
+        and _SPACE_IN_LINE.search(data) is None
+        and bool(data.strip(b" \t\r\n"))
     )
+
+
+_NOT_BASE64_OR_SPACE = re.compile(rb"[^A-Za-z0-9+/= \t\r\n]")
+_SPACE_IN_LINE = re.compile(rb"[A-Za-z0-9+/=][ \t]+[A-Za-z0-9+/=]")
 
 
 def decode_quoted_printable(data: bytes) -> bytes | None:
     """A decoded quoted-printable body, or None if it holds a ``=`` not
-    followed by two hex digits or a line break: decoders disagree on
-    those."""
+    followed by two hex digits or a line break, or a lone CR: decoders
+    disagree on those."""
     return None if _BAD_QP.search(data) else binascii.a2b_qp(data)

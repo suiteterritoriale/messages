@@ -1,5 +1,5 @@
 import { Attachment } from "@/features/api/gen/models/attachment";
-import { AttachmentItem } from "./attachment-item";
+import { AttachmentItem, isAttachment } from "./attachment-item";
 import { useTranslation } from "react-i18next";
 import { AttachmentHelper } from "@/features/utils/attachment-helper";
 import { DriveFile } from "@/features/forms/components/message-form/drive-attachment-picker";
@@ -44,7 +44,10 @@ export const AttachmentList = ({ attachments, spamReport = null }: AttachmentLis
             <div className="thread-attachment-list__body">
                 {attachments.map((attachment) => {
                     // Withheld by the server: there is nothing to open.
-                    const isWithheld = "isEncodingProblem" in attachment && attachment.isEncodingProblem;
+                    const isReceived = isAttachment(attachment);
+                    const isWithheld = isReceived && attachment.isEncodingProblem;
+                    // Downloaded untyped (blob download), so nothing tells the OS what it is.
+                    const hasNoExtension = isReceived && !isWithheld && !AttachmentHelper.getExtension(attachment);
                     return (
                         <AttachmentItem
                             key={`attachment-${attachment.name}-${attachment.size}-${attachment.created_at}`}
@@ -53,6 +56,7 @@ export const AttachmentList = ({ attachments, spamReport = null }: AttachmentLis
                             canPreview={!spamReport && !isWithheld}
                             variant={isWithheld ? "error" : "default"}
                             errorMessage={isWithheld ? t("Not available: this file could not be read safely.") : undefined}
+                            notice={hasNoExtension ? t("This file has no extension. Only open it if you trust the sender.") : undefined}
                         />
                     );
                 })}

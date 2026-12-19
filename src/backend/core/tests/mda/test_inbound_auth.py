@@ -230,6 +230,28 @@ class TestNativeDkimAlignment(_NativeBase):
         }
         assert self.verdict(parsed) == VERDICT_UNVERIFIED
 
+    @pytest.mark.parametrize(
+        ("values", "verdict"),
+        [
+            (["list@x.test", "list@x.test"], None),
+            (["list@x.test", " list@x.test"], None),
+            (["list@x.test", "a@example.com"], VERDICT_UNVERIFIED),
+            (["list@x.test", "List@x.test"], VERDICT_UNVERIFIED),
+        ],
+    )
+    def test_reply_to_copies_that_are_the_same_still_verify(self, values, verdict):
+        """The parser shows the Reply-To only when its copies agree: the one
+        shown is the one signed."""
+        self.dkim = [_sig("example.com")]
+        parsed = {
+            "from": [{"email": "ceo@example.com"}],
+            "headers": [
+                {"name": "From", "value": "ceo@example.com"},
+                *({"name": "Reply-To", "value": value} for value in values),
+            ],
+        }
+        assert self.verdict(parsed) == verdict
+
     def test_repeated_header_does_not_hide_a_dmarc_fail(self):
         """The From domain is still evaluated: adding a Subject must not turn
         a forgery into an unverified message."""

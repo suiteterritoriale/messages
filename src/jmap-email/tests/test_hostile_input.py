@@ -166,6 +166,19 @@ def test_a_subject_of_spaces_is_read_in_linear_time():
     assert parsed["subject"] == "a" + " " * 100_000 + "b"
 
 
+def test_a_from_of_quotes_ending_in_a_backslash_is_read_in_linear_time():
+    """An unclosed quoted-string ending in a backslash was rescanned from
+    each quote: about 50 s for a 100 KB From."""
+    value = b'\\" ' * 33_000
+    folded = b"\r\n ".join(value[i : i + 900] for i in range(0, len(value), 900))
+    raw = b'From: "' + folded + b"\\\r\nSubject: s\r\n\r\nx\r\n"
+    start = time.perf_counter()
+    parsed = parse_email(raw, extensions=True)
+    assert time.perf_counter() - start < 2.0
+    assert parsed is not None
+    assert "MultipleFromAddressesDefect" not in parsed["_ext"]["defects"]
+
+
 @pytest.mark.parametrize(
     ("value", "subject"),
     [

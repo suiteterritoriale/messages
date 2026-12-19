@@ -38,12 +38,15 @@ def stored_field(name: bytes, value: bytes) -> tuple[str, str]:
     return name.decode("ascii"), text.lstrip(" \t\r\n").rstrip("\r\n")
 
 
-def read_header_section(raw: bytes) -> tuple[list[tuple[str, str]], bytes, list[str]]:
+def read_header_section(
+    raw: bytes, max_fields: int | None = None
+) -> tuple[list[tuple[str, str]], bytes, list[str]]:
     """Return the fields of the header section of ``raw`` (``stored_field``),
     the body, and the defects.
 
     A lone CR in a field is read as a space. Skipped lines are left out.
-    The body is unchanged.
+    The body is unchanged. Past ``max_fields`` fields, reading stops with
+    ``TooManyHeaderFieldsDefect``.
     """
     # The name of each field, and the lines of its value.
     fields: list[tuple[bytes, list[bytes]]] = []
@@ -70,6 +73,9 @@ def read_header_section(raw: bytes) -> tuple[list[tuple[str, str]], bytes, list[
                 # rspamd reads it as a field; the stdlib and dkimpy do not.
                 defects.append("FirstHeaderLineIsContinuationDefect")
         elif (field := _FIELD_RE.match(content)) is not None:
+            if max_fields is not None and len(fields) == max_fields:
+                defects.append("TooManyHeaderFieldsDefect")
+                break
             if field.end() != len(field.group(1)) + 1:
                 # dkimpy refuses the field, and skips ``From :`` as an mbox
                 # line: a signer would sign the message without it.

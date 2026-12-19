@@ -19,8 +19,7 @@ overrides the same variable in `.defaults`:
 - `frontend.defaults` - Frontend configuration
 - `postgresql.defaults` - PostgreSQL database configuration
 - `keycloak.defaults` - Keycloak configuration
-- `mta-in.defaults` - Inbound mail server settings (Postfix)
-- `mta-in-py.defaults` - Inbound mail server settings (pymta)
+- `mta-in.defaults` - Inbound mail server settings (pymta)
 - `socks-proxy.defaults` - SOCKS proxy used for outbound delivery
 - `crowdin.defaults` - Translation service configuration
 
@@ -578,6 +577,7 @@ without redeploying the frontend (the flag is pulled from
 |----------|---------|-------------|----------|
 | `TRASHBIN_CUTOFF_DAYS` | `0` | Days an item may sit in the trashbin (trashed **or** spam messages) before the nightly `cleanup_trashbin_task` **permanently deletes** it. Age is measured from when the message entered the bin (`trashed_at`), falling back to `created_at` for rows written before that was recorded. Set to `0` to disable automatic deletion entirely. | Optional |
 | `MESSAGES_THREADING_MIN_SENDER_AUTH` | `unverified` | Weakest sender-auth verdict (`postmark["auth"]`, see [spam.md](spam.md#sender-authentication-dkim--dmarc)) with which an inbound message may join an existing thread: `forged` (any message), `unverified` (all but forged), or `verified` (only verified senders). Threading trusts sender-chosen headers (`In-Reply-To`, `References`), so a forged `From` could otherwise plant a message in a real conversation. With `inbound_auth` disabled every message counts as verified. Imports are never gated. Any other value is rejected at startup. | Optional |
+| `MESSAGES_INBOUND_ACCEPTED_DEFECTS` | none | Comma-separated defect names, each from `REFUSABLE_DEFECTS` in [`core/mda/refusal.py`](../src/backend/core/mda/refusal.py), for which inbound mail is accepted instead of refused at SMTP time, e.g. `NoBoundaryInMultipartDefect`. Empty by default, so a defect a later version adds to `REFUSABLE_DEFECTS` is refused. What accepting one costs: [mail-parsing.md](mail-parsing.md#smtp-refusal). An unknown name is rejected at startup. | Optional |
 | `TRASHBIN_ALLOW_EMPTY` | `admin` | Who may manually empty a trashbin folder from the UI, an irreversible bulk delete: `never` (only the nightly sweep deletes), `admin` (mailbox role `ADMIN`), or `editor` (role `EDITOR` and above). Any other value is rejected at startup. | Optional |
 | `INVITATION_VALIDITY_DURATION` | `604800` | Invitation validity (7 days) | Optional |
 | `MESSAGES_MANUAL_RETRY_MAX_AGE`| `604800` | Maximum age in seconds for a message to be eligible for manual retry of failed deliveries (7 days) | Optional |
@@ -860,8 +860,7 @@ The application uses environment files located in `deploy/env/` for different se
 - `frontend.defaults` - Frontend configuration
 - `postgresql.defaults` - PostgreSQL database configuration
 - `keycloak.defaults` - Keycloak configuration
-- `mta-in.defaults` - Inbound mail server settings (Postfix)
-- `mta-in-py.defaults` - Inbound mail server settings (pymta)
+- `mta-in.defaults` - Inbound mail server settings (pymta)
 - `socks-proxy.defaults` - SOCKS proxy used for outbound delivery
 - `crowdin.defaults` - Translation service configuration
 

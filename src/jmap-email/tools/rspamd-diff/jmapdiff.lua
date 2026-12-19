@@ -1,6 +1,8 @@
 -- rspamadm jmapdiff <files...>: one JSON line per file with what rspamd
--- parsed: subject, From addresses, and for each part its type, name, encoding,
--- the sha256 of its decoded content and, for a text part, its text.
+-- parsed: subject, From addresses, the Reply-To it checks, the URLs it
+-- extracted, and for each part its type, name, encoding, the type lua_magic
+-- detected, the sha256 of its decoded content and, for a text part, its text
+-- and whether it was read as HTML.
 local rspamd_task = require "rspamd_task"
 local rspamd_util = require "rspamd_util"
 local rspamd_logger = require "rspamd_logger"
@@ -37,6 +39,12 @@ local function handler(args)
         table.insert(froms, { addr = b64(f.addr), name = b64(f.name) })
       end
       out.from = froms
+      out.reply_to = b64(task:get_reply_sender())
+      local urls = {}
+      for _, u in ipairs(task:get_urls(true) or {}) do
+        table.insert(urls, b64(tostring(u:get_text())))
+      end
+      out.urls = urls
       local parts = {}
       for _, p in ipairs(task:get_parts() or {}) do
         local t, st = p:get_type()
@@ -51,6 +59,7 @@ local function handler(args)
           sha = sha(p:get_content()),
           len = p:get_length(),
           broken = p:is_broken() and true or false,
+          detected = p:get_detected_ext(),
         }
         if e.text then
           local tp = p:get_text()

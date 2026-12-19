@@ -56,7 +56,7 @@ Every PR should:
 
 - **PEP 585 / PEP 604 typing.** Use `list[X]` / `dict[K, V]` /
   `X | None` rather than `typing.List[X]` etc. No `from __future__
-  import annotations` — the supported floor is 3.14.10.
+  import annotations`: the supported floor is 3.14.10.
 - **No legacy stdlib imports inside hot paths.** If a regex or
   `email.utils` helper is the wrong tool, write the loop.
 - **Module-private symbols** are prefixed with `_`. Anything in

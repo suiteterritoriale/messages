@@ -5,6 +5,7 @@ Tests for the RFC 5322 email parser module.
 
 import base64
 import hashlib
+import logging
 import sys
 from datetime import datetime
 from datetime import timezone as dt_timezone
@@ -257,11 +258,11 @@ class TestHeaderDecoding:
 
     def test_decode_nonencoded_text_with_encoded_word_markers(self):
         """A "=?" that starts no word: readers may take it for the start of
-        one, so the value is kept as written."""
+        one, so the value is kept as written, without its words."""
         decoded = decode_rfc2047_header(
             "Subject with =? marker and =?utf-8?B?8J+YgA==?="
         )
-        assert decoded == "Subject with =? marker and =?utf-8?B?8J+YgA==?="
+        assert decoded == "Subject with =? marker and "
 
     def test_decode_multiple_encoded_words(self):
         """Test decoding multiple encoded words that need to be joined (RFC 2047)."""
@@ -464,7 +465,6 @@ class TestDateParsing:
         assert parsed["subject"] == "still here"
 
 
-@pytest.mark.django_db
 class TestEmailMessageParsing:
     """Test the main email message parsing function."""
 
@@ -765,19 +765,25 @@ This is a test email body.
     def test_parse_email_with_nul_bytes(self):
         """PostgreSQL text fields cannot store NUL (0x00) bytes. rspamd drops
         them from a header value; a body shows each as U+FFFD."""
-        raw = b"Subject: Test\x00Subject\x00With\x00NUL\nFrom: a@b.c\nTo: d@e.f\n\nBody\x00with\x00NUL\x00bytes."
+        head = b"Subject: Test\x00Subject\x00With\x00NUL\nFrom: a@b.c\nTo: d@e.f\n\n"
+        raw = head + b"Body\x00with\x00NUL\x00bytes." + b" more text" * 10
         parsed = parse_email(raw)
         assert parsed is not None
         assert parsed["subject"] == "TestSubjectWithNUL"
         assert len(parsed["textBody"]) == 1
         body_text = _body_text(parsed, parsed["textBody"][0])
         assert body_text == "\N{REPLACEMENT CHARACTER}".join(
-            ["Body", "with", "NUL", "bytes."]
+            ["Body", "with", "NUL", "bytes." + " more text" * 10]
         )
+        # More than one NUL in 32 bytes: binary data, no text.
+        parsed = parse_email(head + b"Body\x00with\x00NUL\x00bytes.")
+        assert parsed["textBody"] == []
+        assert len(parsed["attachments"]) == 1
 
     @pytest.mark.parametrize("charset", [b"", b"; charset=utf-8", b"; charset=utf-7"])
     def test_a_utf16_body_labelled_otherwise_shows_no_link(self, charset):
-        """rspamd finds no link in it (checked with rspamadm)."""
+        """rspamd finds no link in it (checked with rspamadm). It is
+        binary data here: no text at all."""
         body = "click http://evil.test now".encode("utf-16-le")
         raw = (
             b"From: a@b.c\nMIME-Version: 1.0\nContent-Type: text/plain"
@@ -786,7 +792,8 @@ This is a test email body.
             + base64.encodebytes(body)
         )
         parsed = parse_email(raw)
-        assert "http://evil.test" not in _body_text(parsed, parsed["textBody"][0])
+        assert parsed["textBody"] == []
+        assert len(parsed["attachments"]) == 1
 
     def test_parse_message_content_simple(self, stdlib_simple_message):
         """Test parsing content of a simple text message."""
@@ -1752,7 +1759,7 @@ class TestBodyCharsetDecoding:
             # nothing is shown.
             (b"; charset=ibm-1047", b"\xc1\x82", "", True),
             (b"; charset=ibm437", b"\xe6", "", True),
-            (b"; charset=utf-16", "click".encode("utf-16-be"), "", True),
+            (b"; charset=utf-16", b"click", "", True),
             (b"; charset=x-bogus", b"caf\xc3\xa9", "", True),
             (b"; charset=iso-2022-kr", b"click", "", True),
             (b"; charset=iso-2022-jp", b"\x1b$Bclick\x80", "", True),
@@ -1769,6 +1776,12 @@ class TestBodyCharsetDecoding:
         )
         assert parsed["bodyValues"]["1"]["value"] == value
         assert parsed["bodyValues"]["1"]["isEncodingProblem"] is problem
+
+    def test_utf16_text_is_a_file(self):
+        """One NUL in two bytes: binary data, whatever the label."""
+        parsed = _parse(_plain("click".encode("utf-16-be"), b"; charset=utf-16"))
+        assert parsed["textBody"] == []
+        assert [a["type"] for a in parsed["attachments"]] == ["text/plain"]
 
     @pytest.mark.parametrize(
         ("params", "body", "value", "problem"),
@@ -2210,16 +2223,15 @@ class TestParserSecurityRegressions:
             "body text" in _body_text(parsed, part) for part in parsed["textBody"]
         )
 
-    def test_gh_137687_base64_past_double_equals_is_not_decoded(self):
-        """gh-137687: stdlib's base64 body decoder stops at the first
-        ``==`` padding token; AV scanners that don't behave the same
-        will see different content. Stacked base64 segments are not
-        decoded: the attachment is empty.
+    def test_gh_137687_base64_past_double_equals_is_dropped(self):
+        """gh-137687: the stdlib's base64 body decoder stopped at the first
+        padded group, other decoders go on (gh-145264 made Python go on),
+        each its own way. The file served stops at the first ``=``, as the
+        MPA's rspamd reads it.
 
         Source: https://github.com/python/cpython/issues/137687
         """
-        # Two valid base64 segments separated by newline. A bug would
-        # truncate at the first ``==`` padding.
+        # Two valid base64 segments separated by newline.
         first = base64.b64encode(b"part")
         assert first.endswith(b"==")
         assert base64.b64decode(first, validate=True) == b"part"
@@ -2236,7 +2248,8 @@ class TestParserSecurityRegressions:
         )
         parsed = parse_email(raw)
         assert len(parsed["attachments"]) == 1
-        assert parsed["attachments"][0]["content"] == b""
+        assert parsed["attachments"][0]["content"] == b"part"
+        assert not parsed["attachments"][0].get("isEncodingProblem")
 
     def test_deeply_nested_multipart_bomb_does_not_recursion_error(self):
         """Defense against MIME bombs: 1000-level multipart nesting
@@ -2300,8 +2313,9 @@ class TestParserSecurityRegressions:
         """Dovecot CVE-2024-23184 / Postfix ``header_address_token_limit``:
         a hostile ``To:`` with 50_000 addresses must not allocate
         unbounded memory or block the worker. The header is past
-        ``max_header_value_bytes``, so the message is refused — in
-        bounded time, which is what the CVE is about."""
+        ``max_header_value_bytes``: a destination list is cut at
+        ``max_address_list_bytes``, in bounded time, which is what the
+        CVE is about."""
         import time as _time
 
         addrs = ", ".join(f"u{i}@example.com" for i in range(50_000))
@@ -2313,10 +2327,37 @@ class TestParserSecurityRegressions:
             b"body\r\n"
         )
         start = _time.monotonic()
-        parsed = parse_email(raw)
+        parsed = parse_email(raw, extensions=True)
         elapsed = _time.monotonic() - start
-        assert parsed is None
-        assert elapsed < 10.0, f"rejecting 50k addresses took {elapsed:.2f}s"
+        assert parsed is not None
+        assert 0 < len(parsed["to"]) < 50_000
+        assert parsed["_ext"]["defects"] == ["AddressListTruncatedDefect"]
+        assert elapsed < 10.0, f"cutting 50k addresses took {elapsed:.2f}s"
+
+    def test_fields_past_the_address_budget_are_logged_once(self, caplog):
+        """Each To field past the budget logged a line: 480 000 for one
+        message."""
+        raw = (
+            b"From: a@b.com\r\nTo: "
+            + b"x" * 100_001
+            + b"\r\n"
+            + b"To: u@x.example\r\n" * 500
+            + b"Date: "
+            + b"z" * 50_000
+            + b"\r\n\r\nx\r\n"
+        )
+        with caplog.at_level(logging.WARNING, logger="jmap_email.parser"):
+            parsed = parse_email(raw, extensions=True)
+        assert parsed["to"] == []
+        assert "AddressListTruncatedDefect" in parsed["_ext"]["defects"]
+        assert len(caplog.records) == 2
+        assert all(len(r.getMessage()) < 300 for r in caplog.records)
+
+    @pytest.mark.parametrize("name", [b"Reply-To", b"Resent-To", b"X-List"])
+    def test_other_fields_over_the_header_cap_are_refused(self, name):
+        addrs = ", ".join(f"u{i}@example.com" for i in range(10_000))
+        raw = b"From: a@b.com\r\n" + name + b": " + addrs.encode() + b"\r\n\r\nx\r\n"
+        assert parse_email(raw) is None
 
     def test_address_list_under_the_header_cap_is_cut_at_a_separator(self):
         """Between ``max_address_list_bytes`` and ``max_header_value_bytes``
@@ -4387,13 +4428,14 @@ def _nested(depth, body_lines=4, line_len=2):
     """A message nested ``depth`` multipart levels deep with a flat body.
 
     Each level gets a distinct boundary — reused boundaries collapse in
-    the stdlib and trip the separate body-smuggling defence.
+    the stdlib and trip the separate body-smuggling defence. "B1" would
+    begin "B10": one boundary may not begin another.
     """
     body = (
         b"Content-Type: text/plain\n\n" + (b"x" * (line_len - 1) + b"\n") * body_lines
     )
     for i in range(depth):
-        tok = f"B{i}".encode()
+        tok = f"B{i}_".encode()
         body = (
             b'Content-Type: multipart/mixed; boundary="'
             + tok
@@ -5431,7 +5473,7 @@ class TestUnreadableCharset:
         assert parsed["bodyValues"] == {
             "1": {"value": "", "isEncodingProblem": True, "isTruncated": False}
         }
-        assert parsed["_ext"]["defects"] == []
+        assert parsed["_ext"]["defects"] == ["UnknownCharsetDefect"]
 
 
 class TestFoldInsideQuotes:
