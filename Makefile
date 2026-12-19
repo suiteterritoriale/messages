@@ -68,7 +68,6 @@ create-env-files: \
 	deploy/env/backend.local \
 	deploy/env/frontend.local \
 	deploy/env/mta-in.local \
-	deploy/env/mta-in-py.local \
 	deploy/env/socks-proxy.local
 .PHONY: create-env-files
 
@@ -144,6 +143,7 @@ build: build-python-base ## build the project containers
 build-back-distroless: build-python-base ## build the distroless production image
 	@docker buildx build --load --target runtime-distroless-prod -t messages-distroless \
 		-f src/backend/Dockerfile \
+		--build-context jmap-email=src/jmap-email \
 		src/backend/
 .PHONY: build-back-distroless
 
@@ -172,7 +172,7 @@ test-keycloak-image: build-keycloak-image ## build and smoke-test the Keycloak p
 .PHONY: test-keycloak-image
 
 build-pymta-distroless: build-python-base ## build the pymta distroless production image
-	@docker build --target runtime-distroless-prod -t messages-pymta-distroless -f src/mta-in/Dockerfile.pymta src/mta-in/
+	@docker build --target runtime-distroless-prod -t messages-pymta-distroless src/mta-in/
 .PHONY: build-pymta-distroless
 
 test-pymta-distroless: build-pymta-distroless ## build and smoke-test the pymta distroless production image
@@ -309,8 +309,7 @@ lint: \
   lint-back \
   lint-front \
   typecheck-front \
-  lint-mta-in \
-  lint-mta-in-py
+  lint-mta-in
 .PHONY: lint
 
 lint-check:  ## run all linters in check mode (no auto-fix)
@@ -358,16 +357,10 @@ lint-front: ## run the frontend linter
 	@$(COMPOSE) run --rm frontend-tools npm run lint
 .PHONY: lint-front
 
-lint-mta-in: ## lint mta-in python sources (Postfix milter implementation, deprecated)
-	$(COMPOSE_RUN) --rm -e EXEC_CMD_ONLY=true mta-in-test ruff format .
-	#$(COMPOSE_RUN) --rm -e EXEC_CMD_ONLY=true mta-in-test ruff check . --fix
-	#$(COMPOSE_RUN) --rm -e EXEC_CMD_ONLY=true mta-in-test pylint .
-.PHONY: lint-mta-in
-
-lint-mta-in-py: ## lint mta-in python sources (pure-Python pymta implementation)
+lint-mta-in: ## lint mta-in python sources
 	$(COMPOSE_RUN) --rm -e EXEC_CMD_ONLY=true mta-in-py-test ruff format .
 	$(COMPOSE_RUN) --rm -e EXEC_CMD_ONLY=true mta-in-py-test ruff check . --fix
-.PHONY: lint-mta-in-py
+.PHONY: lint-mta-in
 
 
 # -- Tests
@@ -377,7 +370,6 @@ test: \
   test-back \
   test-front \
   test-mta-in \
-  test-mta-in-py \
   test-mpa \
   test-socks-proxy
 .PHONY: test
@@ -417,25 +409,21 @@ test-front-amd64: ## run the frontend tests in amd64
 	$(COMPOSE) run --rm frontend-tools-amd64 npm run test -- $${args:-${1}}
 .PHONY: test-front-amd64
 
-test-mta-in: build-python-base ## run the mta-in tests against the Postfix milter implementation (deprecated)
-	@$(COMPOSE) run --build --rm mta-in-test
+test-mta-in: build-python-base ## run the mta-in tests (fails under 100% coverage)
+	@$(COMPOSE) run --build --rm mta-in-py-test
 .PHONY: test-mta-in
 
-test-mta-in-py: build-python-base ## run the mta-in tests against the pure-Python implementation (fails under 100% coverage)
-	@$(COMPOSE) run --build --rm mta-in-py-test
-.PHONY: test-mta-in-py
+test-mta-in-e2e: build-python-base ## run pymta and the real backend together, over SMTP, on a throwaway database
+	@bin/test-mta-in-e2e
+.PHONY: test-mta-in-e2e
 
-test-mta-in-py-e2e: build-python-base ## run pymta and the real backend together, over SMTP, on a throwaway database
-	@bin/test-mta-in-py-e2e
-.PHONY: test-mta-in-py-e2e
-
-fuzz-mta-in-py: build-python-base ## run the pymta Hypothesis fuzz suite (about a minute; FUZZ_EXAMPLES=n to scale)
+fuzz-mta-in: build-python-base ## run the pymta Hypothesis fuzz suite (about a minute; FUZZ_EXAMPLES=n to scale)
 	@$(COMPOSE) run --build --rm -e EXEC_CMD_ONLY=true -e FUZZ_EXAMPLES mta-in-py-test pytest -q -m fuzz tests/
-.PHONY: fuzz-mta-in-py
+.PHONY: fuzz-mta-in
 
-fuzz-mta-in-py-intensive: ## run the pymta fuzz suite with 10x more examples (about 10 min)
-	@FUZZ_EXAMPLES=19000 $(MAKE) fuzz-mta-in-py
-.PHONY: fuzz-mta-in-py-intensive
+fuzz-mta-in-intensive: ## run the pymta fuzz suite with 10x more examples (about 10 min)
+	@FUZZ_EXAMPLES=19000 $(MAKE) fuzz-mta-in
+.PHONY: fuzz-mta-in-intensive
 
 
 test-mpa: build-python-base ## run the mpa tests
@@ -463,6 +451,16 @@ format-jmap-email: build-python-base ## lint the jmap-email library (ruff check 
 typecheck-jmap-email: build-python-base ## type-check the jmap-email library with ty (Astral, Rust)
 	@$(COMPOSE) run --build --rm --entrypoint ty jmap-email-test check
 .PHONY: typecheck-jmap-email
+
+rspamd-diff-jmap-email: ## compare jmap-email with rspamd 4.3.3 on the .eml files of MSGDIR (PYTHON: one with jmap-email installed)
+	@test -n "$(MSGDIR)" || { echo "usage: make rspamd-diff-jmap-email MSGDIR=dir"; exit 1; }
+	@src/jmap-email/tools/rspamd-diff/run.sh "$(MSGDIR)"
+.PHONY: rspamd-diff-jmap-email
+
+mailparser-diff-jmap-email: ## compare jmap-email with mail-parser 1.0.6 on the .eml files of MSGDIR (PYTHON: one with jmap-email installed)
+	@test -n "$(MSGDIR)" || { echo "usage: make mailparser-diff-jmap-email MSGDIR=dir"; exit 1; }
+	@src/jmap-email/tools/mailparser-diff/run.sh "$(MSGDIR)"
+.PHONY: mailparser-diff-jmap-email
 
 release-jmap-email: ## publish jmap-email to PyPI (interactive: TestPyPI → smoke install → PyPI)
 	@bin/release-jmap-email.sh
@@ -952,12 +950,12 @@ test-keycloak: ## run all Keycloak provider tests (builds JARs, brings up Keyclo
 	@bin/test-keycloak
 .PHONY: test-keycloak
 
-deps-lock-mta-in: build-python-base ## lock the dependencies for mta-in (shared between both implementations)
+deps-lock-mta-in: build-python-base ## lock the dependencies for mta-in
 	@$(COMPOSE) run --rm --build mta-in-uv uv lock
 	@$(MAKE) deps-audit-mta-in
 .PHONY: deps-lock-mta-in
 
-deps-audit-mta-in: build-python-base ## audit mta-in dependencies (all extras) for vulnerabilities
-	@$(COMPOSE) run --rm --no-deps -e HOME=/tmp -e EXEC_CMD_ONLY=true --build mta-in-test pip-audit
+deps-audit-mta-in: build-python-base ## audit mta-in dependencies for vulnerabilities
+	@$(COMPOSE) run --rm --no-deps -e HOME=/tmp -e EXEC_CMD_ONLY=true --build mta-in-py-test pip-audit
 .PHONY: deps-audit-mta-in
 

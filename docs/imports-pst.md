@@ -145,7 +145,8 @@ For each folder, detection is attempted in this order:
 The "Top of Personal Folders" wrapper folder is skipped by locating the IPM
 subtree via `PR_IPM_SUBTREE_ENTRYID` on the message store. All folder
 iteration starts from the IPM subtree, not the root folder. This excludes
-internal folders like "Freebusy Data", "Search Root", etc.
+internal folders like "Freebusy Data", "Search Root", etc. Messages stored in
+the IPM subtree itself are imported like those of a normal folder at the top.
 
 ## Message Processing
 
@@ -155,21 +156,80 @@ Each pypff message is converted to RFC 5322 format by `reconstruct_eml()`:
 
 1. **Transport headers** (if available): Used for threading headers
    (`Message-ID`, `In-Reply-To`, `References`), sender, recipients, date
-2. **MAPI properties** (fallback): Sender from `PR_SENDER_*` properties,
-   recipients from the recipient table, date from `delivery_time` /
-   `client_submit_time`
-3. **Body**: Plain text and/or HTML body
+2. **MAPI properties** (fallback): From and Sender from the `PR_SENT_REPRESENTING_*`
+   and `PR_SENDER_*` properties, recipients from the recipient table, date from
+   `delivery_time` / `client_submit_time`
+3. **Body**: Plain text and/or HTML body. A message whose body Outlook stored
+   only as RTF gets an empty text body and the RTF as a `message.rtf`
+   attachment (`application/rtf`). The importer decompresses
+   `PR_RTF_COMPRESSED` itself (MS-OXRTFCP), not with libpff's `rtf_body`,
+   which allocates the size the header claims before reading. A claimed size
+   over `MAX_INCOMING_EMAIL_SIZE` fails the message; a corrupt body (CRC,
+   sizes, end marker) is logged and left out, as libpff refuses it.
+   Uncompressed bodies, which libpff refuses, are kept.
 4. **Attachments**: Filenames from `PR_ATTACH_LONG_FILENAME` / `PR_ATTACH_FILENAME`
    MAPI properties, with MIME type from `PR_ATTACH_MIME_TAG`
 
-### Sender Resolution
+### Address Resolution
 
-For Exchange (EX) address types, SMTP addresses are resolved in order:
-1. `PR_SENDER_SMTP_ADDRESS`
-2. `PR_SENDER_EMAIL_ADDRESS` (if it contains `@`)
-3. `sender_name` parsed as email
-4. Store owner email from message store `PR_DISPLAY_NAME` (fallback for
-   Exchange sent items with no SMTP address)
+Addresses come from the transport headers and from MAPI address properties,
+never from a display name (`sender_name`, `PR_DISPLAY_NAME`,
+`PR_DISPLAY_TO/CC/BCC`): whoever wrote the message chose those.
+
+Without a From in the transport headers, the From and Sender follow
+MS-OXCMAIL 2.1.3.1.3 and 2.1.3.1.4:
+- **From** is the mailbox the message was sent on behalf of:
+  `PR_SENT_REPRESENTING_SMTP_ADDRESS`, then `PR_SENT_REPRESENTING_EMAIL_ADDRESS`,
+  then the one-off `PR_SENT_REPRESENTING_ENTRYID`.
+- **Sender** is the mailbox that sent it: `PR_SENDER_SMTP_ADDRESS`, then
+  `PR_SENDER_EMAIL_ADDRESS`, then the one-off `PR_SENDER_ENTRYID`. It is
+  written only when it differs from From, and is the From when there is no
+  sent-representing address.
+
+With a From in the transport headers, a single `Sender` header naming another
+mailbox is kept. A From header repeated, or naming a mailbox next to other
+entries (a list, a group, `victim@bank.example, <attacker@x`), gives
+`unknown@sender.invalid`, as the MBOX and EML imports read it; such a Sender
+header is left out.
+
+`PR_CREATOR_SMTP_ADDRESS` and `PR_LAST_MODIFIER_SMTP_ADDRESS` are not read:
+the last modifier can be the mailbox owner. A message with no From gets
+`unknown@sender.invalid`.
+
+To, Cc and Bcc the transport headers lack come from the recipient table
+(`message.recipients`): `PR_SMTP_ADDRESS` first for an EX recipient,
+`PR_EMAIL_ADDRESS` first otherwise, then the row's one-off `PR_ENTRYID`. A
+recipient with none is skipped.
+
+**Exchange addresses.** Exchange stores an internal mailbox by its X.500 DN
+(`/o=Org/ou=.../cn=Recipients/cn=jdoe`), and in the transport headers by an
+IMCEA address (`IMCEAEX-_o=Org_ou=..._cn=jdoe@domain`, MS-OXCMAIL 2.1.3.1.8):
+- While building the plan, the importer records each DN the PST pairs with
+  an SMTP address: `PR_SENDER_*`, `PR_SENT_REPRESENTING_*`, `PR_RECEIVED_BY_*`
+  and `PR_RCVD_REPRESENTING_*` pairs, and EX rows of the recipient tables. A DN
+  paired with two different addresses is not recorded.
+- A DN, alone in a MAPI property or in an `IMCEAEX` address, takes its
+  recorded SMTP address. In a transport header a bare DN is no address and is
+  dropped. A value starting with `/` and holding an `@` that is no recorded DN
+  is an SMTP address (RFC 2156 X.400, `/G=Jean/S=Dupont/@gw.example`).
+- An `IMCEASMTP` address is unwrapped. An `IMCEANOTES` address gives the
+  internet address Lotus Notes wrote with its own domain appended
+  (`Jim <jim@example.com>@ENRON`); a Notes name (`Jim Smith/Corp/Enron@ENRON`)
+  has none. Other IMCEA types (fax, X.400) have no SMTP address.
+- A header address without an SMTP address is dropped; a header From without
+  one falls back to MAPI.
+
+**ANSI PSTs.** libpff reads 8-bit MAPI strings in the codepage of the whole
+file (Windows-1252). Display names, address properties (the DN and SMTP pairs
+recorded while building the plan too) and attachment filenames are read in the
+message's `PR_MESSAGE_CODEPAGE` instead, as libpff does for the subject and
+bodies.
+
+**Resume.** A run resumes at a position in the plan, saved with
+`PST_PLAN_VERSION`. A position saved under another version, by a run the
+deploy of a new plan interrupted, is dropped: the import starts again from
+the first message, and those delivered already are found by their
+Message-ID.
 
 ### Flag and Label Mapping
 
@@ -217,6 +277,12 @@ limiting memory usage.
 - **Unreadable single message.** A message libpff can't read, or whose EML
   reconstruction raises, is counted as one failure (`eml_bytes=None`) and the
   walk continues — one bad message never aborts the import.
+- **Unreadable parts of the archive.** A folder whose message list or
+  subfolders libpff can't read, a message it can't read while building the
+  plan, and an unreadable attachment or attachment list are skipped with a
+  warning in the log. These are not counted as failures.
+- **Items that are not messages.** An item libpff does not recognize as a
+  message (it gives a bare `pypff.item`) is skipped with a warning.
 
 ## Key Files
 
@@ -229,5 +295,47 @@ limiting memory usage.
 
 ## Dependencies
 
-- **pypff** (libpff-python): Python bindings for reading PST files. Requires
-  `build-essential` for compilation in Docker.
+- **pypff** (libpff-python): Python bindings for reading PST files. The
+  recipient table (`message.recipients`) needs 20260926 or later.
+
+## Backlog
+
+Known gaps, with counts from a test corpus of 36 public PST and OST files
+(4661 items).
+
+- **Re-importing does not repair.** A message already in the mailbox is
+  skipped by Message-ID on a new import, so mail imported by an older version
+  keeps its recipients and sender. Repairing it means re-importing into an
+  empty mailbox, or matching on Message-ID and replacing what changed.
+- **Embedded messages.** A forwarded message attached as an item
+  (`PR_ATTACH_METHOD` 5) has no pypff binding (`libpff_attachment_get_item`).
+  `read_buffer` returns libpff's internal node bytes, imported as a junk
+  `application/octet-stream` attachment (84 in the corpus). Skip them, or
+  rebuild them as `message/rfc822` once pypff exposes them.
+- **RTF bodies.** RTF-only messages (408 in the corpus, almost all in OSTs)
+  import with an empty body and a `message.rtf` attachment. Most are
+  `\fromtext` and some `\fromhtml` encapsulations (MS-OXRTFEX), which can be
+  turned back into a text or HTML body.
+- **Items that are not mail.** Folders without a container class can hold
+  appointments, contacts, tasks and notes, imported as mail. Skipping message
+  classes known not to be mail (`IPM.Appointment`, `IPM.Contact`,
+  `IPM.DistList`, `IPM.Task`, `IPM.StickyNote`, `IPM.Activity`) would not miss
+  mail; keeping only known mail classes would, as mail comes in many classes
+  (`IPM.Note.*`, `IPM.Schedule.Meeting.*`, `REPORT.*`, `IPM.Post`, custom
+  ones).
+- **OST layout.** In an OST the IPM subtree sits under "Root - Mailbox", not
+  under the root folder, and `_find_ipm_subtree` only looks at the root's
+  children: special folders are then not detected.
+- **Folder names in ANSI PSTs** are read in the file's codepage: a folder has
+  no `PR_MESSAGE_CODEPAGE`.
+- **Categories.** Outlook categories (`Keywords`, a multi-value named
+  property) could become labels.
+- **Untrusted C parser.** libpff parses the uploaded file in the worker
+  process. CVE-2026-116735 (fixed in 20261030) and CVE-2026-110598 (affects
+  through 20260926) are filed against the libpff repository, not the PyPI
+  package, so `pip-audit` does not report them: track libpff releases by
+  hand, and consider parsing in a subprocess with memory and time limits.
+- **Build tools.** `build-essential` in `src/backend/Dockerfile` may only be
+  there to build libpff-python from source; 20261030 has manylinux wheels for
+  x86_64 and aarch64. Check that no other dependency builds from source before
+  dropping it.

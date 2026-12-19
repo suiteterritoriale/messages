@@ -409,6 +409,16 @@ class TestWithPreview:
             preview.PREVIEW_SENDER_MAX_CHARS
         )
 
+    @pytest.mark.parametrize(
+        "sender_name",
+        ["support@bank.test", "Support (support@bank.test)", "support＠bank.test"],
+    )
+    def test_sender_name_holding_an_at_sign_shows_the_address(self, sender_name):
+        """Devices show ``sender`` as it is: a name that reads as another
+        address must not reach them."""
+        _user, message = _message(sender_name=sender_name, sender_email="x@evil.test")
+        assert preview.build_preview(message)["sender"] == "x@evil.test"
+
     def test_worst_case_payloads_fit_the_padded_size(self):
         """Every truncated char a 6-byte JSON escape (\\u00XX, the costliest)
         still fits the padded size, so no payload ever goes out unpadded: the

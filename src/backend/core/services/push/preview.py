@@ -42,6 +42,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from core import models
 from core.enums import PushPlatformChoices
+from core.mda.addresses import display_name
 from core.utils import b64url_decode, b64url_encode
 
 logger = getLogger(__name__)
@@ -99,10 +100,16 @@ def pad_json(data: dict) -> bytes:
 
 
 def build_preview(message: models.Message) -> dict:
-    """The content a device may show for ``message``: sender and subject."""
+    """The content a device may show for ``message``: sender and subject.
+
+    The devices show ``sender`` as it is, so the address replaces a name
+    that :func:`display_name` would not show.
+    """
     sender = message.sender
     return {
-        "sender": (sender.name or sender.email or "")[:PREVIEW_SENDER_MAX_CHARS],
+        "sender": (display_name(sender.name) or sender.email or "")[
+            :PREVIEW_SENDER_MAX_CHARS
+        ],
         "subject": (message.subject or "")[:PREVIEW_SUBJECT_MAX_CHARS],
     }
 

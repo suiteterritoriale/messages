@@ -1,6 +1,6 @@
 version = 1
 revision = 5
-requires-python = ">=3.14.6, <4.0"
+requires-python = ">=3.14.10, <4.0"
 
 [[package]]
 name = "astroid"
@@ -218,7 +218,7 @@ wheels = [
 
 [[package]]
 name = "jmap-email"
-version = "0.3.1"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "idna" },

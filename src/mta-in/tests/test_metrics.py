@@ -1,7 +1,6 @@
-"""Prometheus metrics tests — pymta-only.
+"""Prometheus metrics tests.
 
-Skipped automatically when ``MTA_METRICS_URL`` is not set (i.e. when running
-against the Postfix implementation, which has no Prometheus endpoint).
+Skipped when ``MTA_METRICS_URL`` is not set.
 """
 
 import logging

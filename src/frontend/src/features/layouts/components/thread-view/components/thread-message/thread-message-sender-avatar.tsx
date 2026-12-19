@@ -1,6 +1,7 @@
 import { Correspondent } from "@/features/api/gen";
 import { ContactAvatar } from "@/features/ui/components/contact-avatar";
 import { useAddressBookContact } from "@/features/ui/components/contact-chip/use-address-book-contact";
+import MailHelper from "@/features/utils/mail-helper";
 
 type ThreadMessageSenderAvatarProps = {
     sender: Pick<Correspondent, "name" | "email">;
@@ -19,7 +20,7 @@ export const ThreadMessageSenderAvatar = ({ sender, withPhoto }: ThreadMessageSe
 
     return (
         <ContactAvatar
-            fullName={sender.name || sender.email}
+            fullName={MailHelper.displayName(sender.name) || sender.email}
             photoUrl={addressBook.entry?.photo_url}
         />
     );

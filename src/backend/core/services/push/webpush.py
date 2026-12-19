@@ -62,8 +62,8 @@ def _valid_vapid_subject(subject) -> bool:
 
     BLIND SPOT: this only validates the URI *scheme*, not that the correspondent is
     real/routable. Apple's push service (Safari) additionally validates the
-    correspondent and rejects a scheme-valid but non-routable domain — e.g. a
-    ``.local``/``localhost`` address like ``mailto:admin@admin.local`` — with a
+    correspondent and rejects a scheme-valid but non-routable domain (e.g. a
+    ``.local``/``localhost`` address like ``mailto:admin@admin.local``) with a
     **403**, while Chrome/FCM accept it. So a subject can pass this check and
     still break Safari *only*, with no clue beyond the 403 in the send logs.
     That case can't be caught here (it's Apple's runtime decision); configure a

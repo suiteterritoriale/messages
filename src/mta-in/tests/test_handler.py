@@ -807,6 +807,61 @@ async def test_message_rejecting_status_still_bounces(status):
 
 
 @pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("duplicate_headers", b"550 5.7.1 Message not RFC 5322 compliant: duplicate headers\r\n"),
+        ("malformed_headers", b"550 5.7.1 Message not RFC 5322 compliant: malformed headers\r\n"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_header_refusal_says_why(reason, expected):
+    reply = await _deliver_with(
+        MDAResult(
+            ok=False,
+            temp_fail=False,
+            payload={"status": "error", "reason": reason},
+            status_code=400,
+        )
+    )
+    assert reply == expected
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        pytest.param("something_else", id="unknown"),
+        pytest.param(["duplicate_headers"], id="unhashable"),
+        pytest.param(None, id="null"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_other_reasons_get_the_generic_refusal(reason):
+    reply = await _deliver_with(
+        MDAResult(
+            ok=False,
+            temp_fail=False,
+            payload={"status": "error", "reason": reason},
+            status_code=400,
+        )
+    )
+    assert reply.startswith(b"554 5.6.0 Message rejected by delivery agent"), reply
+
+
+@pytest.mark.asyncio
+async def test_duplicate_headers_reason_on_a_deferral_still_defers():
+    # The reason only words a permanent refusal: it never makes one.
+    reply = await _deliver_with(
+        MDAResult(
+            ok=False,
+            temp_fail=True,
+            payload={"status": "error", "reason": "duplicate_headers"},
+            status_code=503,
+        )
+    )
+    assert reply.startswith(b"451 4.3.0"), reply
+
+
+@pytest.mark.parametrize(
     "payload",
     [
         pytest.param({}, id="empty-body-or-unparseable"),

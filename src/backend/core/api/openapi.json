@@ -8712,12 +8712,18 @@
                         "readOnly": true,
                         "nullable": true,
                         "description": "Content-ID for inline images"
+                    },
+                    "isEncodingProblem": {
+                        "type": "boolean",
+                        "description": "The content is withheld: it was not read as the spam filter read it, and the attachment downloads empty.",
+                        "readOnly": true
                     }
                 },
                 "required": [
                     "blobId",
                     "cid",
                     "created_at",
+                    "isEncodingProblem",
                     "name",
                     "sha256",
                     "size",
@@ -11186,6 +11192,10 @@
                     },
                     "content": {
                         "type": "string"
+                    },
+                    "isEncodingProblem": {
+                        "type": "boolean",
+                        "description": "Present and true when the part is not shown as the spam filter read it: an empty content is withheld, other text was read in the fallback charset (windows-1252)."
                     }
                 },
                 "required": [

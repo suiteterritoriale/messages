@@ -258,7 +258,7 @@ What cannot be told apart: an unescaped body line that is itself a genuine postm
 
 When exporting, the metadata headers (`Status`, `X-Status`, `X-Mozilla-Status`, `X-Mozilla-Status2`, `X-Keywords`, `X-Gmail-Labels`) are prepended at the top of the message, before the `Received:` chain, so the chain keeps its chronological descending order.
 
-Any copy of those headers already present in the stored message is stripped first, along with `X-Mozilla-Keys`, and so are continuation lines at the very top that belong to no header, which would otherwise extend the last prepended one. A lone CR counts as a line break there, as it does for the message parser. Only the header block is touched. A message imported from Takeout or an IMAP server keeps the headers it arrived with, the mailbox state has moved on since, and the importer reads *every* occurrence of the label headers: without stripping, a re-import would resurrect stale labels and flags.
+Any copy of those headers already present in the stored message is stripped first, along with `X-Mozilla-Keys`, and so are continuation lines at the very top that belong to no header, which would otherwise extend the last prepended one. Lines are read as the message parser reads them on re-import: they end at CRLF or LF, and a lone CR is text. Only the header block is touched. A message imported from Takeout or an IMAP server keeps the headers it arrived with, the mailbox state has moved on since, and the importer reads *every* occurrence of the label headers: without stripping, a re-import would resurrect stale labels and flags.
 
 ### Label Header Encoding
 

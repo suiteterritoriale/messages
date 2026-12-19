@@ -94,7 +94,7 @@ const ContactCard = ({ contact, senderUserName, deliveryStatus, deliveryActions,
 
     // The name the user gave in their address book, else the one the mailbox
     // knows the address by.
-    const name = addressBook.entry?.name || contact.name;
+    const name = addressBook.entry?.name || MailHelper.displayName(contact.name);
     const avatar = <ContactAvatar fullName={name || contact.email} photoUrl={addressBook.entry?.photo_url} size="large" />;
     const email = (
         <button type="button" className="contact-popover__identity-email" onClick={handleCopy}>

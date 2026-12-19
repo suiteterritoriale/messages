@@ -85,6 +85,28 @@ scanned once. When a `sender_trust` rule needs the authentication verdict before
 rspamd, the order flips: the check fetches the response and the rspamd step
 reuses it, errors included.
 
+### Antivirus
+
+The app offers every MIME part that is not shown as the body for download,
+named or not. By default, rspamd's `antivirus` module sends ClamAV a part
+only when it recognizes its content as a risky type (an executable, an
+archive, a PDF, ...), or when the part has a filename or
+`Content-Disposition: attachment` and is not an image. Images, and the
+parts without a name holding text, HTML or a format rspamd does not
+recognize, are not scanned. A filter matching every
+`Content-Type` makes it send every part with content, the text body and the
+parts of an attached message included:
+
+```
+# local.d/antivirus.conf
+clamav {
+  # servers, action, ...
+  mime_parts_filter_regex {
+    ANY = ".";
+  }
+}
+```
+
 ## Configuration: global and per-domain
 
 Spam behavior is driven by a single `SPAM_CONFIG` dictionary.
@@ -128,6 +150,12 @@ global → mail domain. (A future enhancement could add a per-mailbox layer.)
 
 > Note: there are no dedicated `RSPAMD_*` env vars — the rspamd URL and auth
 > live inside `SPAM_CONFIG` (`rspamd_url`, `rspamd_auth`).
+
+### Patched rspamd
+
+The MPA's rspamd is patched to read text and base64 as the app does. A
+stock rspamd still works, at a cost: see
+[mail-parsing.md](./mail-parsing.md#rspamd-patches).
 
 ## Sender authentication (DKIM / DMARC)
 
@@ -193,7 +221,8 @@ repeated header field that may occur only once (`From:`, `Sender:`,
 `Reply-To:`, `To:`, `Cc:`, `Bcc:`, `Subject:`, `Date:`, `Message-ID:`,
 `In-Reply-To:`, `References:`, `MIME-Version:`, `Content-Type:`,
 `Content-Transfer-Encoding:`), is never verified: the UI shows the first
-field, while a DKIM signature covers the last one. Apart from `From:`, the
+field (`To:`, `Cc:` and `Bcc:` merged), while a DKIM signature covers the
+last one. `Reply-To:` copies that differ only in white space count as one. Apart from `From:`, the
 From domain is still evaluated, so a DMARC fail still shows as forged.
 
 > **SPF is not surfaced as a standalone verdict.** It feeds DMARC (natively in
@@ -660,7 +689,7 @@ delivery.
 
 The reading view shows up to four banners, derived from the message's
 `stmsg_headers` (a serializer projection of the internal `Message.postmark`
-JSONField; legacy `X-StMsg-*` MIME headers are also merged for old messages).
+JSONField; Legacy `X-StMsg-*` MIME headers are not read anymore).
 
 > Naming note: "postmark" here is an **internal per-delivery pipeline record**
 > (`Message.postmark`), not the Postmark email SaaS.

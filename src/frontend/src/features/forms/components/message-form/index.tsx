@@ -331,7 +331,9 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
     const getDefaultAttachments = () => {
         let attachments: Attachment[] = [];
         if (draft?.attachments) attachments = [...draft.attachments];
-        if (mode === "forward" && parentMessage?.attachments) attachments = [...parentMessage.attachments];
+        if (mode === "forward" && parentMessage?.attachments) {
+            attachments = parentMessage.attachments.filter((attachment) => !attachment.isEncodingProblem);
+        }
         return attachments;
     }
 
@@ -401,10 +403,16 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
     // sender mailbox AND edit rights on the thread, and an existing draft.
     const canDeleteDraft = canWriteMessages && !!draft;
 
+    // A withheld attachment downloads empty: it is not forwarded. Not tied to
+    // `draft`, which an autosave sets while the form is open.
+    const withheldAttachmentCount = mode === "forward"
+        ? (parentMessage?.attachments ?? []).filter((attachment) => attachment.isEncodingProblem).length
+        : 0;
+
     const initialAttachments = useMemo((): (Attachment | DriveFile)[] => {
         // Include parent message attachments when forwarding
         const forwardedAttachments = (mode === "forward" && !draft && parentMessage?.attachments)
-            ? parentMessage.attachments
+            ? parentMessage.attachments.filter((attachment) => !attachment.isEncodingProblem)
             : [];
         const [, draftDriveAttachments] = MailHelper.extractDriveAttachmentsFromDraft(draft?.draftBody ?? '');
         return [...(draft?.attachments ?? []), ...forwardedAttachments, ...(draftDriveAttachments ?? [])];
@@ -1278,6 +1286,17 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
                         <DropZone isHidden={!formDropzone.isDragActive} />
                         <input {...formDropzone.getInputProps()} aria-hidden={true} />
                     </>
+                )}
+                {withheldAttachmentCount > 0 && (
+                    <div className="message-form__banners">
+                        <Banner type="warning" compact>
+                            <p>
+                                {t("An attachment could not be read safely and is not forwarded.", {
+                                    count: withheldAttachmentCount,
+                                })}
+                            </p>
+                        </Banner>
+                    </div>
                 )}
                 {(showReplyToWarning || showVisibleRecipientsWarning) && (
                     <div className="message-form__banners">

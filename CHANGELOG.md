@@ -59,6 +59,13 @@ and this project adheres to
 - `MESSAGES_DKIM_VERIFY_MIN_RSA_KEY_SIZE` sets the minimum RSA key length a
   DKIM signature or ARC seal needs to be trusted (default 1024, 2048
   recommended)
+- `manage.py reparse_messages` brings subjects, attachment flags, contact
+  names and thread fields up to date with the parser (dry run unless
+  `--apply`), and reports what it leaves as is
+- Tell when part of a message is not shown because it could not be read as
+  the spam filter read it: a banner, a notice in place of the part, and an
+  attachment marked not available and not forwarded. The API flags them
+  with `isEncodingProblem`
 
 ### Changed
 
@@ -124,11 +131,19 @@ and this project adheres to
   6 and the other npm dependencies in the Keycloak theme
 - Bump the Maven dependencies of the bulk-role-membership Keycloak extension
 - Bump @gouvfr-lasuite/ui-components to 1.3.0
+- PST import: libpff-python 20261030 reads the recipients of mail without
+  transport headers (sent items); the sender is the mailbox sent on behalf
+  of, never the item's creator; Exchange, IMCEA and Lotus Notes addresses
+  are resolved; ANSI archives are read in their codepage; an RTF-only body
+  is kept as `message.rtf`; messages at the top of the archive are
+  imported. An import the upgrade interrupts starts again from its first
+  message. Do not roll back while one runs: the previous version would
+  misread its position and skip messages
 - Use the container IP as Host in the backend healthcheck
 - The published `mta-in-py` image is now the distroless build
   (`runtime-distroless-prod`): no shell, and no `EXEC_CMD` / `EXEC_CMD_ONLY`
-  modes. Build the `runtime-prod` target of `Dockerfile.pymta` for an image
-  with a shell
+  modes. Build the `runtime-prod` target of `src/mta-in/Dockerfile` for an
+  image with a shell
 - pymta: `PYMTA_SMTP_BIND_HOST` takes several addresses, comma-separated.
   `::` is IPv6 only: use `0.0.0.0,::` for both families
 - pymta: the image's healthcheck is `python -m pymta.healthcheck`, which waits
@@ -151,12 +166,23 @@ and this project adheres to
 
 ### Removed
 
+- `manage.py backfill_thread_snippets`: use `reparse_messages --apply`
+- `manage.py backfill_postmark`: run it to completion on the previous
+  version before upgrading, or messages it did not reach lose their
+  sender-auth and processing banners. It counted a message whose blob it
+  could not read (logged `Failed to load blob content`) as done: set their
+  `postmark` to NULL and run it again
 - The DSFR theme jar `dsfr-2.3.4.jar`. A realm that selected the `DSFR` theme
   must select `lst-dsfr` once after the upgrade
 - Automated DNS provisioning (`dns_provision` command, the admin "Provision DNS
   records" button and the Scaleway provider). `DNS_DEFAULT_PROVIDER` and
   `DNS_SCALEWAY_*` now only log a warning. Messages checks DNS, it no longer
   writes it
+- The Postfix inbound MTA image `mta-in`: run `mta-in-py`, which reads the
+  Postfix image's variables when its `PYMTA_*` ones are unset (see
+  `src/mta-in/README.md`). Move the lines of `deploy/env/mta-in-py.local`
+  to `deploy/env/mta-in.local`. The `make *-mta-in-py` targets are now
+  `*-mta-in`
 
 ### Fixed
 
@@ -188,8 +214,6 @@ and this project adheres to
   starts with the next, and the form opens it instead of failing to save
 - `compose_email` writes a sub-minute offset in UTC instead of an empty
   `Date:`, and refuses a year before 100, which read back as a two-digit year
-- `backfill_postmark` and `backfill_thread_snippets` read a bare `--before`
-  date as midnight UTC and report an impossible date as an error
 - Startup check `core.E007` refuses duration settings over 100 years (e.g.
   `TRASHBIN_CUTOFF_DAYS=999999`), which made the task using them fail
 - Silent login and the "empty trash" progress no longer stay stuck when the
@@ -213,6 +237,38 @@ and this project adheres to
 
 ### Security
 
+- Read every address field with the strict jmap-email parser: a display
+  name never becomes an address, and a message without exactly one From
+  address is never shown as verified (RFC 9989 §11.5)
+- The PST import takes addresses only from transport headers and MAPI
+  address properties, never from a display name, and decompresses RTF
+  bodies itself (libpff could return memory it never wrote)
+- Never show a contact name holding an "@", in the app or in push
+  notifications: the address is shown instead
+- Refuse inbound and submitted mail that rspamd or dkimpy may read otherwise
+  than the app (repeated once-only headers, a malformed header section or
+  From, ambiguous multiparts...). Imported mail is kept.
+  `MESSAGES_INBOUND_ACCEPTED_DEFECTS` accepts some of them inbound. See
+  `docs/mail-parsing.md`
+- A file whose name has no extension downloads as
+  `application/octet-stream`, and the app warns about it
+- `X-StMsg-*` headers in stored messages are no longer read: verdicts come
+  from `postmark` only, and the widget's Referer moves there. After the
+  upgrade, once the inbound queue holds nothing queued before it, run
+  `reparse_messages --apply`, then again with each `--resume-from` it
+  prints until it reports 0 threads. Stop the previous version's workers
+  first: one that delivers a widget message queued by this version drops
+  its Referer
+- Read headers written with white space before the colon (`Subject : x`):
+  the app ended the headers there
+- Show only what rspamd 4.3.3 scanned: a part, name, charset or link
+  readers may read otherwise is shown as an unnamed attachment, or not at
+  all. Subjects and display names are on one line, without bidi controls.
+  `reparse_messages --apply` applies this to stored mail. See
+  `docs/mail-parsing.md`
+- The MPA image rebuilds ICU 76 with the fix for ICU-23165, and patches
+  rspamd 4.3.3 to read invalid UTF-8 and base64 as the app does. A stock
+  rspamd still works: see `docs/mail-parsing.md`
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML
   redirect binding signature bypass) and CVE-2026-107889 (stored XSS on the
   login page)
@@ -335,6 +391,10 @@ and this project adheres to
 
 ### Fixed
 
+- Keep senders and recipients whose display name is longer than 255
+  characters, and store a message with a Message-ID longer than a line
+  instead of retrying it until abandoned
+- An attachment type holding a line break made its download fail
 - Fix a draft update / send race that could re-send an already delivered
   email, and keep the autosave out of the send window
 - Add the channel to messages sent through the submit API #794

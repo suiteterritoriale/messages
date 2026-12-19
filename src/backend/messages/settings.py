@@ -23,6 +23,7 @@ from lasuite.configuration.values import SecretFileValue
 from sentry_sdk.integrations.django import DjangoIntegration
 
 from core.enums import ThreadingSenderAuth, TrashbinAllowEmpty
+from core.mda.refusal import REFUSABLE_DEFECTS
 from core.utils import (
     JSONValue,
     OptionalBooleanValue,
@@ -781,7 +782,7 @@ class Base(Configuration):
     # processing step keeps failing, before the pipeline stops holding it. A
     # message whose step keeps failing (rspamd unreachable, a blocking
     # webhook erroring) is re-attempted every 5 minutes up to this age, then
-    # delivered anyway — flagged ``X-StMsg-Processing-Failed`` — so mail is
+    # delivered anyway, flagged ``postmark["processing"]``, so mail is
     # never lost, only delayed. A parse/create failure that never clears is
     # marked abandoned at this age instead. Operators trade delivery latency
     # (longer = more time for a flaky dependency to recover before we deliver
@@ -1314,6 +1315,15 @@ class Base(Configuration):
         environ_prefix=None,
     )
 
+    # The jmap_email defects of ``core.mda.refusal.REFUSABLE_DEFECTS`` for
+    # which inbound mail is accepted, not refused at SMTP time; none by
+    # default, so a defect added to that list later is refused.
+    MESSAGES_INBOUND_ACCEPTED_DEFECTS = values.ListValue(
+        [],
+        environ_name="MESSAGES_INBOUND_ACCEPTED_DEFECTS",
+        environ_prefix=None,
+    )
+
     # How long (seconds) a mailbox/organization's computed storage usage is
     # cached at the service layer (the quota gauge and entitlements). The
     # computation is ~100ms for a large mailbox, so caching keeps the sidebar
@@ -1665,7 +1675,7 @@ class Base(Configuration):
     # Whether the thread list shows a preview line under each subject.
     # Defaults to False because the snippets are a backfilled field: on a
     # pre-existing deployment they are empty until
-    # ``backfill_thread_snippets`` has run, or stale if they predate the
+    # ``reparse_messages --apply`` has run, or stale if they predate the
     # current derivation. Enable once the backlog has been rebuilt, so the
     # feature never ships a half-populated or wrong-looking list.
     FEATURE_THREAD_SNIPPET = values.BooleanValue(
@@ -2010,6 +2020,14 @@ class Base(Configuration):
             raise ValueError(
                 "OIDC_STORE_REFRESH_TOKEN_KEY must be set when "
                 "OIDC_STORE_REFRESH_TOKEN is enabled."
+            )
+
+        unknown = set(cls.MESSAGES_INBOUND_ACCEPTED_DEFECTS) - REFUSABLE_DEFECTS
+        if unknown:
+            raise ValueError(
+                "MESSAGES_INBOUND_ACCEPTED_DEFECTS names defects that are never "
+                f"refused: {', '.join(sorted(unknown))}. Known: "
+                f"{', '.join(sorted(REFUSABLE_DEFECTS))}."
             )
 
         # Checked at boot: a bad value would otherwise only fail when a mail

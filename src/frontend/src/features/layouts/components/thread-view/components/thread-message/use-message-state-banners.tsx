@@ -9,7 +9,8 @@ import { ThreadMessageBannerItem } from "./thread-message-banners";
 
 /**
  * Banners telling what the message itself went through: trashed, sender
- * authentication, unreadable content, skipped safety checks, suspected spam.
+ * authentication, unreadable content, parts not read safely, skipped safety
+ * checks, suspected spam.
  */
 export const useMessageStateBanners = (message: Message): ThreadMessageBannerItem[] => {
     const { t } = useTranslation();
@@ -27,6 +28,10 @@ export const useMessageStateBanners = (message: Message): ThreadMessageBannerIte
     // The stored message exists but the server cannot turn it back into
     // content, so every field renders blank.
     const isUnreadable = Boolean(message.stmsg_headers?.['unreadable']);
+    // A part's encoding is damaged or read otherwise by other programs, so
+    // it renders blank (an attachment downloads empty), or its text was read
+    // in a guessed charset.
+    const hasEncodingProblem = Boolean(message.stmsg_headers?.['encoding-problem']);
     // A processing step (a blocking integration/webhook, spam check, …)
     // failed repeatedly, so the message was force-delivered without it once
     // the inbound deferral window expired.
@@ -76,6 +81,13 @@ export const useMessageStateBanners = (message: Message): ThreadMessageBannerIte
             key: "unreadable",
             type: "error",
             children: <p>{t("This message could not be read and cannot be displayed. Its content is still stored and support can retrieve it.")}</p>,
+        });
+    }
+    if (hasEncodingProblem) {
+        banners.push({
+            key: "encoding-problem",
+            type: "warning",
+            children: <p>{t("Part of this message could not be read safely: it may be missing or garbled.")}</p>,
         });
     }
     if (processingFailed) {

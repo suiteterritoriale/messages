@@ -155,6 +155,48 @@ def test_parsing_ends_with_a_message_or_none(name):
     assert parsed is None or isinstance(parsed, dict), type(parsed)
 
 
+def test_a_subject_of_spaces_is_read_in_linear_time():
+    """A run of spaces with no line break was rescanned from each space:
+    about 30 s for one just under ``max_header_value_bytes``."""
+    raw = b"From: a@example.com\r\nSubject: a" + b" " * 100_000 + b"b\r\n\r\nx\r\n"
+    start = time.perf_counter()
+    parsed = parse_email(raw)
+    assert time.perf_counter() - start < 1.0
+    assert parsed is not None
+    assert parsed["subject"] == "a" + " " * 100_000 + "b"
+
+
+def test_a_from_of_quotes_ending_in_a_backslash_is_read_in_linear_time():
+    """An unclosed quoted-string ending in a backslash was rescanned from
+    each quote: about 50 s for a 100 KB From."""
+    value = b'\\" ' * 33_000
+    folded = b"\r\n ".join(value[i : i + 900] for i in range(0, len(value), 900))
+    raw = b'From: "' + folded + b"\\\r\nSubject: s\r\n\r\nx\r\n"
+    start = time.perf_counter()
+    parsed = parse_email(raw, extensions=True)
+    assert time.perf_counter() - start < 2.0
+    assert parsed is not None
+    assert "MultipleFromAddressesDefect" not in parsed["_ext"]["defects"]
+
+
+@pytest.mark.parametrize(
+    ("value", "subject"),
+    [
+        ("a  b", "a  b"),
+        ("a \t b", "a b"),
+        ("a\r\n b", "a b"),
+        ("a     b", "a b"),
+        ("a \u0085\x0b\x0c c", "a c"),
+    ],
+)
+def test_a_run_of_white_space_with_a_break_is_one_space(value, subject):
+    parsed = parse_email(
+        f"From: a@example.com\r\nSubject: {value}\r\n\r\nx\r\n".encode()
+    )
+    assert parsed is not None
+    assert parsed["subject"] == subject
+
+
 def test_the_deadline_interrupts_a_parse_that_does_not_end(monkeypatch):
     """The guard above, checked against a loop in place of the parser."""
     monkeypatch.setitem(PAYLOADS, "endless", b"x")
@@ -173,16 +215,17 @@ def test_a_line_break_decoded_from_a_header_cannot_be_written_back_as_one():
     """CVE-2024-6923 in the stdlib: an encoded-word that decodes to a line
     break, written back unquoted, became a header of the sender's choosing.
 
-    The parser keeps the decoded value as it is. The composer is what makes
-    it harmless, so the check is on a reply built from it.
+    Both sides stop it: the parser puts the subject on one line, and the
+    composer strips a line break from a subject that never went through
+    the parser.
     """
     parsed = parse_email(PAYLOADS["encoded-word holding a newline"])
     assert parsed is not None
-    assert parsed["subject"] == "foo\nBcc: x@y"
+    assert parsed["subject"] == "foo Bcc: x@y"
 
     reply = compose_email(
         {
-            "subject": "Re: " + parsed["subject"],
+            "subject": "Re: foo\nBcc: x@y",
             "sentAt": "2026-11-11T10:00:00Z",
             "from": [{"email": "a@example.com"}],
             "to": [{"email": "b@example.com"}],

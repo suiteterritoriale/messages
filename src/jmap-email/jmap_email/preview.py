@@ -198,13 +198,13 @@ class _HTMLTextExtractor(HTMLParser):
     and emitted only between two runs of real text — so N adjacent tags cost
     nothing and there are no leading/trailing boundary spaces to trim.
 
-    With ``max_chars``, the parser interrupts itself (via :class:`_EnoughText`,
-    caught in :func:`_strip_html`) once it has collected that many characters
-    of *visible text* — an overshooting final chunk is sliced to fit. Only
+    The parser interrupts itself (via :class:`_EnoughText`, caught in
+    :func:`_strip_html`) once it has collected ``max_chars`` characters of
+    *visible text*; an overshooting final chunk is sliced to fit. Only
     real text counts toward the budget.
     """
 
-    def __init__(self, max_chars: int | None = None) -> None:
+    def __init__(self, max_chars: int) -> None:
         super().__init__(convert_charrefs=True)
         self._chunks: list[str] = []
         self._suppress_depth = 0
@@ -290,12 +290,11 @@ class _HTMLTextExtractor(HTMLParser):
             self._pending_space = False
             if self._chunks:
                 self._chunks.append(" ")
-        if self._max_chars is not None:
-            remaining = self._max_chars - self._collected
-            if len(text) >= remaining:
-                self._chunks.append(text[:remaining])
-                self._collected = self._max_chars
-                raise _EnoughText
+        remaining = self._max_chars - self._collected
+        if len(text) >= remaining:
+            self._chunks.append(text[:remaining])
+            self._collected = self._max_chars
+            raise _EnoughText
         self._chunks.append(text)
         self._collected += len(text)
 
@@ -304,11 +303,11 @@ class _HTMLTextExtractor(HTMLParser):
         return "".join(self._chunks)
 
 
-def _strip_html(text: str, max_chars: int | None = None) -> str:
+def _strip_html(text: str, max_chars: int) -> str:
     """Return the text content of ``text``, markup removed.
 
-    With ``max_chars``, the parser stops once it has collected that many
-    characters of visible text — the body's tail is left unparsed.
+    The parser stops once it has collected ``max_chars`` characters of
+    visible text; the body's tail is left unparsed.
     """
     extractor = _HTMLTextExtractor(max_chars)
     try:

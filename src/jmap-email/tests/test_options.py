@@ -10,6 +10,7 @@ Pin the behavior that:
 - Concurrent calls with different ``options=`` do not interfere.
 """
 
+import logging
 import threading
 from dataclasses import FrozenInstanceError
 
@@ -25,15 +26,39 @@ class TestParseOptionsShape:
         """Literals, not a comparison against the same field: changing a
         default has to be a deliberate act that trips this."""
         defaults = ParseOptions()
-        assert defaults.max_mime_nesting_depth == 100  # Postfix mime_nesting_limit
+        assert defaults.max_mime_nesting_depth == 31  # rspamd's depth
         assert defaults.max_mime_parts == 1000  # Go multipartmaxparts
         assert defaults.max_header_value_bytes == 102_400  # Postfix header_size_limit
+        assert defaults.max_header_fields == 1000
         assert defaults.max_address_list_bytes == 100_000
 
     def test_default_preview_cap_is_the_rfc_ceiling(self):
         """``max_preview_chars`` defaults to 256, the RFC 8621 §4.1.4
         ceiling for ``preview`` (a hard MUST NOT)."""
         assert ParseOptions().max_preview_chars == 256
+
+    def test_windows_1252_fallback_charset_by_default(self):
+        assert ParseOptions().fallback_charset == "windows-1252"
+        assert ParseOptions().fallback_codec == "cp1252"
+
+    def test_no_fallback_charset(self):
+        """Stock rspamd has none: it guesses the charset."""
+        assert ParseOptions(fallback_charset=None).fallback_codec is None
+
+    @pytest.mark.parametrize(
+        ("label", "codec"),
+        [("Windows-1252", "cp1252"), ("latin1", "latin-1"), ("gbk", "gbk")],
+    )
+    def test_fallback_codec(self, label, codec):
+        assert ParseOptions(fallback_charset=label).fallback_codec == codec
+
+    @pytest.mark.parametrize(
+        "label",
+        ["x-nonsense", "", "utf-8", "us-ascii", "ibm-5348_P100-1997", "iso-2022-kr"],
+    )
+    def test_a_fallback_charset_not_read_here_or_read_as_utf8(self, label):
+        with pytest.raises(ValueError, match="fallback_charset"):
+            ParseOptions(fallback_charset=label)
 
     def test_default_singleton_is_a_parse_options_instance(self):
         assert isinstance(DEFAULT_PARSE_OPTIONS, ParseOptions)
@@ -124,6 +149,91 @@ class TestCustomOptionsOnParseEmail:
         # size; total is root + 1500.
         assert _count(parsed["bodyStructure"]) >= 1500
 
+    @staticmethod
+    def _nested_multipart(levels: int) -> bytes:
+        """``levels`` nested ``multipart/mixed``, a text leaf at the bottom."""
+        body = b"Content-Type: text/plain\r\n\r\ndeep\r\n"
+        for level in reversed(range(levels)):
+            # "L1" would begin "L10": one boundary may not begin another.
+            boundary = b"L%d_" % level
+            body = (
+                b"Content-Type: multipart/mixed; boundary=" + boundary + b"\r\n\r\n"
+                b"--" + boundary + b"\r\n" + body + b"\r\n--" + boundary + b"--\r\n"
+            )
+        return b"From: a@b.c\r\n" + body
+
+    @staticmethod
+    def _texts(parsed) -> list[str]:
+        return [v["value"].strip() for v in parsed["bodyValues"].values()]
+
+    def test_depth_past_rspamds_is_the_callers_choice(self):
+        """The default stops where rspamd stops splitting; a caller may go
+        deeper."""
+        raw = self._nested_multipart(40)
+        assert self._texts(parse_email(raw)) == []
+        deep = ParseOptions(max_mime_nesting_depth=50)
+        assert self._texts(parse_email(raw, options=deep)) == ["deep"]
+
+    @pytest.mark.parametrize(("levels", "texts"), [(32, ["deep"]), (33, [])])
+    def test_the_parts_of_the_deepest_multipart_split_are_kept(
+        self, levels, texts, caplog
+    ):
+        """32 levels: the deepest, at depth 31, is split, so its text part
+        is kept, in ``bodyStructure`` too. 33: the deepest is not split, and
+        that is logged."""
+        with caplog.at_level(logging.WARNING, logger="jmap_email.parser"):
+            parsed = parse_email(
+                self._nested_multipart(levels), body_structure=True, extensions=True
+            )
+        assert self._texts(parsed) == texts
+        assert ("parts dropped" in caplog.text) == (not texts)
+        assert ("MimeNestingLimitDefect" in parsed["_ext"]["defects"]) == (not texts)
+        node = parsed["bodyStructure"]
+        while node["subParts"]:
+            node = node["subParts"][0]
+        assert (node["type"], node["size"] > 0) == (
+            ("text/plain", True) if texts else ("multipart/mixed", False)
+        )
+
+    @pytest.mark.parametrize(("leaves", "dropped"), [(9, False), (10, True)])
+    def test_parts_past_the_cap_are_logged(self, leaves, dropped, caplog):
+        """The multipart and its 9 leaves fill a 10-part cap exactly."""
+        with caplog.at_level(logging.WARNING, logger="jmap_email.parser"):
+            parsed = parse_email(
+                self._flat_multipart(leaves),
+                options=ParseOptions(max_mime_parts=10),
+                extensions=True,
+            )
+        assert len(parsed["textBody"]) == 9
+        assert ("parts dropped" in caplog.text) == dropped
+        assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == dropped
+
+    def test_parts_past_5000_are_the_callers_choice(self):
+        raw = self._flat_multipart(6000)
+        parsed = parse_email(raw, options=ParseOptions(max_mime_parts=7000))
+        assert len(parsed["textBody"]) == 6000
+
+    @pytest.mark.parametrize(("fields", "read"), [(10, True), (11, False)])
+    def test_header_fields_past_the_cap_reject_the_message(self, fields, read):
+        raw = b"From: a@b.c\r\n" + b"X: y\r\n z\r\n" * (fields - 1) + b"\r\nbody\r\n"
+        parsed = parse_email(raw, options=ParseOptions(max_header_fields=10))
+        assert (parsed is not None) is read
+
+    @pytest.mark.parametrize(("fields", "read"), [(10, True), (11, False)])
+    def test_part_header_fields_past_the_cap_are_not_read(self, fields, read):
+        raw = (
+            b"From: a@b.c\r\nMIME-Version: 1.0\r\n"
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n"
+            + b"Content-Type: text/plain\r\n"
+            + b"X: y\r\n z\r\n" * (fields - 1)
+            + b"\r\nbody\r\n--b--\r\n"
+        )
+        parsed = parse_email(
+            raw, extensions=True, options=ParseOptions(max_header_fields=10)
+        )
+        assert ("MalformedPartHeaderDefect" not in parsed["_ext"]["defects"]) is read
+        assert ([b["type"] for b in parsed["textBody"]] == ["text/plain"]) is read
+
     def test_default_cap_rejects_an_over_long_header_value(self):
         """Rejected, not truncated: there is no safe cut point for an
         arbitrary field, and a shortened one still looks well-formed."""
@@ -147,6 +257,13 @@ class TestCustomOptionsOnParseEmail:
         tight = ParseOptions(max_header_value_bytes=500)
         assert parse_email(raw, options=tight) is None
         assert parse_email(raw) is not None  # unchanged under the default
+
+    def test_header_cap_counts_the_wire_octets(self):
+        """A byte that is not UTF-8 is one octet, not the three of its U+FFFD."""
+        raw = b"From: a@b.c\r\nSubject: abc\xe9\r\n\r\nbody\r\n"
+        parsed = parse_email(raw, options=ParseOptions(max_header_value_bytes=5))
+        assert parsed is not None
+        assert parsed["subject"] == "abc\N{REPLACEMENT CHARACTER}"
 
 
 class TestPreviewCap:
@@ -210,6 +327,37 @@ class TestCustomOptionsOnParseAddresses:
         result = parse_addresses(addresses, options=tight)
         # 200 bytes of address-list text only fits a handful of entries.
         assert len(result) < 20
+
+    def test_address_cap_counts_bytes(self):
+        """24 characters, 26 bytes in UTF-8."""
+        tight = ParseOptions(max_address_list_bytes=24)
+        value = "é@x.example, à@x.example"
+        assert parse_addresses(value, options=tight) == [("", "é@x.example")]
+        assert len(parse_addresses(value, options=ParseOptions())) == 2
+
+    def test_lone_surrogate_from_a_caller_is_counted_and_cut(self):
+        tight = ParseOptions(max_address_list_bytes=16)
+        value = "a@x.example, \ud800b@x.example"
+        assert parse_addresses(value, options=tight) == [("", "a@x.example")]
+
+    def test_address_cap_counts_the_bytes_of_repeated_fields(self):
+        """Repeated To fields are joined, then capped: 23 characters, 25
+        bytes."""
+        raw = "From: a@b.c\r\nTo: é@x.example\r\nTo: à@x.example\r\n\r\nx\r\n"
+        parsed = parse_email(
+            raw.encode(),
+            options=ParseOptions(max_address_list_bytes=23),
+            extensions=True,
+        )
+        assert [a["email"] for a in parsed["to"]] == ["é@x.example"]
+        assert "AddressListTruncatedDefect" in parsed["_ext"]["defects"]
+
+    def test_address_cap_counts_the_wire_octets(self):
+        """Two To fields that fit on the wire, a byte that is not UTF-8 in
+        the first: it counts as one octet, not three."""
+        raw = b"From: a@b.c\r\nTo: \xe9 <a@x.example>\r\nTo: b@x.example\r\n\r\nx\r\n"
+        parsed = parse_email(raw, options=ParseOptions(max_address_list_bytes=26))
+        assert [a["email"] for a in parsed["to"]] == ["a@x.example", "b@x.example"]
 
 
 class TestNoCrossCallContamination:

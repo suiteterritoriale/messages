@@ -17,11 +17,10 @@ from django.utils import timezone
 
 from jmap_email import (
     find_headers,
-    first_address_email,
-    first_address_name,
     first_msgid,
     parse_date,
     sent_at_to_datetime,
+    single_from_address,
 )
 from jmap_email.types import JmapEmail
 
@@ -33,7 +32,7 @@ from core.ai.utils import (
     is_ai_summary_enabled,
     is_auto_labels_enabled,
 )
-from core.mda.addresses import normalize_address
+from core.mda.addresses import UNKNOWN_SENDER, normalize_address
 from core.mda.inbound_auth import VERDICT_FORGED, VERDICT_UNVERIFIED, VERDICT_WEAK
 from core.services.importer.labels import (
     compute_labels_and_flags,
@@ -48,6 +47,22 @@ MINIMUM_MESSAGES_FOR_SUMMARY = 3  # Minimum number of messages to trigger summar
 # blob-cohort locks (see core.services.tiered_storage) so the two never
 # collide in Postgres' single global advisory-lock keyspace.
 _ADVISORY_LOCK_CLASSID_INBOUND = 0x696E626E  # 'inbn' in ASCII
+
+
+def stored_subject(parsed_email: JmapEmail) -> str | None:
+    """The subject as stored on a message or thread: cut to the column."""
+    subject = parsed_email.get("subject")
+    return subject[:255] if subject else subject
+
+
+def _correspondent_name(name: str | None) -> str | None:
+    """Name for a correspondent: the display name cut to fit the column, or
+    none, never the local part of the address. Uncut, a longer name fails
+    validation and the sender falls back to ``UNKNOWN_SENDER``."""
+    if not name:
+        return None
+    max_length = models.Correspondent._meta.get_field("name").max_length  # noqa: SLF001
+    return name[:max_length]
 
 
 @contextmanager
@@ -227,12 +242,7 @@ def find_thread_for_message(
 def _create_thread(parsed_email: JmapEmail, mailbox: models.Mailbox) -> models.Thread:
     """Create a new thread."""
 
-    # Truncate subject to 255 characters if it exceeds max_length
-    thread_subject = parsed_email.get("subject")
-    if thread_subject and len(thread_subject) > 255:
-        thread_subject = thread_subject[:255]
-
-    thread = models.Thread.objects.create(subject=thread_subject)
+    thread = models.Thread.objects.create(subject=stored_subject(parsed_email))
     # Create a thread access for the sender mailbox
     models.ThreadAccess.objects.create(
         thread=thread,
@@ -281,7 +291,7 @@ def _record_transport_security(postmark: dict, envelope: dict) -> None:
     this is only what a list view or a query needs.
 
     ``"tls": "unknown"`` when the message came through an MTA that did not
-    say (no ``tls_version`` key: the deprecated Postfix image, or an mta-in
+    say (no ``tls_version`` key: the removed Postfix image, or an mta-in
     older than this field). Not ``"none"``, which would be a claim, and not
     nothing, which a reader takes for "fine".
 
@@ -510,18 +520,20 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     )
 
         # --- 4. Get or Create Sender Correspondent --- #
-        sender_email = first_address_email(parsed_email.get("from"))
-        sender_name = first_address_name(parsed_email.get("from"))
-
-        if not sender_email:
+        # Only a message with exactly one From address has a sender. Picking
+        # one of several would show an author the others may contradict.
+        sender = single_from_address(parsed_email)
+        if sender is None:
             logger.warning(
-                "Inbound message for %s missing 'From' email, using fallback.",
-                recipient_email,
+                "Inbound message for mailbox %s has no single From address, using %s.",
+                mailbox.id,
+                UNKNOWN_SENDER,
             )
-            sender_email = (
-                f"unknown-sender@{mailbox.domain.name}"  # Use recipient's domain
-            )
-            sender_name = sender_name or "Unknown Sender"
+            sender_email = UNKNOWN_SENDER
+            sender_name = "Unknown Sender"
+        else:
+            sender_email = sender["email"]
+            sender_name = sender["name"] or ""
 
         try:
             # Validate sender_email format before saving
@@ -533,7 +545,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                 email=sender_email,
                 mailbox=mailbox,  # Associate correspondent with the recipient mailbox
                 defaults={
-                    "name": sender_name or None,
+                    "name": _correspondent_name(sender_name),
                     "email": sender_email,  # Ensure correct casing is saved
                 },
             )
@@ -548,7 +560,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
             # name goes in the From of what it sends, and anyone can write a
             # message from it.
             elif normalize_address(sender_email) != normalize_address(str(mailbox)):
-                sender_correspondent.adopt_name(sender_name)
+                sender_correspondent.adopt_name(_correspondent_name(sender_name))
 
         except ValidationError as e:
             logger.error(
@@ -557,9 +569,8 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                 mailbox.id,
                 e,
             )
-            # Fallback: Use a generic placeholder correspondent if validation fails
-            sender_email = f"invalid-sender@{mailbox.domain.name}"
-            sender_name = "Invalid Sender Address"
+            sender_email = UNKNOWN_SENDER
+            sender_name = "Unknown Sender"
             sender_correspondent, _ = models.Correspondent.objects.get_or_create(
                 email=sender_email,
                 mailbox=mailbox,
@@ -595,10 +606,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     mime_id=parent_msg_id, thread=thread
                 ).first()
 
-            # Truncate subject to 255 characters if it exceeds max_length
-            subject = parsed_email.get("subject")
-            if subject and len(subject) > 255:
-                subject = subject[:255]
+            subject = stored_subject(parsed_email)
 
             is_sender = is_outbound or (is_import and is_import_sender)
             sent_at = _message_date(parsed_email, timezone.now(), is_import=is_import)
@@ -734,7 +742,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     models.Correspondent.objects.get_or_create(
                         email=email,
                         mailbox=mailbox,  # Associate correspondent with the recipient mailbox
-                        defaults={"name": name or None, "email": email},
+                        defaults={"name": _correspondent_name(name), "email": email},
                     )
                 )
                 if created:

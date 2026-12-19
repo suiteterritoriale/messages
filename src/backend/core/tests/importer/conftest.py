@@ -6,6 +6,12 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _no_search_indexing(settings):
+    """Imports deliver real messages: don't index them in OpenSearch."""
+    settings.OPENSEARCH_INDEX_THREADS = False
+
+
+@pytest.fixture(autouse=True)
 def _mock_ssrf_dns():
     """Short-circuit SSRF hostname validation for IMAP tests.
 

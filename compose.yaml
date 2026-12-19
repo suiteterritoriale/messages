@@ -17,6 +17,9 @@ x-nofile-ulimits: &nofile-ulimits
 x-worker-base: &worker-base
   build:
     context: src/backend
+    # jmap-email is a path dependency of the backend (``../jmap-email``).
+    additional_contexts:
+      jmap-email: src/jmap-email
     target: runtime-dev
     args:
       DOCKER_USER: ${DOCKER_USER:-1000}
@@ -179,6 +182,8 @@ services:
   backend-base:
     build:
       context: src/backend
+      additional_contexts:
+        jmap-email: src/jmap-email
       target: runtime-dev
       args:
         DOCKER_USER: ${DOCKER_USER:-1000}
@@ -187,12 +192,10 @@ services:
       - ./src/backend:/app
       - ./data/static:/data/static
       # Dev-only override: live-mount the jmap-email working tree over the
-      # package installed from PyPI so local source edits propagate without a
-      # rebuild. The wheel installed at
-      # ``/venv/lib/${PYTHON_VERSION}/site-packages/jmap_email`` is overlaid
-      # with the working-tree source. Override ``PYTHON_VERSION`` in the
-      # environment when the backend's Python floor moves. Comment this mount
-      # out to run exactly what CI/prod install from PyPI.
+      # copy installed at build time, so source edits propagate without a
+      # rebuild. Both are the in-tree jmap-email (a path dependency); the
+      # mount only saves the rebuild. Override ``PYTHON_VERSION`` in the
+      # environment when the backend's Python floor moves.
       - ./src/jmap-email/jmap_email:/venv/lib/${PYTHON_VERSION:-python3.14}/site-packages/jmap_email
     ulimits: *nofile-ulimits
     healthcheck:
@@ -278,8 +281,12 @@ services:
       - tools
     volumes:
       - ./src/backend:/app
+      # ``uv lock`` reads the path dependency at ``../jmap-email``.
+      - ./src/jmap-email:/jmap-email
     build:
       context: src/backend
+      additional_contexts:
+        jmap-email: src/jmap-email
       target: uv
     pull_policy: build
 
@@ -317,6 +324,8 @@ services:
   worker-ui:
     build:
       context: src/backend
+      additional_contexts:
+        jmap-email: src/jmap-email
       target: runtime-dev
       args:
         DOCKER_USER: ${DOCKER_USER:-1000}
@@ -426,37 +435,6 @@ services:
     user: "${DOCKER_USER:-1000}"
     working_dir: /app
 
-  mta-in:
-    build:
-      context: src/mta-in
-      target: runtime-prod
-    env_file:
-      - deploy/env/mta-in.defaults
-      - deploy/env/mta-in.local
-    ports:
-      - "8910:25"
-    depends_on:
-      - backend-dev
-
-  mta-in-test:
-    profiles:
-      - tools
-    build:
-      context: src/mta-in
-      target: runtime-dev
-    env_file:
-      - deploy/env/mta-in.defaults
-      - deploy/env/mta-in.local
-    environment:
-      - EXEC_CMD=true
-      - MDA_API_BASE_URL=http://localhost:8000/api/mail/
-      - MTA_HOST=localhost
-      - MTA_PORT=25
-      - MTA_IMPL=postfix
-    command: pytest -vvs tests/
-    volumes:
-      - ./src/mta-in:/app
-
   mta-in-uv:
     profiles:
       - tools
@@ -467,16 +445,11 @@ services:
       target: uv
     pull_policy: build
 
-  # ---- Pure-Python (pymta) inbound MTA -----------------------------------
-  # Runs side-by-side with the Postfix-based `mta-in` service on a different
-  # host port (8920 vs 8910). Both implementations share the same MDA
-  # contract, env vars, and test suite. Toggle which one is the public-facing
-  # MTA at the edge by switching the upstream pool.
+  # ---- Inbound MTA (pymta) -------------------------------------------------
 
   mta-in-py:
     build:
       context: src/mta-in
-      dockerfile: Dockerfile.pymta
       target: runtime-distroless-prod
       args:
         DOCKER_USER: ${DOCKER_USER:-65532}
@@ -484,8 +457,6 @@ services:
     env_file:
       - deploy/env/mta-in.defaults
       - deploy/env/mta-in.local
-      - deploy/env/mta-in-py.defaults
-      - deploy/env/mta-in-py.local
     ports:
       - "8920:25"
       - "9120:9100"  # Prometheus metrics
@@ -508,7 +479,6 @@ services:
       - tools
     build:
       context: src/mta-in
-      dockerfile: Dockerfile.pymta
       target: runtime-dev
       args:
         DOCKER_USER: ${DOCKER_USER:-65532}
@@ -520,14 +490,11 @@ services:
     env_file:
       - deploy/env/mta-in.defaults
       - deploy/env/mta-in.local
-      - deploy/env/mta-in-py.defaults
-      - deploy/env/mta-in-py.local
     environment:
       - EXEC_CMD=true
       - MDA_API_BASE_URL=http://localhost:8000/api/mail/
       - MTA_HOST=localhost
       - MTA_PORT=25
-      - MTA_IMPL=pymta
       - MTA_METRICS_URL=http://localhost:9100/metrics
       # Self-signed cert baked into the runtime-dev stage, so STARTTLS is
       # advertised and tests/test_smtp_protocol.py can exercise the TLS path.
@@ -599,8 +566,11 @@ services:
       - tools
     build:
       context: src/jmap-email
-    command: pytest -q tests/
+    # Same rule as pymta: 100% line and branch coverage, no pragmas.
+    command: pytest -q --cov --cov-fail-under=100 tests/
     environment:
+      # Kept out of the mounted source tree.
+      COVERAGE_FILE: /tmp/.coverage
       # Hypothesis examples per `-m fuzz` test. The default matches
       # FUZZ_SETTINGS in the suite; CI lowers it on pull requests so the
       # job stays a few minutes and runs the full sweep on main.

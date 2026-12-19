@@ -1,6 +1,7 @@
 """API ViewSet for handling binary data upload and download (JMAP-inspired implementation)."""
 
 import logging
+import os
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -248,8 +249,17 @@ class BlobViewSet(ViewSet):
         try:
             source = self._resolve_blob_source(pk, request.user)
 
+            # Firefox appends the declared type's extension to a name with
+            # none (``.js`` or ``.hta`` on Windows), which rspamd never
+            # checked. It appends none to octet-stream.
+            has_extension = bool(os.path.splitext(source["filename"])[1])
             response = HttpResponse(
-                source["content"], content_type=source["declared_type"]
+                source["content"],
+                content_type=(
+                    source["declared_type"]
+                    if has_extension
+                    else "application/octet-stream"
+                ),
             )
             response["Content-Disposition"] = content_disposition_header(
                 True, source["filename"]

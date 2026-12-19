@@ -1010,10 +1010,18 @@ class AttachmentSerializer(serializers.ModelSerializer):
     cid = serializers.CharField(
         read_only=True, allow_null=True, help_text="Content-ID for inline images"
     )
+    isEncodingProblem = serializers.SerializerMethodField(
+        help_text="The content is withheld: it was not read as the spam filter "
+        "read it, and the attachment downloads empty."
+    )
 
     def get_sha256(self, obj):
         """Convert binary SHA256 to hex string."""
         return obj.sha256.hex() if obj.sha256 else None
+
+    def get_isEncodingProblem(self, obj) -> bool:  # pylint: disable=invalid-name,unused-argument
+        """An uploaded attachment is stored as given."""
+        return False
 
     class Meta:
         model = models.Attachment
@@ -1025,6 +1033,7 @@ class AttachmentSerializer(serializers.ModelSerializer):
             "sha256",
             "created_at",
             "cid",
+            "isEncodingProblem",
         ]
         read_only_fields = fields
 
@@ -1384,6 +1393,12 @@ class MessageBodyItemSerializer(serializers.Serializer):
     partId = serializers.CharField()
     type = serializers.CharField()
     content = serializers.CharField(allow_blank=True)
+    isEncodingProblem = serializers.BooleanField(
+        required=False,
+        help_text="Present and true when the part is not shown as the spam "
+        "filter read it: an empty content is withheld, other text was read in "
+        "the fallback charset (windows-1252).",
+    )
 
     def create(self, validated_data):
         """Do not allow creating instances from this serializer."""
@@ -1472,15 +1487,23 @@ class MessageSerializer(serializers.ModelSerializer):
         """
         return message_snippet(instance.get_parsed_data())
 
+    @staticmethod
+    def _body_parts(instance, field):
+        """The parser's body parts, without its per-part ``_ext``."""
+        return [
+            {k: v for k, v in part.items() if k != "_ext"}
+            for part in instance.get_parsed_field(field) or []
+        ]
+
     @extend_schema_field(MessageBodyItemSerializer(many=True))
     def get_textBody(self, instance):  # pylint: disable=invalid-name
         """Return the list of text body parts (JMAP style)."""
-        return instance.get_parsed_field("textBody") or []
+        return self._body_parts(instance, "textBody")
 
     @extend_schema_field(MessageBodyItemSerializer(many=True))
     def get_htmlBody(self, instance):  # pylint: disable=invalid-name
         """Return the list of HTML body parts (JMAP style)."""
-        return instance.get_parsed_field("htmlBody") or []
+        return self._body_parts(instance, "htmlBody")
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_draftBody(self, instance):  # pylint: disable=invalid-name
@@ -1523,6 +1546,7 @@ class MessageSerializer(serializers.ModelSerializer):
                         "type": attachment["type"],
                         "cid": attachment.get("cid"),
                         "sha256": attachment.get("sha256"),
+                        "isEncodingProblem": bool(attachment.get("isEncodingProblem")),
                     }
                 )
             return stripped_attachments
@@ -2053,7 +2077,7 @@ class MailboxAdminSerializer(serializers.ModelSerializer):
         many=True, read_only=True
     )  # accesses is the related_name
     can_reset_password = serializers.BooleanField(read_only=True)
-    # ``Mailbox.own_correspondent`` is ``SET_NULL, null=True`` — an alias mailbox (or
+    # ``Mailbox.own_correspondent`` is ``SET_NULL, null=True``: an alias mailbox (or
     # one whose correspondent was deleted) has none, so the nested field must be nullable.
     contact = CorrespondentSerializer(
         source="own_correspondent", read_only=True, allow_null=True

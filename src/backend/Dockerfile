@@ -25,6 +25,9 @@ EOR
 # ---- Production dependencies ----
 FROM uv AS base-with-deps
 
+# jmap-email is a path dependency (``../jmap-email`` from /app). Every build
+# passes src/jmap-email as the ``jmap-email`` context (compose, Makefile, CI).
+COPY --from=jmap-email . /jmap-email
 COPY pyproject.toml uv.lock ./
 
 ENV PATH="/venv/bin:$PATH"

@@ -12,15 +12,13 @@ shared module would leak across threads.
 :class:`ParseOptions` is a frozen, hashable bundle of these knobs that
 callers pass to ``parse_email(..., options=...)``. The default
 :data:`DEFAULT_PARSE_OPTIONS` instance is used when no value is
-supplied; it carries the values that ship as the module-level
-``MAX_*`` constants on :mod:`jmap_email.parser` so existing call sites
-behave identically.
+supplied.
 
 Construct a custom set inline at the call site::
 
     from jmap_email import ParseOptions, parse_email
 
-    bulk = ParseOptions(max_mime_parts=5000, max_mime_nesting_depth=200)
+    bulk = ParseOptions(max_mime_parts=5000)
     parse_email(raw, options=bulk)
 
 Or replace one cap on the default by ``dataclasses.replace``::
@@ -32,6 +30,8 @@ Or replace one cap on the default by ``dataclasses.replace``::
 """
 
 from dataclasses import dataclass
+
+from . import charsets
 
 __all__ = [
     "DEFAULT_COMPOSE_OPTIONS",
@@ -52,19 +52,29 @@ class ParseOptions:
 
     Attributes
     ----------
+    The two MIME limits below default to the lower of rspamd's limit and
+    a resource cap. Above rspamd's limit, the reader is shown parts the
+    filter never scanned; below it, fewer parts than it scanned.
+
     max_mime_nesting_depth : int
-        Maximum depth of nested ``multipart/*`` containers walked by
-        the body-tree parser. Sourced from Postfix's
-        ``mime_nesting_limit``. Default: 100.
+        Maximum depth of nested ``multipart/*`` containers, the message
+        being at depth 0. Default: 31, the deepest rspamd splits (its
+        ``max_nested`` is 64, and each level counts twice), which is
+        lower than any resource cap needs. The parser recurses once per
+        level: past Python's recursion limit, ``parse_email`` returns
+        None.
     max_mime_parts : int
-        Maximum total number of MIME parts (leaves + multipart roots)
-        visited during the body-tree walk. Caps memory blow-up on
-        flat ``multipart/mixed`` inputs with millions of children.
-        Sourced from Go's ``multipartmaxparts``. Default: 1000.
+        Maximum number of MIME parts, multiparts included. Default: 1000,
+        Go's ``multipartmaxparts``: each part is a ``bodyStructure``
+        entry. rspamd stops at 10000 parts in the order it reads them,
+        the parts of carried messages included, which this parser does
+        not count: parts after a carried message of thousands of parts
+        can be shown while rspamd did not scan them.
     max_header_value_bytes : int
         Maximum octet-length of a single header value. A message
-        carrying a longer field is **rejected** — ``parse_email``
-        returns ``None`` — rather than truncated: there is no generally
+        carrying a longer field is **rejected** (``parse_email``
+        returns ``None``) rather than truncated (To, Cc and Bcc aside:
+        they are cut at ``max_address_list_bytes``): there is no generally
         safe cut point for an arbitrary field, and a byte cut can
         manufacture a value that was never sent (a shortened address
         list re-parses to a different address). Also guards the
@@ -75,6 +85,13 @@ class ParseOptions:
         policy, sourced from Postfix's ``header_size_limit``. Postfix
         discards the excess; we refuse, because it is rewriting a header
         where we assert identity from one. Default: 102 400.
+    max_header_fields : int
+        Maximum number of fields in one header section. A message whose
+        own section holds more is **rejected** (``parse_email`` returns
+        ``None``); a part's is not read (``MalformedPartHeaderDefect``).
+        Each field costs work and memory: 10 MB of short fields took
+        seconds and a gigabyte. Real mail holds about 130 at most.
+        Default: 1000.
     max_address_list_bytes : int
         Maximum byte-length of an address-list value handed to
         :func:`jmap_email.parse_addresses`. Cap protects against the
@@ -97,15 +114,44 @@ class ParseOptions:
         adversarial input — a peer of the caps above. Applied as a
         character count (≈ bytes for typical mail). Default: 131 072
         (128 KiB); legitimate mail carries visible text far sooner.
+    fallback_charset : str | None
+        The charset to decode a text part with when it claims UTF-8 (or
+        has no charset, or says us-ascii) but its bytes are not valid
+        UTF-8. Must match the ``fallback_charset`` setting of the rspamd
+        that scanned the message (added by the MPA's
+        ``rspamd-fallback-charset.patch``), so both read the same text.
+        None: rspamd without the patch, which guesses the charset; we do
+        not guess, so such text is not shown. Must be a label of
+        ``charsets.CHARSETS`` not read as UTF-8, else ``ValueError``.
+        Default: ``"windows-1252"``.
     """
 
-    max_mime_nesting_depth: int = 100
+    max_mime_nesting_depth: int = 31
     max_mime_parts: int = 1000
     max_header_value_bytes: int = 102_400
+    max_header_fields: int = 1000
     max_address_list_bytes: int = 100_000
     # 256 = RFC 8621 §4.1.4 ceiling for ``preview`` (a hard MUST NOT).
     max_preview_chars: int = 256
     max_preview_scan_bytes: int = 128 * 1024
+    fallback_charset: str | None = "windows-1252"
+
+    def __post_init__(self) -> None:
+        if self.fallback_charset is not None and self.fallback_codec in (
+            None,
+            charsets.UTF8,
+        ):
+            raise ValueError(
+                f"fallback_charset {self.fallback_charset!r}: "
+                "a charset of charsets.CHARSETS, not read as UTF-8"
+            )
+
+    @property
+    def fallback_codec(self) -> str | None:
+        """The codec of ``fallback_charset``."""
+        if self.fallback_charset is None:
+            return None
+        return charsets.codec(self.fallback_charset)
 
 
 DEFAULT_PARSE_OPTIONS = ParseOptions()

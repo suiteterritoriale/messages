@@ -1,13 +1,15 @@
 """
 RFC 5322 / MIME parser producing a JMAP Email object (RFC 8621 §4).
 
-Lenient by design: real-world inbound MIME comes from every MTA on the
-planet and routinely violates RFC 5322 / 5321 / 2045 / 2046 / 2047 / 2231.
-We parse with the stdlib ``compat32`` policy and recover what we can
-from malformed Content-Transfer-Encoding, missing charsets, broken
-structural delimiters, and obs-syntax address headers. Strict outbound
-composition is the composer's job (see ``composer.py`` and ``README.md``
-— strict compose, lenient parse).
+Conservative by design: we split the MIME tree, decode
+Content-Transfer-Encoding and read charsets ourselves, showing only what
+every reader, the spam filter included, reads alike. Where readers differ, a message is not
+refused here: a part is shown less (unnamed, as an attachment of unknown
+type, without its content, or not at all), with a defect. We read the header
+sections too; the stdlib ``compat32`` policy only holds the fields read
+and their parameters. An address field has one reading or gives no
+address (see "Address lists" below). Outbound composition is the
+composer's job (``composer.py``).
 
 **Defense posture**: this parser must be hardened standalone. SMTP-in
 is not the only feed — EML uploads, mbox / PST / IMAP imports,
@@ -20,43 +22,36 @@ must be guarded here, not assumed upstream.
 import base64
 import hashlib
 import logging
+import os
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from dataclasses import replace
 from datetime import datetime
 from datetime import timezone as dt_timezone
 from email import policy as email_policy
-from email.errors import HeaderParseError, MessageError
-from email.feedparser import (
-    BufferedSubFile,  # ty: ignore[unresolved-import]
-    BytesFeedParser,
-)
-from email.header import decode_header as _stdlib_decode_header
 from email.message import Message
-from email.utils import (
-    collapse_rfc2231_value,
-    getaddresses,
-    parsedate_to_datetime,
-)
+from email.utils import parsedate_to_datetime
 from typing import Any, cast
 
-from .addresses import is_valid_addr_spec
+import idna
+
+from . import charsets, dispositions, encoded_words, multipart
+from .addresses import ascii_lower, is_valid_addr_spec, normalize_domain
 from .filenames import sanitize_filename
+from .header_section import read_header_section
 from .options import DEFAULT_PARSE_OPTIONS, ParseOptions
 from .preview import preview_text
-from .types import EmailAddress, EmailBodyPart, JmapEmail
+from .types import EmailAddress, EmailBodyPart, EmailBodyPartExt, JmapEmail
 
 # Resource caps and their provenance live on
 # :class:`jmap_email.options.ParseOptions`; per-call overrides go through
 # the ``options=`` keyword. Read ``DEFAULT_PARSE_OPTIONS`` where no
 # per-call bundle is in scope.
 #
-# ``message/rfc822`` nesting is implicitly bounded and so has no cap: we
-# treat ``message/*`` parts as opaque attachments (no recursion in
-# ``_parse_body_structure``), so a hostile chain of nested forwards can
-# only hurt us via stdlib's ``Message.as_bytes()`` when we serialize the
-# wrapped sub-message in ``_decoded_part_body``. That call catches
-# ``RecursionError`` directly.
+# ``message/rfc822`` nesting has no cap: a ``message/*`` part is kept as the
+# bytes sent, never parsed, so a chain of nested forwards costs no recursion.
+# Multipart nesting recurses once per level, up to ``max_mime_nesting_depth``.
 
 # Characters stripped from decoded display-names before they are
 # surfaced. Header-injection vector: a downstream consumer that re-
@@ -69,7 +64,36 @@ from .types import EmailAddress, EmailBodyPart, JmapEmail
 _NAME_INJECTION_CHARS = (
     "".join(chr(c) for c in range(0x00, 0x20) if c != 0x09) + "\x7f\x85\u2028\u2029"
 )
-_NAME_INJECTION_TABLE = str.maketrans("", "", _NAME_INJECTION_CHARS)
+
+# Bidi embeddings, overrides and isolates (Trojan Source, CVE-2021-42574):
+# they reverse how the text around them reads, so "invoice\u202efdp.exe" shows
+# as "invoiceexe.pdf". Removed from names and subjects. The marks (LRM, RLM,
+# ALM) stay: right-to-left text needs them and they cannot reverse a run.
+_BIDI_CONTROLS = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+
+# What display names lose. Also the C1 controls, which act on a terminal as
+# C0 ones do. Public so a store can clean the names it kept from before.
+UNSAFE_NAME_CHARACTERS = (
+    _NAME_INJECTION_CHARS + "".join(map(chr, range(0x80, 0xA0))) + _BIDI_CONTROLS
+)
+_NAME_INJECTION_TABLE = str.maketrans("", "", UNSAFE_NAME_CHARACTERS)
+
+# Subjects and display names are shown on one line: each run of line breaks
+# and tabs, with the spaces around it, becomes one space, as rspamd reads it.
+# A line break left in would give a push notification a second line of the
+# sender's choosing. Each run of white space
+# is read once: a leading ``[ ]*`` would rescan a run of spaces from each of
+# them (seconds for a 100 KB subject).
+_SUBJECT_SPACE_RUN_RE = re.compile("[ \t\n\x0b\x0c\r\x85\u2028\u2029]+")
+
+
+def _one_line(text: str) -> str:
+    return _SUBJECT_SPACE_RUN_RE.sub(
+        lambda run: " " if run.group().strip(" ") else run.group(), text
+    )
+
+
+_SUBJECT_STRIPPED_TABLE = str.maketrans("", "", _BIDI_CONTROLS)
 
 logger = logging.getLogger(__name__)
 
@@ -77,106 +101,285 @@ logger = logging.getLogger(__name__)
 # returns raw header strings rather than parsed structured objects, and
 # tolerates the malformed input that ``policy.default`` would surface
 # as defects-into-exceptions. We pair it with raw-header access (see
-# ``parse_email``) so non-ASCII 8-bit headers — surrogate-
-# escaped by the BytesFeedParser into the raw store — get reassembled
-# back to UTF-8 instead of being mangled into U+FFFD by the public
+# ``parse_email``) so non-ASCII 8-bit headers, surrogate escaped in the
+# raw store (``header_section.stored_field``), get reassembled back to
+# UTF-8 instead of being mangled into U+FFFD by the public
 # ``Message.items()`` view.
 _PARSE_POLICY = email_policy.compat32
 
 
-# ─── Nesting-depth cost ───
+# ─── The MIME tree ───
 #
-# ``BufferedSubFile.readline`` tests every body line against every
-# ancestor predicate, which makes the stdlib parse O(depth × lines) —
-# enough for one legal-but-deep message to occupy a worker.
-# ``max_mime_nesting_depth`` could not help: it is applied during the
-# body-tree walk, by which point the parse has already been paid for.
-#
-# RFC 2046 §5.1.1 requires a *boundary* delimiter to begin with ``--``,
-# so while every active predicate is a boundary matcher the scan can be
-# skipped for any other line. That makes cost flat in depth with
-# identical output. The stack is not boundary-only, though — see the
-# class — so this is not an optimisation CPython simply missed.
+# The top-level header section is read as DKIM verifiers read it
+# (``header_section``). Where a multipart body splits, the header sections
+# of its parts and how a part's body decodes are read where every reader,
+# the spam filter included, reads them alike (see ``multipart``). The fields
+# read are stored in a stdlib ``Message`` as its parser would store them.
+# Each multipart part gets the list of its parts as payload, each leaf its
+# body as the stdlib keeps it (bytes as ASCII, surrogate escaped), so the
+# rest of the parser walks stdlib ``Message`` objects as before.
 
 
-class _FastSubFile(BufferedSubFile):
-    """``BufferedSubFile`` without the per-ancestor scan on body lines.
+class _Part(Message):
+    """A stdlib message whose parts were split by ``_fill``."""
 
-    The scan may only be skipped while every *active* predicate requires
-    a ``--`` prefix. ``_eofstack`` is not boundary-only: inside a
-    ``message/delivery-status`` the parser pushes ``NLCRE.match``, for
-    which a *blank* line is the false EOF. Skipping that merges the DSN's
-    per-message and per-recipient blocks into one and turns
-    ``Final-Recipient`` / ``Status`` into an unparsed payload.
+    def __init__(self, policy=_PARSE_POLICY):
+        super().__init__(policy)
+        # Its ``Content-Type`` (``_content_type``).
+        self.media: multipart.MediaType | None = None
+        # The boundary of a multipart part split, lowercased.
+        self.boundary_key: bytes | None = None
+        # The transfer encoding the part is decoded with, if any, and the body
+        # of a leaf part as sent.
+        self.transfer_encoding: str | None = None
+        self.raw_body = b""
+        # A leaf whose body the spam filter may decode and we do not
+        # (``_fill``): it is not shown.
+        self.undecodable = False
+        # A multipart whose parts, or some of them, are left out (``_fill``).
+        self.parts_left_out = False
+        self.structure_defects: list[str] = []
+        # Its own defects, once found (``_part_defects``). Not ``defects``:
+        # that is the stdlib's list of ``MessageDefect``.
+        self.own_defects: list[str] | None = None
+        # Its ``Content-Disposition``, once read.
+        self.disposition: dispositions.Disposition | None = None
 
-    So the predicates are tracked as they are pushed, and anything not
-    recognised as a boundary matcher disables the shortcut for as long
-    as it is on the stack — unrecognised means slow, never wrong.
-    """
 
-    def __init__(self):
-        super().__init__()
-        self._delimiter_only = True
+def _part_with_fields(fields: list[tuple[str, str]]) -> _Part:
+    """A part holding ``fields`` (``header_section.stored_field``) and no
+    payload yet."""
+    part = _Part()
+    for name, value in fields:
+        part.set_raw(name, value)
+    return part
 
-    def _refresh(self):
-        self._delimiter_only = all(
-            getattr(pred, "__name__", "") == "boundarymatch" for pred in self._eofstack
+
+def _field_values(part: _Part, name: str) -> list[str]:
+    """The values of the ``name`` fields of ``part``, as written."""
+    return [str(v) for k, v in part.raw_items() if k.lower() == name]
+
+
+def _unfold(value: str) -> str:
+    """A header value as rspamd holds it: a line break and the white space
+    after it (``g_ascii_isspace``, without VT) are a space, a NUL is
+    dropped, and so is the white space it starts with."""
+    unfolded = re.sub(r"[\r\n][\r\n \t\f]*", " ", value).replace("\x00", "")
+    return unfolded.lstrip(" \t\n\f\r")
+
+
+def _disposition_fields(part: _Part) -> list[str]:
+    """The ``Content-Disposition`` values of ``part``, as rspamd holds them."""
+    return [_unfold(v) for v in _field_values(part, "content-disposition")]
+
+
+def _type_fields(part: _Part) -> list[str]:
+    """The ``Content-Type`` values of ``part``, as rspamd holds them."""
+    return [_unfold(v) for v in _field_values(part, "content-type")]
+
+
+def _disposition(part: _Part) -> dispositions.Disposition:
+    """``part``'s ``Content-Disposition``, read once."""
+    if part.disposition is None:
+        part.disposition = dispositions.read(
+            _disposition_fields(part), _type_fields(part)
         )
-
-    def push_eof_matcher(self, pred):
-        super().push_eof_matcher(pred)
-        self._refresh()
-
-    def pop_eof_matcher(self):
-        pred = super().pop_eof_matcher()
-        self._refresh()
-        return pred
-
-    def readline(self):
-        lines = self._lines
-        if lines and self._eofstack and self._delimiter_only and lines[0][:2] != "--":
-            return lines.popleft()
-        return super().readline()
+    return part.disposition
 
 
-def _message_from_bytes(raw: bytes) -> Message:
-    """``email.message_from_bytes`` with the faster input buffer.
+def _content_type(part: _Part) -> multipart.MediaType | None:
+    """``part``'s ``Content-Type``: None without one, ``multipart.OPAQUE``
+    when one does not read or they differ."""
+    read = [
+        multipart.media_type(_unfold(value))
+        for value in _field_values(part, "content-type")
+    ]
+    if not read:
+        return None
+    if None in read:
+        part.structure_defects.append("MalformedContentTypeDefect")
+        return multipart.OPAQUE
+    if len({_media_key(media) for media in read}) > 1:
+        # ``ConflictingContentTypeDefect``.
+        return multipart.OPAQUE
+    return read[0]
 
-    Substituting ``_input`` is the whole integration: the parser is
-    otherwise the stdlib's, fed in one shot, and the result is
-    byte-identical. ``_probe_fast_subfile`` verifies the substitution
-    still takes effect rather than assuming it.
+
+def _names_multipart(part: _Part) -> bool:
+    """Whether a ``Content-Type`` of ``part`` mentions a multipart."""
+    return any("multipart" in v.lower() for v in _field_values(part, "content-type"))
+
+
+class _Tree:
+    """The body a message's parts are cut from, the lines of it a reader
+    may take as delimiters (found once, when there is a multipart), and how
+    many parts were made."""
+
+    def __init__(self, body: bytes, options: ParseOptions):
+        self.body = body
+        self.options = options
+        # The message is one, as the walks over the parts count it.
+        self.parts = 1
+        self.lines: multipart.Lines | None = None
+
+
+def _fill(
+    part: _Part,
+    tree: _Tree,
+    start: int,
+    end: int,
+    depth: int,
+    inherited: str | None = None,
+    enclosing: tuple[bytes, ...] = (),
+) -> None:
+    """Give ``part`` its payload: the parts of ``tree.body[start:end]`` when
+    it is multipart, else that text. ``enclosing`` holds the boundaries
+    of the multiparts around it, lowercased.
+
+    A multipart part has no parts, its content not shown as an attachment
+    or otherwise, past ``max_mime_nesting_depth`` or ``max_mime_parts``, or
+    when its boundary does not read (``multipart.boundary``). A part whose
+    header section does not read (``multipart.part_section``) is an empty
+    attachment of unknown type.
+
+    A leaf is ``undecodable`` when rspamd may decode it and we do not: a
+    ``Content-Transfer-Encoding`` not read here, or none and data that looks
+    like base64 in a multipart whose encoding is base64 or not read here
+    (``inherited``, that multipart's defect, which the leaf gets), which
+    rspamd then decodes it with. So is a part whose
+    ``Content-Type`` does not read and names a multipart: rspamd may split
+    it and scan its parts, decoded, not the part as sent. When a part not
+    read so names a multipart with the boundary of one around it
+    (``multipart.names_boundary_of``), the structure is
+    ``BoundaryReuseAmbiguousStructure``.
     """
-    feed_parser = BytesFeedParser(policy=_PARSE_POLICY)
-    feed_parser._input = _FastSubFile()  # ty: ignore[unresolved-attribute]  # noqa: SLF001
-    feed_parser.feed(raw)
-    return feed_parser.close()
+    encodings = _field_values(part, "content-transfer-encoding")
+    if encodings:
+        part.transfer_encoding = multipart.transfer_encoding(
+            [_unfold(v) for v in encodings]
+        )
+        inherited = {
+            None: "UnrecognizedTransferEncodingDefect",
+            "base64": "InvalidMultipartContentTransferEncodingDefect",
+        }.get(part.transfer_encoding)
+    media = part.media = _content_type(part) if part.media is None else part.media
+    if media is None or media.type != "multipart":
+        data = part.raw_body = tree.body[start:end]
+        part.set_payload(data.decode("ascii", "surrogateescape"))
+        encoded = bool(not encodings and inherited and multipart.looks_base64(data))
+        if encoded:
+            part.structure_defects.append(str(inherited))
+        part.undecodable = (
+            "MalformedPartHeaderDefect" in part.structure_defects
+            or (bool(encodings) and part.transfer_encoding is None)
+            or encoded
+            or (media is multipart.OPAQUE and _names_multipart(part))
+        )
+        return
+    children: list[Message] = []
+    # A list payload is how the stdlib holds parts; typeshed leaves it out.
+    part.set_payload(cast(Any, children))
+    part.parts_left_out = True
+    if depth > tree.options.max_mime_nesting_depth:
+        logger.warning(
+            "MIME nesting depth %d exceeds limit %d; parts dropped",
+            depth,
+            tree.options.max_mime_nesting_depth,
+        )
+        part.structure_defects.append("MimeNestingLimitDefect")
+        return
+    plain = [param.value for param in media.params if param.name == "boundary"]
+    rfc2231 = any(param.name.startswith("boundary*") for param in media.params)
+    if rfc2231:
+        # Readers apply its charset and join its pieces differently.
+        part.structure_defects.append("Rfc2231BoundaryDefect")
+    if not any(plain):
+        if not rfc2231:
+            part.structure_defects.append("NoBoundaryInMultipartDefect")
+    elif any("=?" in value for value in plain):
+        # RFC 2047 §5 forbids it; some readers decode it.
+        part.structure_defects.append("EncodedWordInBoundaryDefect")
+        return
+    written = multipart.boundary(media)
+    if written is None:
+        # Several values are ``ConflictingBoundaryParameterDefect``.
+        if len(set(plain)) == 1 and plain[0] and not rfc2231:
+            part.structure_defects.append("InvalidBoundaryDefect")
+        return
+    if tree.lines is None:
+        tree.lines = multipart.Lines(tree.body)
+    key = part.boundary_key = written.encode().lower()
+    found = multipart.split(tree.lines, start, end, written)
+    # One boundary begins another (Foxmail's ``…=----`` does not alone): a
+    # reader comparing the beginning of a line (RFC 2046 §5.1.1), or
+    # dropping a final "--" (``x--`` and the closing line of ``x``), takes
+    # the delimiter lines of one for the other's. The same boundary is
+    # ``BoundaryReuseAmbiguousStructure``.
+    if found.ambiguous or any(
+        other != key and (other.startswith(key) or key.startswith(other))
+        for other in enclosing
+    ):
+        part.structure_defects.append("AmbiguousDelimiterDefect")
+    if not found.found:
+        part.structure_defects.append("StartBoundaryNotFoundDefect")
+        return
+    if not found.closed:
+        part.structure_defects.append("CloseBoundaryNotFoundDefect")
+    part.preamble = tree.body[slice(*found.preamble)].decode("ascii", "surrogateescape")
+    part.epilogue = tree.body[slice(*found.epilogue)].decode("ascii", "surrogateescape")
+    part.parts_left_out = False
+    for part_start, part_end in found.parts:
+        if tree.parts >= tree.options.max_mime_parts:
+            logger.warning(
+                "MIME part count exceeds limit %d; parts dropped",
+                tree.options.max_mime_parts,
+            )
+            part.structure_defects.append("MimePartLimitDefect")
+            part.parts_left_out = True
+            return
+        tree.parts += 1
+        section = multipart.part_section(
+            tree.body, part_start, part_end, tree.options.max_header_fields
+        )
+        child = _part_with_fields(section.fields)
+        if not section.alike:
+            child.structure_defects.append("MalformedPartHeaderDefect")
+            child.media = multipart.OPAQUE
+        if section.nul:
+            child.structure_defects.append("NulInHeaderDefect")
+        if media.subtype == "digest":
+            # RFC 2046 §5.1.5.
+            child.set_default_type("message/rfc822")
+        _fill(
+            child,
+            tree,
+            section.body_start,
+            part_end,
+            depth + 1,
+            inherited,
+            (*enclosing, key),
+        )
+        if child.media is multipart.OPAQUE and multipart.names_boundary_of(
+            tree.body, part_start, part_end, (*enclosing, key)
+        ):
+            # Readers that split it (rspamd, mail-parser) take delimiter
+            # lines of a multipart around it for its own.
+            child.structure_defects.append("BoundaryReuseAmbiguousStructure")
+        children.append(child)
 
 
-def _probe_fast_subfile() -> bool:
-    """Verify the substituted buffer is actually used by the parser.
+def _read_message(
+    raw: bytes, options: ParseOptions = DEFAULT_PARSE_OPTIONS
+) -> tuple[_Part, list[str]]:
+    """The MIME tree of ``raw`` and the defects of its header section.
 
-    ``_input`` is private, so this pins the coupling to a startup check
-    instead of a silent no-op. ``tests/test_parser.py`` asserts the
-    result, so a Python upgrade that moves it fails CI.
+    The header section is read as DKIM verifiers read it; the body is split
+    by ``_fill``.
     """
-    try:
-        probe = BytesFeedParser(policy=_PARSE_POLICY)
-        probe._input = _FastSubFile()  # ty: ignore[unresolved-attribute]  # noqa: SLF001
-        probe.feed(b'Content-Type: multipart/mixed; boundary="B"\n\n--B\n\nx\n--B--\n')
-        used = isinstance(probe._input, _FastSubFile)  # ty: ignore[unresolved-attribute]  # noqa: SLF001
-        return used and probe.close().is_multipart()
-    except Exception:  # pylint: disable=broad-exception-caught
-        return False
-
-
-_FAST_SUBFILE_SUPPORTED = _probe_fast_subfile()
-
-if not _FAST_SUBFILE_SUPPORTED:  # pragma: no cover
-    logger.error(
-        "The faster MIME input buffer is not taking effect on this Python; "
-        "deeply nested messages will parse slowly."
-    )
+    fields, body, section_defects = read_header_section(raw, options.max_header_fields)
+    message = _part_with_fields(fields)
+    _fill(message, _Tree(body, options), 0, len(body), 0)
+    return message, section_defects
 
 
 def _strip_nul_bytes(text: str) -> str:
@@ -192,59 +395,32 @@ def _strip_nul_bytes(text: str) -> str:
 
 
 def _repair_surrogate_escaped(text: str) -> str:
-    """Repair raw 8-bit header bytes that stdlib decoded via surrogateescape.
-
-    The stdlib ``compat32`` parser stores header bytes that fall outside
-    ASCII as Python "lone surrogate" code points (U+DC80..U+DCFF) — the
-    standard ``surrogateescape`` error-handler shape. The raw byte
-    sequence is recoverable, and most real-world senders that put raw
-    8-bit in headers use UTF-8 (e.g. Gmail Takeout's ``X-Gmail-Labels``).
-    Round-trip bytes → UTF-8 when possible, fall back to latin-1 so we
-    never lose data.
-    """
+    """Read the raw 8-bit header bytes the stdlib keeps as surrogates
+    (U+DC80..U+DCFF) as rspamd reads them: UTF-8, each byte that is no
+    UTF-8 as U+FFFD (``encoded_words.raw_text``)."""
     if not any(0xDC80 <= ord(c) <= 0xDCFF for c in text):
         return text
     try:
         as_bytes = text.encode("utf-8", errors="surrogateescape")
     except UnicodeEncodeError:
         return text
-    try:
-        return as_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        try:
-            return as_bytes.decode("latin-1")
-        except UnicodeDecodeError:
-            return text
+    return encoded_words.raw_text(as_bytes)
 
 
 def decode_rfc2047_header(header_text: str) -> str:
-    """Decode RFC 2047 encoded-words in a header value to a single string.
+    """Decode the RFC 2047 encoded words of a header value
+    (``encoded_words``).
 
-    Wraps :func:`email.header.decode_header` (stdlib) with four
-    additional guarantees the bare stdlib helper doesn't give:
-    a single string return type (not a list of fragments); recovery
-    from ``HeaderParseError`` on malformed base64 inside an encoded-
-    word so a single bad ``=?…?b?…?=`` doesn't torpedo the rest of
-    the parse; surrogate-escape repair of raw 8-bit bytes left
-    by the ``compat32`` policy; and a bound on the input.
+    Raw 8-bit bytes (surrogate-escaped) are read as UTF-8, each invalid one
+    as U+FFFD. Folds are unfolded to single spaces. Control characters other
+    than white space become "?", as rspamd shows them; the other white space
+    is kept, for ``_clean_display_name`` and ``_jmap_subject`` to make a
+    space.
 
-    The bound is required: ``decode_header`` pops from the front of a
-    list, making it O(n²) in the number of encoded-words. ``parse_email``
-    rejects an over-long header value outright, but that check runs over
-    ``message.raw_items()`` — the top-level fields only. A MIME *part*
-    header is never seen by it, so an attachment filename off a
-    sub-part's ``Content-Disposition`` reaches here unbounded and this is
-    the only thing standing in front of it.
-
-    A work bound, not a policy limit: it borrows the magnitude of
-    ``max_header_value_bytes`` but counts characters, which is what the
-    fragment count — and so the cost — actually tracks. Deliberately not
-    a ``ParseOptions`` knob: the call site that needs it
-    (``_get_part_info``) has no options to thread, and a parameter no
-    internal caller can honour is worse than none.
-
-    Folding CRLF+WSP is unfolded to single spaces; other internal
-    whitespace runs are preserved.
+    The input is cut at ``DEFAULT_PARSE_OPTIONS.max_header_value_bytes``
+    characters, whatever options the caller parses with: a MIME part's
+    header, unlike the message's, reaches here unchecked, and so do To, Cc
+    and Bcc, cut later at ``max_address_list_bytes``.
     """
     if not header_text:
         return ""
@@ -256,52 +432,17 @@ def decode_rfc2047_header(header_text: str) -> str:
             "decode_rfc2047_header: input exceeds %d characters; truncating", cap
         )
         header_text_str = header_text_str[:cap]
-    # Stdlib's ``email.header.decode_header`` returns a list of
-    # ``(decoded_string, charset)`` pairs (charset is ``None`` when the
-    # fragment was not encoded). It raises ``HeaderParseError`` on
-    # malformed base64 inside an encoded-word — recover by passing the
-    # raw text through with surrogate-repair so the rest of the header
-    # survives.
-    try:
-        decoded_parts = _stdlib_decode_header(header_text_str)
-    except HeaderParseError:
-        return _repair_surrogate_escaped(header_text_str)
+    # Unfold CRLF+WSP (RFC 5322 §2.2.3) before decoding (RFC 2047 §2): a
+    # line break inside an encoded word is text, not a fold.
+    header_text_str = re.sub(r"\r?\n[ \t]+", " ", header_text_str)
+    # A surrogate that stands for no byte cannot come off the wire.
+    header_text_str = _UNESCAPED_SURROGATE.sub(
+        "\N{REPLACEMENT CHARACTER}", header_text_str
+    )
+    return encoded_words.decode(header_text_str.encode("utf-8", "surrogateescape"))
 
-    result_parts = []
-    for part, charset in decoded_parts:
-        if isinstance(part, bytes):
-            # Decode bytes using charset or fallbacks
-            if not charset or charset == "unknown-8bit":
-                try:
-                    result_parts.append(part.decode("utf-8", errors="replace"))
-                except UnicodeDecodeError:
-                    result_parts.append(part.decode("latin-1", errors="replace"))
-            else:
-                try:
-                    result_parts.append(part.decode(charset, errors="replace"))
-                except (LookupError, ValueError, TypeError):
-                    # The charset is sender-controlled, so the catch covers
-                    # every way ``bytes.decode`` can reject it, not just a
-                    # bad-bytes ``UnicodeDecodeError``: ``LookupError`` for an
-                    # unknown or non-text codec, ``ValueError`` for an
-                    # embedded NUL and for the codecs that refuse the call
-                    # itself (``idna`` rejects ``errors="replace"``,
-                    # ``undefined`` rejects everything — both raise a bare
-                    # ``UnicodeError``), ``TypeError`` for a non-``str``
-                    # charset out of the header parser.
-                    result_parts.append(part.decode("utf-8", errors="replace"))
-        else:
-            # Part is already a string. Repair surrogate-escaped 8-bit
-            # (see ``_repair_surrogate_escaped``).
-            result_parts.append(_repair_surrogate_escaped(part))
 
-    # Join the decoded parts. Unfold CRLF+WSP per RFC 5322 §2.2.3.
-    # Internal multi-space / TAB runs are preserved so callers needing
-    # spec-precise text get it; the header-injection defense (stripping
-    # U+2028 / U+2029 / NEL / VT / FF) lives in ``_clean_address_pair``
-    # rather than this generic decoder.
-    full_result = "".join(result_parts)
-    return re.sub(r"\r?\n[ \t]+", " ", full_result)
+_UNESCAPED_SURROGATE = re.compile("[\ud800-\udc7f\udd00-\udfff]")
 
 
 def _strip_cfws(value: str) -> str:
@@ -318,8 +459,6 @@ def _strip_cfws(value: str) -> str:
     surrounding angle brackets are removed") and ``Content-ID``
     (same requirement, §4.1.4).
     """
-    if not value:
-        return ""
     out: list[str] = []
     depth = 0
     i = 0
@@ -354,338 +493,116 @@ def _strip_name_quotes(name: str) -> str:
     """
     Strip surrounding single quotes from display names.
 
-    RFC 5322 uses double quotes for display names with special characters,
-    and the parser correctly strips those. However, some email clients
-    incorrectly use single quotes, which the parser preserves. We strip
-    them for consistency.
-
-    Each end is handled independently: when the parser has already consumed
-    one side of the pair — e.g. a leading ``';`` that ``getaddresses``
-    splits off a group-looking name, leaving a dangling closing quote — the
-    surviving quote is still stripped rather than leaked into the name.
-    Only the outermost quote at each end is removed, so internal apostrophes
-    survive (``O'Brien``, ``John's``).
-
-    Examples:
-        "'John Doe'" -> "John Doe"
-        "John Doe" -> "John Doe"
-        "'John's Name'" -> "John's Name" (only strips surrounding quotes)
-        "mangled'" -> "mangled" (dangling quote from a mis-split parse)
+    Some clients quote display names with ``'…'`` instead of ``"…"``.
+    Only a pair of quotes around the whole name is removed, so other
+    apostrophes survive (``O'Brien``, ``'t Hooft``, Google Groups'
+    ``'John Doe' via Group``).
     """
-    if name.startswith("'"):
-        name = name[1:]
-    if name.endswith("'"):
-        name = name[:-1]
+    if len(name) >= 2 and name[0] == name[-1] == "'":
+        return name[1:-1]
     return name
 
 
-def _contains_group_syntax(address_str: str) -> bool:
+def _clean_display_name(name: str) -> str:
+    """Decode a display name and make it safe to show.
+
+    RFC 2047 encoded-words are decoded, single quotes around the name go
+    away, and the name is put on one line (``_one_line``): a consumer that
+    writes the name into an outbound header would otherwise add a header
+    line. Same class as Apache James CVE-2024-21742 / CPython CVE-2024-6923.
+    Controls are "?" already (``decode_rfc2047_header``); bidi controls are
+    removed (see ``_BIDI_CONTROLS``).
     """
-    Check if the address string contains RFC 5322 group syntax or malformed variants.
+    return clean_display_name(_strip_name_quotes(decode_rfc2047_header(name or "")))
 
-    Group syntax format: "Group Name: addr1, addr2;" or "undisclosed-recipients:;"
-    Also handles malformed variants like "undisclosed-recipients:>" (using > instead of ;)
-    Returns True if any group-like syntax pattern is found.
 
-    The pattern is: word(s) followed by : then addresses/empty then ; or >
-    Key insight: the group name comes AFTER any comma separator, so we look for
-    patterns like "name:...;" where "name" doesn't contain @.
+def clean_display_name(name: str) -> str:
+    """A decoded display name as the parser gives it: controls as "?", on
+    one line, without the characters of ``UNSAFE_NAME_CHARACTERS``. For
+    names a store kept from before."""
+    name = encoded_words.controls_as_question_marks(name)
+    return _one_line(name).translate(_NAME_INJECTION_TABLE).strip()
+
+
+# ---------------------------------------------------------------------------
+# Address lists (RFC 5322 §3.4)
+# ---------------------------------------------------------------------------
+#
+# Every address field goes through ``_parse_address_list``. It reads the
+# value once, left to right, and cuts it into entries at the top-level
+# separators. An entry gives one mailbox or none: it is never split into
+# two mailboxes, and text in display-name position never becomes an
+# address. An entry gives a mailbox in two shapes only:
+#
+# - an addr-spec, with comments around it: ``user@example.com (Name)``;
+# - ``[display-name] <addr-spec>`` with nothing but comments and white
+#   space after the ``>``. The address is the one in the brackets, the
+#   one RFC 5322 §3.4 and DMARC read. A display name that is not an RFC
+#   5322 phrase, as in ``victim@bank.com <attacker@evil.co>``, is dropped.
+#
+# Any other entry gives no address: two angle-addrs, a stray ``<`` or
+# ``>``, an unclosed quoted-string, comment, domain-literal or angle-addr.
+# Obsolete syntax with a single reading is accepted (RFC 5322 §4): a
+# source route, dots in a display name, comments inside an addr-spec.
+
+
+class _Entry:
+    """One entry of an address list, as positions in the scanned value."""
+
+    __slots__ = ("start", "end", "angles", "broken")
+
+    def __init__(self, start: int):
+        self.start = start
+        self.end = start
+        # ``(index of "<", index of ">")`` of each top-level angle-addr.
+        self.angles: list[tuple[int, int]] = []
+        # Set when the entry cannot be one mailbox, whatever its content.
+        self.broken = False
+
+
+def _scan_address_list(value: str) -> tuple[list[_Entry], list[int], bool]:
+    """Cut *value* into entries.
+
+    Returns the entries, the index of each separator, and whether *value*
+    holds group syntax. ``,`` separates entries. ``;`` ends a group, and
+    separates entries outside one: RFC 5322 does not allow that use, but
+    broken senders write ``a@x.com; b@y.com`` and most readers, filters
+    included, split there. A ``,`` or ``:`` inside an angle-addr belongs
+    to a source route. The group name is not an entry, and the entries of
+    a group whose name is not a phrase are broken.
+
+    The scan never looks ahead, so the separators found in a prefix of
+    *value* are the separators of *value* in that prefix.
     """
-    stripped = address_str.strip()
-    # Check for proper group syntax (;) or malformed variant (>)
-    if ";" not in stripped and ":>" not in stripped:
-        return False
-
-    # non-@ chars (the group name) followed by ``:`` then content then ``;``/``>``.
-    # Handles "undisclosed-recipients:;", "Group: addr1, addr2;", ":;", ":>".
-    # The name is anchored to string-start or just-after-a-comma (its documented
-    # position) — WITHOUT this anchor the leading ``[^@:,]*`` re-scans from every
-    # offset on input with a trailing ``;`` but no matching ``:``, which is
-    # quadratic (ReDoS). The ``(?<=,)`` is zero-width so nothing is consumed.
-    group_pattern = re.compile(r"(?:^|(?<=,))[^@:,]*:([^;]*;|>)")
-    return bool(group_pattern.search(stripped))
-
-
-def _remove_group_syntax(address_str: str) -> str:
-    """
-    Remove RFC 5322 group syntax from address string, extracting inner addresses.
-
-    "Group: addr1, addr2;" -> "addr1, addr2"
-    "undisclosed-recipients:;" -> ""
-    "user@a.com, Group: b@c.com;" -> "user@a.com, b@c.com"
-    "user@a.com, undisclosed-recipients:;" -> "user@a.com"
-    "undisclosed-recipients:>" -> "" (malformed variant)
-    """
-    stripped = address_str.strip()
-    if ";" not in stripped and ":>" not in stripped:
-        return stripped
-
-    # Use regex to find and process group patterns
-    # Group pattern: optional word(s) without @ or : or ,, followed by :, then content, then ;
-    # Also handle malformed :> variant (empty group with > instead of ;)
-    # We replace "GroupName: content;" with just "content". Anchor the group
-    # name to string-start / just-after-a-comma (zero-width, so the ``.sub``
-    # doesn't eat the separator) — the unanchored ``[^@:,]*`` prefix is
-    # quadratic on hostile input (see ``_contains_group_syntax``).
-    group_pattern = re.compile(r"(?:^|(?<=,))[^@:,]*:([^;]*);")
-
-    def replace_group(match):
-        inner = match.group(1).strip()
-        return inner if inner else ""
-
-    result = group_pattern.sub(replace_group, stripped)
-
-    # Handle malformed ":>" pattern (remove "name:>" as an empty malformed
-    # group). Same anchoring as above to keep the prefix scan linear.
-    malformed_pattern = re.compile(r"(?:^|(?<=,))[^@:,]*:>")
-    result = malformed_pattern.sub("", result)
-
-    # Clean up: remove empty entries, extra commas, whitespace
-    parts = [p.strip() for p in result.split(",") if p.strip()]
-    return ", ".join(parts)
-
-
-def _clean_address_pair(name: str, addr: str) -> tuple[str, str]:
-    """Post-process a single (name, addr) tuple from ``getaddresses``.
-
-    - Decode RFC 2047 encoded-words in the display name (idempotent on
-      already-decoded text).
-    - Strip stray single quotes (some clients quote display names with
-      ``'…'`` instead of ``"…"``).
-    - Strip header-injection chars (CR/LF/NUL/NEL/U+2028/U+2029 and
-      other C0 controls except TAB) from the decoded display name. A
-      downstream consumer re-emitting the name into an outbound header
-      would otherwise smuggle a new header line. Same threat-model
-      class as Apache James CVE-2024-21742 / CPython CVE-2024-6923.
-    """
-    name_decoded = _strip_name_quotes(decode_rfc2047_header(name or ""))
-    name_safe = name_decoded.translate(_NAME_INJECTION_TABLE)
-    return name_safe, addr or ""
-
-
-def _is_plausible_addr(addr: str) -> bool:
-    """Cheap shape-validity check for an addr-spec.
-
-    Defends against two real attacks where stdlib's lenient parser
-    surfaces something with an ``@`` that *looks* like an address but
-    is actually structural-character residue:
-
-    1. **Encoded-word residue.** A broken encoded-word that span-folds
-       across a CRLF (gh-114906) leaves trailing ``?=`` in whatever
-       follows. ``=?utf-8?q?safe\\nBcc:_leak@evil.com?=`` makes stdlib
-       surface a ``Bcc`` header whose value is ``_leak@evil.com?=`` —
-       it has ``@``, but the trailing ``?=`` betrays the residue.
-       Downstream code routing on the parsed bcc list would otherwise
-       attempt to send to a fake recipient.
-
-    2. **CR/LF / whitespace** inside the addr. RFC 5322 §3.4.1 forbids
-       FWS inside addr-spec; if it appears, stdlib's lenient mode
-       split somewhere unexpected.
-    """
-    if not addr or "@" not in addr:
-        return False
-    if "?=" in addr or "=?" in addr:
-        return False  # encoded-word residue
-    # CR/LF/HT/NUL inside addr-spec are all RFC 5322 §3.4.1 violations
-    # AND header-injection vectors (Mailsploit-class NUL truncation; the
-    # composer's _sanitize_header_value strips on the way out but we
-    # also defend at the input boundary so downstream consumers — DB
-    # inserts, log lines, JSON serialisers — never see them).
-    if any(c in addr for c in ("\r", "\n", "\t", "\x00")):
-        return False
-    # 3. **Not one mailbox.** ``a@b.co, c@d.co`` and ``a b@c.co`` both
-    #    carry an ``@`` and no control characters, but neither is a
-    #    single addr-spec: the comma is the mailbox-list separator and
-    #    the space separates a display name from an angle-addr, so a
-    #    consumer re-emitting either into a header gains a recipient it
-    #    never validated. Same shape as MimeKit's CVE-2026-30227.
-    #    Delegated to the composer's predicate so the parse and compose
-    #    sides cannot drift apart on what counts as an address.
-    return is_valid_addr_spec(addr)
-
-
-# An angle-addr sitting inside a display name means the split went wrong.
-# The local half excludes ``@`` so the split is unique; both halves
-# matching it is quadratic on a ``<`` + run of ``@``.
-_ANGLE_ADDR_RE = re.compile(r"<[^<>@]*@[^<>]*>")
-
-
-def _has_unclosed_comment(value: str) -> bool:
-    """True when *value* opens an RFC 5322 comment it never closes.
-
-    Parens inside a quoted-string are literal text and a quoted-pair
-    escapes whatever follows it, so both are skipped.
-    """
-    depth = 0
-    in_quotes = False
-    index = 0
-    while index < len(value):
-        char = value[index]
-        if char == "\\":
-            index += 2
-            continue
-        if char == '"':
-            in_quotes = not in_quotes
-        elif not in_quotes:
-            if char == "(":
-                depth += 1
-            elif char == ")" and depth:
-                depth -= 1
-        index += 1
-    return depth > 0
-
-
-def _comment_ate_the_angle_addr(source: str, name: str) -> bool:
-    """True when an unclosed comment swallowed the real addr-spec.
-
-    ``getaddresses(strict=False)`` treats an unclosed ``(`` as a comment
-    running to end of input. In ``victim@bank.com( <attacker@evil.co>``
-    that comment eats the angle-addr, so the splitter reports a single
-    tuple whose *address* is the text the sender typed in display-name
-    position and whose *name* holds the mailbox they actually own.
-
-    That is CVE-2023-27043 reached by another route:
-    :func:`_pick_best_address` defends the multi-tuple form by taking
-    the last plausible tuple, but here the bogus tuple is the only one
-    there is. A consumer keying allow/deny, DMARC alignment or contact
-    identity off the parsed address would attribute the message to an
-    address the sender merely named. Both conditions are required so
-    that a quoted display name legitimately containing an angle-addr
-    (``"Bob <bob@old.co>" <bob@new.co>``) still parses.
-    """
-    return bool(_ANGLE_ADDR_RE.search(name)) and _has_unclosed_comment(source)
-
-
-def _pick_best_address(parsed) -> tuple[str, str] | None:
-    """Pick the most-likely-intended address from a getaddresses result.
-
-    Stdlib's lenient splitter emits multiple ``(name, addr)`` tuples
-    when the input is ambiguous — most notoriously for CVE-2023-27043-
-    style inputs like ``"foo@evil.com" <real@you.com>`` where the
-    quoted display-name itself resembles an addr-spec. The first tuple
-    is the *display-name-as-addr-spec*, not the angle-addr; allow/deny
-    logic that trusts ``parsed[0]`` would route mail to ``foo@evil.com``
-    instead of ``real@you.com``.
-
-    Prefer the LAST tuple with a plausible address — it corresponds
-    to the trailing angle-addr in the wire input, which is the
-    authoritative addr-spec under RFC 5322 §3.4.
-    """
-    candidate: tuple[str, str] | None = None
-    for raw_name, raw_addr in parsed:
-        if _is_plausible_addr(raw_addr):
-            candidate = (raw_name, raw_addr)
-    return candidate
-
-
-def parse_address(
-    address_str: str,
-    *,
-    lenient: bool = False,
-) -> tuple[str, str]:
-    """Parse an email address that might include a display name.
-
-    Strict by default. The return value is always either:
-
-    - ``(name, addr)`` where ``addr`` passes the shape check (contains
-      ``@``, no encoded-word residue, no CR/LF/TAB/NUL); or
-    - ``("", "")`` when the input cannot be parsed into a valid
-      addr-spec.
-
-    Pass ``lenient=True`` to fall back to ``("", address_str.strip())``
-    when the addr-spec check fails — the right choice for
-    archive-import paths that must preserve the original wire bytes
-    even when they're invalid (PST / mbox / EML reconstruction). Do
-    NOT use lenient mode for entry-point validation (CLI flags, web
-    form input): under ``lenient=True``, ``parse_address("no-at")``
-    returns ``("", "no-at")``, which silently makes garbage look like
-    a valid address.
-
-    Security note: this function deliberately does NOT pre-decode RFC
-    2047 encoded-words on the full input — the display-name is decoded
-    *after* the address is split out. Pre-decoding would let a sender
-    smuggle structural characters (``@``, ``<``, ``>``, ``,``) into the
-    addr-spec via an encoded-word in the local-part (the PortSwigger
-    "Splitting the Email Atom" technique, DEF CON 32 2024). Callers
-    should pass the raw (surrogate-repaired) header value, not a value
-    already run through ``decode_rfc2047_header``.
-
-    Args:
-        address_str: String containing an email address, possibly with
-            a display name.
-        lenient: When ``True``, return the input as the ``email`` field
-            on parse failure instead of ``("", "")``. Default ``False``.
-
-    Returns:
-        Tuple of ``(display_name, email_address)``.
-
-    Examples:
-        >>> parse_address('user@example.com')
-        ('', 'user@example.com')
-        >>> parse_address('User <user@example.com>')
-        ('User', 'user@example.com')
-        >>> parse_address('no-at-sign')
-        ('', '')
-        >>> parse_address('no-at-sign', lenient=True)
-        ('', 'no-at-sign')
-    """
-    if not address_str:
-        return "", ""
-
-    # Repair raw 8-bit (surrogate-escaped) bytes so getaddresses sees
-    # real Unicode chars. We deliberately stop short of full RFC 2047
-    # decoding — see the security note in the docstring.
-    address_str = _repair_surrogate_escaped(address_str)
-
-    # Handle RFC 5322 group syntax (e.g., "undisclosed-recipients:;")
-    # These should return empty for single address parsing.
-    if _contains_group_syntax(address_str):
-        return "", ""
-
-    # ``strict=False`` makes getaddresses tolerate the malformed and
-    # obs-syntax inputs we routinely see in real inbound mail.
-    # Defensive guard: stdlib's ``_parseaddr.getcomment`` recurses
-    # into nested ``(...)`` blocks without bound (CVE-2002-1337
-    # Sendmail-crackaddr shape on input alone). 10k-deep nested
-    # comments blow Python's recursion limit. Catch and degrade
-    # rather than letting RecursionError propagate.
-    try:
-        parsed = getaddresses([address_str], strict=False)
-    except RecursionError:
-        logger.warning("RecursionError in getaddresses; returning empty result")
-        return "", ""
-
-    if not parsed:
-        return ("", address_str.strip()) if lenient else ("", "")
-
-    best = _pick_best_address(parsed)
-    if best is None:
-        return ("", address_str.strip()) if lenient else ("", "")
-
-    name, addr = _clean_address_pair(*best)
-    if _comment_ate_the_angle_addr(address_str, name):
-        return ("", address_str.strip()) if lenient else ("", "")
-    return name, addr
-
-
-def _last_separator_index(value: str, limit: int) -> int:
-    """Index of the last mailbox-list ``,`` at or before *limit*, or -1.
-
-    Only a top-level comma separates mailboxes: one inside a
-    quoted-string, a domain-literal or a comment is literal text.
-    Cutting at those leaves a fragment that re-parses into an address
-    nobody sent — ``a@[1,2]`` cut at its comma yields ``a@[1]``.
-    """
+    entries: list[_Entry] = []
+    separators: list[int] = []
+    has_group = False
+    in_group = False
+    # Set for a group whose name is not a phrase: its entries give nothing.
+    group_broken = False
     in_quote = False
     in_literal = False
     comment_depth = 0
-    last = -1
+    angle_start = -1
+    # Whether the open angle-addr starts with a source route; None before
+    # its first character.
+    route: bool | None = None
+    entry = _Entry(0)
+
+    def close(index: int, next_start: int) -> _Entry:
+        entry.end = index
+        entries.append(entry)
+        separators.append(index)
+        following = _Entry(next_start)
+        following.broken = in_group and group_broken
+        return following
+
     index = 0
-    end = min(len(value), limit)
-    while index < end:
+    length = len(value)
+    while index < length:
         char = value[index]
-        if char == "\\" and (in_quote or comment_depth):
-            index += 2  # quoted-pair escapes whatever follows
+        if char == "\\" and (in_quote or in_literal or comment_depth):
+            index += 2  # a quoted-pair escapes whatever follows
             continue
         if in_quote:
             in_quote = char != '"'
@@ -702,10 +619,444 @@ def _last_separator_index(value: str, limit: int) -> int:
             in_literal = True
         elif char == "(":
             comment_depth = 1
+        elif char == "<":
+            if angle_start >= 0:
+                entry.broken = True
+            else:
+                angle_start = index
+                route = None
+        elif char == ">":
+            if angle_start >= 0:
+                entry.angles.append((angle_start, index))
+                angle_start = -1
+            else:
+                entry.broken = True
+        elif angle_start >= 0:
+            # Only a source route puts "," inside an angle-addr. Any other
+            # separator there means the "<" was never closed: the entry is
+            # broken, and the list goes on after the separator.
+            if route is None and not char.isspace():
+                route = char == "@"
+            if char == ";" or (char == "," and not route):
+                angle_start = -1
+                entry.broken = True
+                entry = close(index, index + 1)
         elif char == ",":
-            last = index
+            entry = close(index, index + 1)
+        elif char == ";":
+            entry = close(index, index + 1)
+            in_group = group_broken = entry.broken = False
+        elif char == ":":
+            if in_group:
+                entry.broken = True
+            else:
+                has_group = in_group = True
+                group_broken = (
+                    entry.broken
+                    or bool(entry.angles)
+                    or _display_name(value[entry.start : index]) is None
+                )
+                if group_broken:
+                    # Not a group name: reported as an entry that gave nothing.
+                    entry.broken = True
+                    entry.end = index
+                    entries.append(entry)
+                entry = _Entry(index + 1)
+                entry.broken = group_broken
         index += 1
-    return last
+    if in_quote or in_literal or comment_depth or angle_start >= 0:
+        entry.broken = True
+    entry.end = length
+    entries.append(entry)
+    return entries, separators, has_group
+
+
+def _split_comments(text: str) -> tuple[str, list[tuple[int, int, str]]]:
+    """Return *text* with each top-level comment replaced by a space, and
+    the comments as ``(index of "(", index of ")", content)``.
+
+    *text* comes from an entry that is not broken, so its quoted-strings,
+    domain-literals and comments are closed.
+    """
+    out: list[str] = []
+    comments: list[tuple[int, int, str]] = []
+    in_quote = False
+    in_literal = False
+    depth = 0
+    comment_start = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and (in_quote or in_literal or depth):
+            if not depth:
+                out.append(text[index : index + 2])
+            index += 2
+            continue
+        if depth:
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if not depth:
+                    content = text[comment_start + 1 : index]
+                    comments.append((comment_start, index, content))
+                    out.append(" ")
+        elif char == "(" and not in_quote and not in_literal:
+            depth = 1
+            comment_start = index
+        else:
+            if char == '"' and not in_literal:
+                in_quote = not in_quote
+            elif char == "[" and not in_quote:
+                in_literal = True
+            elif char == "]" and not in_quote:
+                in_literal = False
+            out.append(char)
+        index += 1
+    return "".join(out), comments
+
+
+def _unescape(text: str) -> str:
+    """Decode the quoted-pairs of a quoted-string or comment content."""
+    return re.sub(r"\\(.)", r"\1", text, flags=re.DOTALL)
+
+
+# RFC 5322 §3.2.3 ``atext`` plus ``.`` (``obs-phrase``) and white space.
+_PHRASE_TEXT_RE = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.\-\s\x80-\U0010ffff]")
+
+
+def _display_name(phrase: str) -> str | None:
+    """Return the display name *phrase* holds, or None when it is not a phrase.
+
+    A phrase is words (atoms and quoted-strings) and comments. Anything
+    else, such as the ``@`` of ``victim@bank.com``, means the text before
+    the angle-addr is not a display name. Comments are kept in the name,
+    as most clients show them.
+
+    White space between words becomes one space; inside a quoted-string
+    it is kept, but for the line breaks of a fold (RFC 8621 §4.1.2.3).
+    """
+    out: list[str] = []
+    in_quote = False
+    depth = 0
+    index = 0
+    while index < len(phrase):
+        char = phrase[index]
+        if char == "\\" and (in_quote or depth):
+            out.append(phrase[index + 1 : index + 2])
+            index += 2
+            continue
+        if not in_quote and char.isspace():
+            if out and out[-1] != " ":
+                out.append(" ")
+            index += 1
+            continue
+        if in_quote:
+            if char == '"':
+                in_quote = False
+            elif char not in "\r\n":
+                out.append(char)
+        elif depth:
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            out.append(char)
+        elif char == '"':
+            in_quote = True
+        elif char == "(":
+            depth = 1
+            out.append(char)
+        elif _PHRASE_TEXT_RE.match(char):
+            out.append(char)
+        else:
+            return None
+        index += 1
+    return "".join(out).strip()
+
+
+# RFC 5322 §3.2.2 ``FWS``: other white space (NBSP, U+2028, VT...) is text.
+_FOLDING_WHITE_SPACE = " \t\r\n"
+
+
+def _bare_addr_spec(text: str) -> str:
+    """Return *text* without its comments and folding white space.
+
+    RFC 5322 §3.2.2 and §4.4 allow CFWS around the words of an addr-spec,
+    so white space next to ``.`` or ``@``, or at either end, goes away:
+    ``user (c) @ example.com`` gives ``user@example.com``. White space
+    between two words stays, and :func:`is_valid_addr_spec` refuses it.
+    """
+    bare = _split_comments(text)[0]
+    out: list[str] = []
+    in_quote = False
+    in_literal = False
+    pending_space = False
+    index = 0
+    while index < len(bare):
+        char = bare[index]
+        if char == "\\" and (in_quote or in_literal):
+            out.append(bare[index : index + 2])
+            index += 2
+            continue
+        if in_quote or in_literal:
+            if (in_quote and char == '"') or (in_literal and char == "]"):
+                in_quote = in_literal = False
+        elif char in _FOLDING_WHITE_SPACE:
+            pending_space = True
+            index += 1
+            continue
+        else:
+            if pending_space and out and out[-1][-1] not in ".@" and char not in ".@":
+                out.append(" ")
+            in_quote = char == '"'
+            in_literal = char == "["
+        pending_space = False
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+# RFC 5322 §3.2.3 ``dot-atom-text``, with RFC 6532's UTF-8 but no white
+# space or control character.
+_ATEXT = r"[^\s\x00-\x1f\x7f-\x9f()<>\[\]:;@\\,.\"]+"
+_DOT_ATOM_TEXT_RE = re.compile(rf"{_ATEXT}(?:\.{_ATEXT})*")
+_DOMAIN_LITERAL_RE = re.compile(r"\[[!-Z^-~]*\]")
+
+
+def _has_current_domain(text: str) -> bool:
+    """Whether the domain of *text*, an addr-spec with its comments, is in
+    RFC 5322's current form (§3.4.1) and, when not ASCII, a U-label domain.
+
+    Comments and white space are allowed only around it. Between the dots
+    (``bank .test``, obsolete syntax, §4.4) rspamd keeps them in the
+    domain, so its DMARC check cannot fail where we show ``bank.test``. A
+    byte that is no UTF-8 leaves no domain to check. A domain that IDNA
+    maps to another (``bank\\u200b.test`` to ``bank.test``) shows as one
+    and is checked as the other.
+    """
+    domain = _split_comments(text)[0].rpartition("@")[2]
+    domain = domain.strip(_FOLDING_WHITE_SPACE)
+    try:
+        domain = _octets(domain).decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if _DOMAIN_LITERAL_RE.fullmatch(domain):
+        return True
+    if not _DOT_ATOM_TEXT_RE.fullmatch(domain):
+        return False
+    if domain.isascii():
+        return True
+    a_label = normalize_domain(domain)
+    try:
+        return a_label.isascii() and idna.decode(a_label) == domain.lower()
+    except idna.IDNAError:
+        return False
+
+
+def _has_malformed_address(value: str) -> bool:
+    """Whether a mailbox of the address list *value*, as written, has a
+    domain not in its current form (:func:`_has_current_domain`) or a
+    source route. Entries that give no mailbox are left out."""
+    entries = _scan_address_list(value)[0]
+    for entry in entries:
+        if entry.broken or len(entry.angles) > 1:
+            continue
+        if entry.angles:
+            start, end = entry.angles[0]
+            text = value[start + 1 : end]
+            if _split_comments(text)[0].strip(_FOLDING_WHITE_SPACE).startswith("@"):
+                return True
+        else:
+            text = value[entry.start : entry.end]
+        if "@" in _split_comments(text)[0] and not _has_current_domain(text):
+            return True
+    return False
+
+
+# An unclosed quoted-string runs to the end, a final lone backslash included:
+# without it, each quote would rescan to the end (quadratic).
+_QUOTED_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*(?:"|\\?\Z)', re.DOTALL)
+
+
+def _address_count(value: str) -> int:
+    """How many addresses rspamd 4.3.3 reads in the address list *value*:
+    in each entry, outside quoted-strings and comments, one per ``<…>``
+    pair (``John <j@x.test> <k@y.test>`` is two), else one if it holds an
+    ``@`` or a ``<``, whether they give a mailbox or not (``a@x.test, <>``
+    is two)."""
+    count = 0
+    for entry in _scan_address_list(value)[0]:
+        text = _split_comments(value[entry.start : entry.end])[0]
+        text = _QUOTED_STRING_RE.sub("", text)
+        pairs = len(_ANGLE_PAIR_RE.findall(text))
+        count += max(pairs, int("@" in text or "<" in text))
+    return count
+
+
+_ANGLE_PAIR_RE = re.compile(r"<[^>]*>")
+
+
+def _addr_spec(text: str) -> str | None:
+    """Return the address *text* holds, or None when it is not exactly one
+    addr-spec."""
+    bare = _bare_addr_spec(text)
+    return bare if is_valid_addr_spec(bare) else None
+
+
+# A source route up to its ":", which may sit in a domain-literal hop
+# (``@[IPv6:::1]``).
+_ROUTE_RE = re.compile(r"((?:[^:\[]|\[[^\]]*\])*):")
+
+
+def _angle_addr_spec(inner: str) -> str | None:
+    """Return the address inside ``<…>``, or None.
+
+    An obsolete source route (RFC 5322 §4.4) goes away:
+    ``<@relay.test,@x.test:user@example.com>`` gives ``user@example.com``.
+    Each hop must be ``@`` and a domain: anything else, a quote included,
+    would let the ``:`` that ends the route sit inside a quoted-string.
+    """
+    bare = _split_comments(inner)[0].strip()
+    if bare.startswith("@"):
+        route = _ROUTE_RE.match(bare)
+        if route is None:
+            return None
+        hops = [hop.strip() for hop in route.group(1).split(",")]
+        if not all(hop.startswith("@") and _addr_spec("x" + hop) for hop in hops):
+            return None
+        bare = bare[route.end() :]
+    return _addr_spec(bare)
+
+
+def _entry_mailbox(value: str, entry: _Entry) -> tuple[str, str] | None:
+    """Return ``(name, address)`` for *entry*, or None when it gives none."""
+    if entry.broken or len(entry.angles) > 1:
+        return None
+    if not entry.angles:
+        text = value[entry.start : entry.end]
+        addr = _addr_spec(text)
+        if addr is None:
+            return None
+        # RFC 8621 §4.1.2.3: without a display name, a comment after the
+        # addr-spec is the name.
+        comments = _split_comments(text)[1]
+        in_comment = bytearray(len(text))
+        for start, end, _content in comments:
+            in_comment[start : end + 1] = b"\x01" * (end + 1 - start)
+        last = max(
+            (
+                i
+                for i, char in enumerate(text)
+                if not in_comment[i] and not char.isspace()
+            ),
+            default=-1,
+        )
+        trailing = [content for start, _end, content in comments if start > last]
+        name = _unescape(trailing[0]) if trailing else ""
+    else:
+        start, end = entry.angles[0]
+        if _split_comments(value[end + 1 : entry.end])[0].strip():
+            return None
+        addr = _angle_addr_spec(value[start + 1 : end])
+        if addr is None:
+            return None
+        name = _display_name(value[entry.start : start]) or ""
+    name = _clean_display_name(name)
+    if ascii_lower(name) == ascii_lower(addr):
+        name = ""
+    return name, addr
+
+
+def _octets(value: str) -> bytes:
+    """``value`` as the bytes it was read from."""
+    try:
+        return value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        # A lone surrogate that is no escaped byte, from a caller's string.
+        return value.encode("utf-8", "surrogatepass")
+
+
+def _parse_address_list(
+    value: str, options: ParseOptions
+) -> tuple[list[tuple[str, str]], int, bool, bool]:
+    """Parse an address field.
+
+    Returns the ``(name, address)`` of each mailbox, the number of entries
+    that gave none, whether the value was cut at the
+    ``max_address_list_bytes`` cap, and whether it holds group syntax.
+    """
+    if not value:
+        return [], 0, False, False
+
+    # A value over the cap is cut at its last separator before the cap, so
+    # the result is always a subset of what an uncapped parse returns.
+    # Cutting mid-entry can manufacture an address: in
+    # ``…, ceo@corp.example-junk@attacker.test`` a cut after ``.example``
+    # gives exactly ``ceo@corp.example``, which nobody sent. Same idea as
+    # Postfix's ``header_address_token_limit``.
+    # Measured in octets, as ``max_header_value_bytes`` is: a raw 8-bit byte
+    # (surrogate-escaped) is one.
+    cap = options.max_address_list_bytes
+    encoded = _octets(value)
+    truncated = len(encoded) > cap
+    if truncated:
+        logger.warning("Address-list header exceeds %d bytes; truncating", cap)
+        # A character cut in two lands in the last entry, which is dropped.
+        value = encoded[:cap].decode("utf-8", "surrogateescape")
+
+    # Raw 8-bit (surrogate-escaped) bytes become real characters. RFC 2047
+    # encoded-words are decoded in display names only, once the entry is
+    # split: decoding first would let one smuggle ``@``, ``<`` or ``,`` into
+    # the structure (PortSwigger, "Splitting the Email Atom", 2024).
+    value = _repair_surrogate_escaped(value)
+
+    entries, separators, has_group = _scan_address_list(value)
+    if truncated:
+        last = separators[-1] if separators else -1
+        entries = [entry for entry in entries if entry.end <= last]
+
+    mailboxes: list[tuple[str, str]] = []
+    refused = 0
+    for entry in entries:
+        mailbox = _entry_mailbox(value, entry)
+        if mailbox is not None:
+            mailboxes.append(mailbox)
+        elif entry.broken or _split_comments(value[entry.start : entry.end])[0].strip():
+            refused += 1
+    return mailboxes, refused, truncated, has_group
+
+
+def _parse_address_fields(
+    values: list[str], options: ParseOptions
+) -> tuple[list[tuple[str, str]], int, bool]:
+    """``_parse_address_list`` over the values of the fields of one name,
+    such as two To fields, without the group flag.
+
+    RFC 5322 §4.5.3 reads repeated destination fields as their address
+    lists joined with a comma. Each value is parsed on its own, which gives
+    the same mailboxes for address lists, so that a broken one does not run
+    into the next: ``a@x.test (`` then ``b@y.test)`` give no address, not
+    ``a@x.test`` named ``,b@y.test``. Together the values are held to
+    ``max_address_list_bytes``.
+    """
+    mailboxes: list[tuple[str, str]] = []
+    refused = 0
+    truncated = False
+    budget = options.max_address_list_bytes
+    for value in values:
+        if budget <= 0:
+            # Nothing more fits: not parsed, nor logged again per field.
+            truncated = truncated or bool(value)
+            continue
+        found, bad, cut, _group = _parse_address_list(
+            value, replace(options, max_address_list_bytes=max(budget, 0))
+        )
+        mailboxes += found
+        refused += bad
+        truncated = truncated or cut
+        budget -= len(_octets(value))
+    return mailboxes, refused, truncated
 
 
 def parse_addresses(
@@ -713,105 +1064,48 @@ def parse_addresses(
     *,
     options: ParseOptions = DEFAULT_PARSE_OPTIONS,
 ) -> list[tuple[str, str]]:
+    """Parse an address list such as the value of a ``To:`` header.
+
+    Returns the ``(display_name, address)`` of each entry that is one
+    mailbox, in order. An entry that is not one mailbox is left out, so
+    the result can be shorter than the list: see the module notes above
+    ``_scan_address_list`` for what an entry must look like. The
+    addresses of a group are returned, the group name is not.
+
+    Pass the raw header value, not one run through
+    :func:`decode_rfc2047_header`: display names are decoded once the
+    value is split, so an encoded-word cannot add ``@``, ``<`` or ``,``
+    to the structure.
+
+    A value over ``options.max_address_list_bytes`` is cut back to its
+    last separator before the cap; ``parse_email`` reports that with
+    ``AddressListTruncatedDefect``.
     """
-    Parse multiple email addresses from a comma-separated string.
+    return _parse_address_list(addresses_str, options)[0]
 
-    Handles RFC 5322 group syntax (e.g., "Group: addr1, addr2;") by
-    extracting the addresses within groups.
 
-    Strict on each entry: tuples whose addr-spec fails the shape check
-    (no ``@``, encoded-word residue, embedded CR/LF, etc.) are
-    silently dropped — callers comparing the returned length to the
-    input's comma count will see a mismatch. There is no ``lenient=``
-    knob on this entry point: a multi-address header always wants
-    address-tuple recovery, never "the whole header was garbage so
-    return it as a single fake address."
+def parse_address(
+    address_str: str, *, options: ParseOptions = DEFAULT_PARSE_OPTIONS
+) -> tuple[str, str]:
+    """Parse a value that must be exactly one mailbox.
 
-    A value over ``max_address_list_bytes`` is cut back to a mailbox
-    separator, so entries past the cut are missing from the result. Use
-    :func:`_parse_addresses_ex` when you need to know that happened;
-    ``parse_email`` does, and reports ``AddressListTruncatedDefect``.
+    Returns ``(display_name, address)``, or ``("", "")`` when the value is
+    anything else: empty, more than one entry, group syntax, or an entry
+    :func:`parse_addresses` leaves out. ``options`` gives
+    ``max_address_list_bytes``.
 
-    Args:
-        addresses_str: Comma-separated string of email addresses.
-        options: Per-call resource caps. See :class:`ParseOptions`. Pass
-            a custom instance to widen / tighten the address-list byte
-            cap independently of any other parse call in the process.
-
-    Returns:
-        List of tuples, each containing (display_name, email_address).
-        Entries that fail the addr-spec shape check are omitted.
+    Examples:
+        >>> parse_address('user@example.com')
+        ('', 'user@example.com')
+        >>> parse_address('User <user@example.com>')
+        ('User', 'user@example.com')
+        >>> parse_address('no-at-sign')
+        ('', '')
     """
-    return _parse_addresses_ex(addresses_str, options)[0]
-
-
-def _parse_addresses_ex(
-    addresses_str: str, options: ParseOptions
-) -> tuple[list[tuple[str, str]], bool]:
-    """:func:`parse_addresses`, also reporting whether the input was cut.
-
-    Truncation is a property of the parse, so it is decided here rather
-    than re-derived by the caller — two copies of the cut condition would
-    drift the moment one changed.
-    """
-    if not addresses_str:
-        return [], False
-
-    # Defensive byte cap. ``getaddresses`` is O(n) but a 50 MB
-    # ``To:`` would allocate millions of tuples (see Dovecot
-    # CVE-2024-23184 — same anti-pattern in C). The default 100 KB cap
-    # holds ~5_000 typical addresses; well above any legitimate
-    # mailing-list expansion that lands in a single header.
-    # Cut back to the last mailbox separator so the result is always a
-    # subset of what an uncapped parse returns. Slicing at the byte bound
-    # instead lands mid-token and can *manufacture* an address: pad a
-    # header so the cut falls after ``, ceo@corp.example`` in
-    # ``…, ceo@corp.example-junk@attacker.test`` and the list parses to
-    # exactly ``ceo@corp.example``, which nobody sent. Same shape as
-    # Postfix's ``header_address_token_limit``, which discards excess
-    # *tokens* rather than bytes.
-    cap = options.max_address_list_bytes
-    truncated = len(addresses_str) > cap
-    if truncated:
-        logger.warning("Address-list header exceeds %d bytes; truncating", cap)
-        separator = _last_separator_index(addresses_str, cap)
-        addresses_str = addresses_str[:separator] if separator >= 0 else ""
-
-    # Repair raw 8-bit (surrogate-escaped) bytes. See
-    # ``parse_address`` for why we deliberately stop short of
-    # full RFC 2047 decoding here.
-    addresses_str = _repair_surrogate_escaped(addresses_str)
-
-    # Handle RFC 5322 group syntax (e.g., "undisclosed-recipients:;" or "Group: a@b.com;")
-    # Extract addresses from within groups to avoid parser warnings.
-    if _contains_group_syntax(addresses_str):
-        addresses_str = _remove_group_syntax(addresses_str)
-        if not addresses_str:
-            return [], truncated  # Empty group like "undisclosed-recipients:;"
-
-    try:
-        parsed = getaddresses([addresses_str], strict=False)
-    except RecursionError:
-        # Defense vs CVE-2002-1337 Sendmail-crackaddr-shape inputs:
-        # stdlib's ``_parseaddr.getcomment`` recurses without bound
-        # on nested ``(...)`` comments and can blow Python's recursion
-        # limit. Degrade to empty rather than letting the error
-        # propagate.
-        logger.warning("RecursionError in getaddresses; returning empty list")
-        return [], truncated
-
-    result: list[tuple[str, str]] = []
-    for raw_name, raw_addr in parsed:
-        # ``_is_plausible_addr`` covers the @-check and additionally
-        # rejects encoded-word residue / FWS-tainted addresses (see
-        # the docstring there for the threat model).
-        if not _is_plausible_addr(raw_addr):
-            continue
-        name, addr = _clean_address_pair(raw_name, raw_addr)
-        if _comment_ate_the_angle_addr(addresses_str, name):
-            continue
-        result.append((name, addr))
-    return result, truncated
+    mailboxes, refused, truncated, has_group = _parse_address_list(address_str, options)
+    if len(mailboxes) != 1 or refused or truncated or has_group:
+        return "", ""
+    return mailboxes[0]
 
 
 def parse_date(date_str: str) -> datetime | None:
@@ -830,20 +1124,13 @@ def parse_date(date_str: str) -> datetime | None:
     try:
         # Use email.utils which handles RFC 5322 date formats
         return parsedate_to_datetime(date_str)
-    except (TypeError, ValueError, OverflowError) as e:
-        # ``OverflowError`` for a numeric zone or year too large for the C
-        # int behind ``timedelta``/``datetime``. CPython 3.14.7 turned that
-        # into a ``ValueError`` (gh-153406), but the floor is 3.14.6 and a
-        # ``Date:`` header is sender-controlled, so it stays caught here.
-        logger.warning("Could not parse date string '%s': %s", date_str, e)
+    except (TypeError, ValueError) as e:
+        # Cut: the value is the sender's, up to max_header_value_bytes, and
+        # the error repeats it.
+        logger.warning(
+            "Could not parse date string %r: %s", date_str[:100], type(e).__name__
+        )
         return None
-
-
-# Transfer encodings RFC 2045 §6.1 defines. Anything else on the wire is
-# a value some parser in the chain will interpret and another won't.
-_KNOWN_TRANSFER_ENCODINGS = frozenset(
-    {"7bit", "8bit", "binary", "base64", "quoted-printable"}
-)
 
 
 # RFC 5322 §3.6: each of these may appear at most once. Real senders
@@ -862,48 +1149,20 @@ _RFC5322_SINGLETON_HEADERS = frozenset(
         "subject",
     }
 )
+# RFC 5322 §4.5.3: repeated destination fields are read as one list.
+_MERGED_ADDRESS_FIELDS = frozenset({"to", "cc", "bcc"})
+# Repeated, they give ``DuplicateScalarHeaderDefect``: readers may each show
+# another. Reply-To fields are shown only when they agree
+# (``ConflictingReplyToDefect``).
+_SHOWN_ONCE_HEADERS = _RFC5322_SINGLETON_HEADERS - _MERGED_ADDRESS_FIELDS - {"reply-to"}
 
 
-def _flatten_param(value: Any) -> str | None:
-    """Reduce a ``get_param`` result to a plain string.
-
-    RFC 2231-encoded parameters come back as a ``(charset, lang, value)``
-    tuple; everything else is already a string.
-    """
-    if value is None:
-        return None
+def _flatten_param(value: Any) -> str:
+    """A ``get_params`` value as a string: of an RFC 2231 one, a
+    ``(charset, language, value)`` tuple, the value, charset not applied."""
     if isinstance(value, tuple):
-        # ``(charset, lang, value)`` — the value is percent-decoded bytes
-        # carried in a latin-1 str, so it needs the charset applied. Doing
-        # ``value[2]`` alone turns "documenté.pdf" into "documentÃ©.pdf".
-        try:
-            value = collapse_rfc2231_value(value)
-        except Exception:  # pylint: disable=broad-exception-caught
-            value = value[-1]
-    text = str(value).strip()
-    return text or None
-
-
-def _preferred_filename(part: Message) -> str | None:
-    """Return the filename a spec-following recipient would use.
-
-    RFC 6266 §4.3: when a ``Content-Disposition`` carries both
-    ``filename`` and the RFC 2231 extended ``filename*``, recipients
-    SHOULD pick ``filename*`` and ignore ``filename``. The stdlib's
-    ``get_filename`` returns whichever the parameter dict happened to
-    keep — in practice the plain one — so a sender can show
-    ``safe.txt`` to us and ``evil.exe`` to every client that follows the
-    RFC. Prefer the extended form, then fall back to the stdlib
-    (which also covers the ``Content-Type: name=`` case).
-    """
-    try:
-        params = part.get_params(header="content-disposition") or []
-    except Exception:  # pylint: disable=broad-exception-caught
-        return part.get_filename()
-    for key, value in params:
-        if key == "filename" and isinstance(value, tuple):
-            return _flatten_param(value)
-    return part.get_filename()
+        value = value[-1]
+    return str(value).strip()
 
 
 # Headers whose value steers how the body is carved up or named. A
@@ -995,67 +1254,110 @@ def _collect_message_ambiguity_defects(message: Message, defects: list[str]) -> 
     # "Weak Links in Authentication Chains", USENIX 2020).
     if counts.get("from", 0) > 1:
         defects.append("DuplicateFromDefect")
-    if any(counts.get(h, 0) > 1 for h in _RFC5322_SINGLETON_HEADERS):
+    authors = _field_values(cast(_Part, message), "from")
+    if any(_has_malformed_address(value) for value in authors):
+        defects.append("MalformedFromAddressDefect")
+    # rspamd checks no DMARC on a From with more than one address (RFC 9989
+    # §5.3.1), which the reader is shown as one sender among others (§11.5).
+    if any(_address_count(value) > 1 for value in authors):
+        defects.append("MultipleFromAddressesDefect")
+    if any(counts.get(h, 0) > 1 for h in _SHOWN_ONCE_HEADERS):
         defects.append("DuplicateScalarHeaderDefect")
 
     # MIME syntax with no MIME-Version to license it. We parse it; a
     # strict receiver treats the body as flat text and never sees the
     # parts — including their attachments.
-    if not counts.get("mime-version"):
-        try:
-            is_mime = message.get_content_maintype() == "multipart" or bool(
-                message.get("content-transfer-encoding")
-            )
-        except Exception:  # pylint: disable=broad-exception-caught
-            return
-        if is_mime:
-            defects.append("MissingMimeVersionDefect")
+    if not counts.get("mime-version") and (
+        message.is_multipart() or message.get("content-transfer-encoding")
+    ):
+        defects.append("MissingMimeVersionDefect")
 
 
-def _collect_ambiguity_defects(part: Message, defects: list[str]) -> None:
+def _media_key(media: multipart.MediaType | None) -> tuple[Any, ...] | None:
+    """A ``Content-Type`` as compared with another: its type, subtype and
+    parameter values, quoted or not, the parameters of different names in
+    any order. Readers take the first or the last of a repeated one, so its
+    values keep their order. A charset is compared without case (RFC 2046
+    §4.1.2)."""
+    if media is None:
+        return None
+    params = sorted(
+        (
+            (param.name, param.value.lower())
+            if param.name == "charset"
+            else (param.name, param.value)
+            for param in media.params
+        ),
+        key=lambda param: param[0],
+    )
+    return (media.type, media.subtype, tuple(params))
+
+
+def _collect_ambiguity_defects(
+    part: Message, defects: list[str], options: ParseOptions
+) -> None:
     """Record MIME constructs that different parsers resolve differently.
 
-    None of these stop us producing output — we resolve each the way the
-    stdlib does — but each is a point where a spam filter, a virus
-    scanner and a mail client can legitimately disagree about what the
-    message *contains*. Research on MIME parser differentials ("Email
-    Smuggling with Differential Fuzzing of MIME Parsers", Andarzian,
-    Meyers & Poll, 2025) demonstrates payloads smuggled past filters on
-    exactly these constructs, so a consumer running a scanning or
-    quarantine policy needs to see them rather than receive a confident
-    parse of one of the possible readings.
+    None of these stop us producing output: where readers differ, we show
+    less (a part unnamed or not shown, a body undecoded). But each is a
+    point where a spam filter, a virus scanner and a mail client can
+    disagree about what the message contains ("Email Smuggling with Differential Fuzzing of MIME Parsers",
+    Andarzian, Meyers & Poll, 2025), so a consumer running a scanning or
+    quarantine policy needs to see them.
 
     They are surfaced as ``_ext.defects`` entries alongside the stdlib
-    ones — a signal, not a verdict.
+    ones: a signal, not a verdict.
     """
-    try:
-        content_types = part.get_all("content-type") or []
-        encodings = part.get_all("content-transfer-encoding") or []
-    except Exception:  # pylint: disable=broad-exception-caught
-        # A sufficiently damaged header block can trip the stdlib's own
-        # accessors; the absence of a defect flag must never be the thing
-        # that aborts a parse.
-        return
+    # As written, as ``_fill`` reads them: ``get_all`` gives a ``Header``, not
+    # a string, for a value holding a byte past ASCII.
+    content_types = _field_values(cast(_Part, part), "content-type")
+    encodings = _field_values(cast(_Part, part), "content-transfer-encoding")
 
-    # Duplicate structural headers: we take the first, and so does the
-    # stdlib. Clients have been observed honouring the *second*, which
-    # changes the media type — and with it whether the body is one blob
-    # of text or a multipart tree whose attachments we never extract.
+    # Duplicate structural headers: readers take the first or the last, which
+    # changes the media type, and with it whether the body is one blob of
+    # text or a multipart tree. We read them only when they are the same
+    # (``_content_type``, ``multipart.transfer_encoding``).
     if len(content_types) > 1:
         defects.append("DuplicateContentTypeDefect")
+        keys = {_media_key(multipart.media_type(_unfold(v))) for v in content_types}
+        if len(keys) > 1:
+            defects.append("ConflictingContentTypeDefect")
     if len(encodings) > 1:
         defects.append("DuplicateTransferEncodingDefect")
+        if len({_unfold(v).strip(" \t").lower() for v in encodings}) > 1:
+            defects.append("ConflictingTransferEncodingDefect")
 
-    # An encoding token outside RFC 2045 §6.1. We leave the body
-    # undecoded; lenient clients guess (base64 for "bas64", or
-    # quoted-printable whenever the data contains "="), which reveals
-    # content a scanner reading our output never sees. This also catches
-    # the mangled-header case ``Content-Transfer-Encoding:: base64``,
-    # where the value arrives as ``": base64"``.
-    if encodings:
-        token = str(encodings[0]).strip().lower()
-        if token and token not in _KNOWN_TRANSFER_ENCODINGS:
-            defects.append("UnrecognizedTransferEncodingDefect")
+    # An encoding not named as RFC 2045 §6.1 names it
+    # (``multipart.transfer_encoding``). The body is not shown: rspamd
+    # decodes "base64;" or "x-uuencode".
+    transfer_encoding = cast(_Part, part).transfer_encoding
+    if encodings and transfer_encoding is None:
+        defects.append("UnrecognizedTransferEncodingDefect")
+    if part.is_multipart():
+        # RFC 2045 §6.4. rspamd passes base64 on to the parts without one
+        # (``_fill``).
+        if transfer_encoding not in (None, *multipart.IDENTITY_ENCODINGS):
+            defects.append("InvalidMultipartContentTransferEncodingDefect")
+    else:
+        # RFC 2046 §5.2.1. Readers decode it all the same.
+        if _part_type(part) == "message/rfc822" and transfer_encoding in (
+            "base64",
+            "quoted-printable",
+        ):
+            defects.append("EncodedMessageDefect")
+        # Damaged encoded data, which decoders read differently (RFC 2045
+        # §6.7, §6.8): it is not shown (``_decoded_part_body``).
+        raw_body = cast(_Part, part).raw_body
+        if (
+            transfer_encoding == "quoted-printable"
+            and multipart.decode_quoted_printable(raw_body) is None
+        ):
+            defects.append("InvalidQuotedPrintableDefect")
+        if transfer_encoding == "base64" and multipart.decode_base64(raw_body) is None:
+            defects.append("InvalidBase64Defect")
+        # Shown up to the first "=": a stock rspamd reads on.
+        elif transfer_encoding == "base64" and multipart.base64_after_padding(raw_body):
+            defects.append("Base64DataAfterPaddingDefect")
 
     # RFC 2046 §5.1 says the preamble and epilogue are to be ignored, and
     # we ignore both. Mail clients have been observed rendering preamble
@@ -1080,25 +1382,18 @@ def _collect_ambiguity_defects(part: Message, defects: list[str]) -> None:
         # other sources, and abandoning them would mean the most damaged
         # messages — the ones most worth flagging — get the fewest markers.
         ct_params, cd_params = [], []
-    if sum(1 for k, _ in ct_params if k == "boundary") > 1:
-        defects.append("DuplicateBoundaryParameterDefect")
-
-    # A multipart whose boundary is absent or empty has no agreed way to
-    # split: some parsers give up and treat the body as one flat part,
-    # others resynchronise on the next ``--`` line they find.
-    try:
-        is_multipart = part.get_content_maintype() == "multipart"
-    except Exception:  # pylint: disable=broad-exception-caught
-        is_multipart = False
-    if is_multipart:
-        try:
-            boundary = _flatten_param(part.get_param("boundary"))
-        except Exception:  # pylint: disable=broad-exception-caught
-            # Unreadable is not better than absent: either way there is no
-            # boundary anyone can agree on.
-            boundary = None
-        if not boundary:
-            defects.append("EmptyBoundaryDefect")
+    # Ours and the stdlib's: ``boundary=a boundary=b`` is no Content-Type to
+    # us, one boundary (``a boundary=b``) to the stdlib.
+    media = cast(_Part, part).media
+    for boundaries in (
+        [_flatten_param(v) for k, v in ct_params if k == "boundary"],
+        multipart.boundary_values(media) if media is not None else [],
+    ):
+        if len(boundaries) > 1:
+            defects.append("DuplicateBoundaryParameterDefect")
+            if len(set(boundaries)) > 1:
+                defects.append("ConflictingBoundaryParameterDefect")
+            break
 
     # RFC 2047 encoded-words are not permitted in MIME parameters — RFC
     # 2231 is the mechanism for non-ASCII there. Senders use them anyway,
@@ -1106,7 +1401,7 @@ def _collect_ambiguity_defects(part: Message, defects: list[str]) -> None:
     # decode, so an attachment can carry one name past a scanner that
     # doesn't and a different one to the user.
     for _key, value in list(ct_params) + list(cd_params):
-        flat = _flatten_param(value) or ""
+        flat = _flatten_param(value)
         if "=?" in flat and "?=" in flat:
             defects.append("EncodedWordInParameterDefect")
             break
@@ -1120,6 +1415,9 @@ def _collect_ambiguity_defects(part: Message, defects: list[str]) -> None:
         if any(ord(c) < 0x20 and c not in "\t\r\n" or c == "\x7f" for c in raw_value):
             defects.append("ControlCharInHeaderDefect")
             break
+    # NUL alone too: C parsers end the value there.
+    if any("\x00" in value for _name, value in _iter_mime_header_values(part)):
+        defects.append("NulInHeaderDefect")
 
     # A fold inside a quoted parameter value. Legal, and read three
     # different ways — see ``_has_fold_inside_quotes``.
@@ -1129,27 +1427,127 @@ def _collect_ambiguity_defects(part: Message, defects: list[str]) -> None:
             break
 
     # A part we hand over without looking inside.
-    try:
-        opaque = _OPAQUE_MESSAGE_DEFECTS.get(part.get_content_type())
-    except Exception:  # pylint: disable=broad-exception-caught
-        opaque = None
+    opaque = _OPAQUE_MESSAGE_DEFECTS.get(_part_type(part))
     if opaque:
         defects.append(opaque)
 
     # The part names itself twice and differently. A recipient picking
     # ``Content-Type: name=`` — or honouring RFC 6266 §4.3's preference
     # for ``filename*`` — saves the file under a name the other never
-    # saw, which is the whole point of a double extension.
-    names = {
-        flat
-        for flat in (_flatten_param(v) for k, v in cd_params if k == "filename")
-        if flat
-    }
-    ct_name = _flatten_param(dict(ct_params).get("name"))
-    if ct_name:
-        names.add(ct_name)
-    if len(names) > 1:
+    # saw, which is the whole point of a double extension. Every name is
+    # compared decoded: Thunderbird sends ``name="=?UTF-8?…?="`` with the
+    # same name in ``filename*``. RFC 6266 §4.3 has an ASCII ``filename``
+    # stand in for ``filename*`` with the same extension; with another one,
+    # a mail client may save the file under an extension rspamd did not
+    # check. We serve it unnamed, or under the ``filename`` rspamd checked
+    # rather than the Content-Type ``name`` (``dispositions.read``).
+    names, extensions = _names_and_extensions(part)
+    if len(names) > 1 or len(extensions) > 1:
         defects.append("ConflictingAttachmentNameDefect")
+    if len(extensions) > 1:
+        defects.append("ConflictingAttachmentExtensionDefect")
+
+
+def _part_defects(part: Message, options: ParseOptions) -> list[str]:
+    """The defects of ``part`` itself, not of the parts in it: those of its
+    structure, then the ambiguities found in it."""
+    leaf = cast(_Part, part)
+    if leaf.own_defects is None:
+        leaf.own_defects = list(leaf.structure_defects)
+        _collect_ambiguity_defects(part, leaf.own_defects, options)
+    return leaf.own_defects
+
+
+def _names_and_extensions(part: Message) -> tuple[set[str], set[str]]:
+    """Every name some reader may pick for ``part``, and their extensions
+    once sanitized (``""`` for a name without one)."""
+    names = dispositions.names(
+        _disposition_fields(cast(_Part, part)), _type_fields(cast(_Part, part))
+    )
+    extensions = {
+        os.path.splitext(sanitize_filename(name) or "")[1].lower() for name in names
+    }
+    return names, extensions
+
+
+def _part_type(part: Message) -> str:
+    """The ``type/subtype`` of a part, lowercased: its default type without
+    a ``Content-Type`` (RFC 2045 §5.2, RFC 2046 §5.1.5), and
+    ``application/octet-stream`` when it does not read (``_content_type``).
+    """
+    media = cast(_Part, part).media
+    if media is None:
+        return part.get_default_type()
+    return f"{media.type}/{media.subtype}"
+
+
+# lua_magic's text_part_heuristic (heuristics.lua): the weight of each HTML
+# pattern, counted once per occurrence in the first 4096 bytes of a part.
+# From 40, rspamd parses text/plain as HTML.
+_HTML_PATTERNS = [
+    (re.compile(rb"(?i)<html[\s>]"), 32),
+    (re.compile(rb"(?i)<script\b"), 20),
+    (re.compile(rb'<script\s+type="text/javascript">'), 31),
+    (re.compile(rb"(?i)<!DOCTYPE HTML\b"), 33),
+    (re.compile(rb"(?i)<body\b"), 20),
+    (re.compile(rb"(?i)<table\b"), 20),
+    (re.compile(rb"(?i)<a\s"), 10),
+    (re.compile(rb"(?i)<p\b"), 10),
+    (re.compile(rb"(?i)<div\b"), 10),
+    (re.compile(rb"(?i)<span\b"), 10),
+]
+_HTML_SPAN = 4096
+_HTML_WEIGHT = 40
+
+
+def _scanned_as_other_type(
+    part: _Part, part_type: str, body: bytes | None
+) -> str | None:
+    """The defect of a leaf rspamd 4.3.3 scans as another type than the one
+    shown (lua_magic's ``detect_mime_part``), or None:
+
+    - a part named ``*.eml`` (other than message/rfc822) is parsed as a
+      message: an HTML one is then read as text without its links;
+    - text/plain named ``*.htm(l)``, or starting with enough HTML markup, is
+      parsed as HTML: the text of its comments and attributes is not
+      scanned;
+    - text/plain or text/html with more than one control byte in 32 is
+      binary data: rspamd reads no text in a part without Content-Type
+      when its first 4 KB are, nor in a text part over its first 64 KB
+      when lua_magic finds a file format in it.
+
+    It checks more than rspamd does (every name a reader may pick, no
+    "looks like text" test first, binary whatever the format), which only
+    makes more parts files."""
+    if part_type in {"message/rfc822", "message/global"}:
+        return None
+    extensions = {
+        dispositions.checked_extension(name)
+        for name in dispositions.names(_disposition_fields(part), _type_fields(part))
+    }
+    if b"eml" in extensions:
+        return "PartNamedAsMessageDefect"
+    if part_type in {"text/plain", "text/html"} and (
+        _is_binary((body or b"")[:4096]) or _is_binary((body or b"")[:65536])
+    ):
+        return "BinaryTextDefect"
+    if part_type != "text/plain":
+        return None
+    if extensions & {b"htm", b"html"}:
+        return "PlainTextReadAsHtmlDefect"
+    start = (body or b"")[:_HTML_SPAN]
+    weight = sum(w * len(p.findall(start)) for p, w in _HTML_PATTERNS)
+    return "PlainTextReadAsHtmlDefect" if weight >= _HTML_WEIGHT else None
+
+
+# rspamd_mime_part_data_is_binary: the controls other than tab, the line
+# breaks, and ESC, SO and SI, which ISO-2022 charsets use.
+_BINARY_BYTES = bytes([*range(0x09), *range(0x10, 0x1B), *range(0x1C, 0x20), 0x7F])
+
+
+def _is_binary(data: bytes) -> bool:
+    """rspamd's test: more than one byte in 32 is such a control."""
+    return (len(data) - len(data.translate(None, _BINARY_BYTES))) * 32 > len(data)
 
 
 def _is_inline_media_type(content_type: str) -> bool:
@@ -1169,105 +1567,42 @@ def _is_inline_media_type(content_type: str) -> bool:
     )
 
 
-def _decoded_part_body(part: Message) -> Any | None:
-    """Return the decoded body bytes of ``part`` (or ``None`` if unreadable).
-
-    Real-world inbound carries Content-Transfer-Encoding headers that lie
-    about the payload (quoted-printable bodies with raw 8-bit, base64 with
-    stray whitespace, etc.). Stdlib's ``get_payload(decode=True)`` raises
-    on some of those — we recover the raw payload bytes instead of giving
-    up on the whole message.
+def _decoded_part_body(part: Message) -> bytes | None:
+    """The body of the leaf part ``part``, decoded, or None when the spam
+    filter may have read it otherwise: ``_Part.undecodable``, or damaged
+    encoded data, which rspamd decodes anyway (``inv=\\rJUNK\\noice`` is
+    ``invJUNK\\noice`` to it, ``invoice`` to the stdlib, and its raw form
+    shows words it does not see).
     """
-    try:
-        body = part.get_payload(decode=True)
-    except (ValueError, AssertionError, TypeError):
-        body = None
-    if body is not None:
-        return body
-
-    # Fall back to whatever the parser actually retained.
-    try:
-        raw = part.get_payload()
-    except (ValueError, TypeError):
+    leaf = cast(_Part, part)
+    if leaf.undecodable:
         return None
-    if isinstance(raw, list):
-        # ``message/*`` parts wrap one or more sub-Messages under
-        # compat32 — we treat them as opaque attachments and serialize
-        # the wrapped content back to bytes for storage.
-        # ``message/rfc822`` typically has a single child; but
-        # ``message/delivery-status`` (RFC 3464) carries multiple
-        # per-recipient status blocks as stacked sub-Messages, so we
-        # must concatenate them all to avoid silently dropping later
-        # recipients' status. Real multipart containers also surface as
-        # lists here but callers gate on maintype before touching the
-        # body.
-        if raw and part.get_content_maintype() == "message":
-            try:
-                chunks = [sub.as_bytes() for sub in raw if isinstance(sub, Message)]
-                return b"\r\n".join(chunks) if chunks else None
-            except (
-                TypeError,
-                ValueError,
-                AttributeError,
-                MessageError,
-                RecursionError,
-            ):
-                # ``MessageError`` covers ``HeaderWriteError`` raised
-                # by ``BytesGenerator.verify_generated_headers`` when
-                # the wrapped sub-message contains a header value with
-                # an unfolded newline. ``RecursionError`` covers
-                # deeply-nested forward-of-forward chains that blow
-                # CPython's recursion limit during MIME re-emission.
-                return None
-        return None
-    if isinstance(raw, str):
-        # Under compat32, ``BytesFeedParser`` stores raw 8-bit body
-        # bytes as surrogate-escaped code points (U+DC80..U+DCFF). UTF-8
-        # encoding with the ``surrogateescape`` error handler recovers
-        # the original bytes losslessly — clean unicode text also
-        # round-trips correctly through it.
-        try:
-            return raw.encode("utf-8", errors="surrogateescape")
-        except (UnicodeEncodeError, AttributeError):
-            return raw.encode("utf-8", errors="replace")
-    return raw
+    if leaf.transfer_encoding == "base64":
+        return multipart.decode_base64(leaf.raw_body)
+    if leaf.transfer_encoding == "quoted-printable":
+        return multipart.decode_quoted_printable(leaf.raw_body)
+    return leaf.raw_body
 
 
-def _get_part_info(part: Message) -> dict[str, Any]:
+def _get_part_info(part: Message, options: ParseOptions) -> dict[str, Any]:
     """
     Extract relevant information from a MIME part for classification.
 
     Args:
         part: A stdlib ``email.message.Message`` part
+        options: The parse options
 
     Returns:
         Dictionary with type, disposition, name, body, content_id, part_id
     """
-    part_type = part.get_content_type() or "text/plain"
+    part_type = _part_type(part)
+    media = cast(_Part, part).media
 
-    # ``get_content_disposition`` returns the lowercased main token
-    # ("attachment" / "inline" / None) per RFC 6266 — exactly what the
-    # classifier downstream wants.
-    disposition = part.get_content_disposition()
-
-    # Filename: stdlib's ``get_filename`` handles RFC 2231 continuation
-    # and RFC 2047 encoded-word filenames. Anything left over still goes
-    # through ``decode_rfc2047_header`` for the encoded-word case
-    # where the value sits on a Content-Type ``name=`` parameter.
-    filename: str | None = None
-    raw_filename = _preferred_filename(part)
-    if raw_filename:
-        filename = decode_rfc2047_header(str(raw_filename).strip())
-
-    if not filename:
-        # Some senders put the filename on Content-Type ``name=`` only.
-        name_param = part.get_param("name")
-        if name_param:
-            # ``get_param`` can return a (charset, lang, value) tuple
-            # when the param is RFC 2231-encoded; unwrap.
-            if isinstance(name_param, tuple):
-                name_param = name_param[2]
-            filename = decode_rfc2047_header(str(name_param).strip())
+    # Named as rspamd names it (``dispositions.read``), so the extension
+    # served is the one it checked.
+    read = _disposition(cast(_Part, part))
+    filename = dispositions.served_name(read.filename) if read.filename else None
+    disposition = read.type
 
     # Content-ID per RFC 8621 §4.1.4: "CFWS and surrounding angle
     # brackets are removed". ``.strip("<>")`` alone would (a) strip
@@ -1282,22 +1617,20 @@ def _get_part_info(part: Message) -> dict[str, Any]:
             cleaned = cleaned[1:-1].strip()
         content_id = cleaned or None
 
-    # Body bytes (or None for real multipart containers / unrecoverable).
-    # ``is_multipart()`` returns True for message/* too, but we want the
-    # body for those (so they can be surfaced as attachments).
-    is_container = part.get_content_maintype() == "multipart"
-    body = None if is_container else _decoded_part_body(part)
+    # Body bytes, None for a multipart part. One not read as the spam filter
+    # read it is withheld: no text, an empty attachment.
+    body = None if part.is_multipart() else _decoded_part_body(part)
+    withheld = body is None and not part.is_multipart()
+    scanned_as = (
+        None
+        if part.is_multipart()
+        else _scanned_as_other_type(cast(_Part, part), part_type, body)
+    )
+    defects = _part_defects(part, options) + ([scanned_as] if scanned_as else [])
 
-    # Declared charset for text/* parts. Guarded — ``get_content_charset``
-    # parses RFC 2231 params and can raise on malformed input under
-    # compat32. None means "no charset declared" (RFC 2045 §5.2 defaults
-    # to us-ascii, but we treat None as "fall back to UTF-8 with replace"
-    # which round-trips ASCII cleanly and is a safer default for the
-    # garden-variety untagged-UTF-8 senders we see in practice).
-    try:
-        charset = part.get_content_charset()
-    except (LookupError, ValueError, UnicodeDecodeError, AttributeError):
-        charset = None
+    # The label the text is read with, None when there is no reading it.
+    charset_label = multipart.charset_param(media) if media else ""
+    charset = charset_label.lower() if charset_label else None
 
     # Per-part Content-Language (RFC 3282) — comma-separated tag list.
     # Per RFC 8621 §4.1.4 the JMAP shape is ``String[] | null``.
@@ -1318,30 +1651,30 @@ def _get_part_info(part: Message) -> dict[str, Any]:
     # Raw form values (NOT RFC 2047-decoded), mirroring the top-level
     # ``headers`` projection in §4.1.2.
     part_headers: list[dict[str, str]] = []
-    try:
-        for k, v in part.raw_items():
-            # Mirror the top-level headers pipeline: repair stdlib's
-            # surrogate-escape mangling of 8-bit bytes, then strip NULs
-            # (PostgreSQL TEXT can't carry \x00; downstream stores fail
-            # asymmetrically if part headers do and message headers
-            # don't).
-            part_headers.append(
-                {
-                    "name": k,
-                    "value": _strip_nul_bytes(_repair_surrogate_escaped(str(v))),
-                }
-            )
-    except AttributeError:
-        # Defensive: synthesized parts may not expose raw_items().
-        for k, v in part.items():
-            part_headers.append({"name": k, "value": _strip_nul_bytes(str(v))})
+    for k, v in part.raw_items():
+        # Mirror the top-level headers pipeline: repair stdlib's
+        # surrogate-escape mangling of 8-bit bytes, then strip NULs
+        # (PostgreSQL TEXT can't carry \x00; downstream stores fail
+        # asymmetrically if part headers do and message headers
+        # don't).
+        part_headers.append(
+            {
+                "name": k,
+                "value": _strip_nul_bytes(_repair_surrogate_escaped(str(v))),
+            }
+        )
 
     return {
         "type": part_type,
         "disposition": disposition,
         "name": filename,
-        "body": body,
+        "named": read.named,
+        "body": b"" if withheld else body,
+        "withheld": withheld,
+        "scanned_as": scanned_as,
+        "defects": defects,
         "charset": charset,
+        "charset_label": charset_label,
         "content_id": content_id,
         "language": language,
         "location": location,
@@ -1350,12 +1683,47 @@ def _get_part_info(part: Message) -> dict[str, Any]:
     }
 
 
-def _build_body_part_dict(part_info: dict[str, Any]) -> tuple[EmailBodyPart, bool]:
+def _body_text(
+    body: bytes, label: str | None, fallback: str | None
+) -> tuple[str, str | None]:
+    """The text of a text part, and the defect of its charset, if any.
+
+    In ``charsets.UTF8`` (no charset, US-ASCII, UTF-8, ``unknown-8bit``...),
+    the text is UTF-8; when it is not valid UTF-8, it is read in codec
+    ``fallback``, the spam filter's ``fallback_charset``. Without one, the
+    filter guesses its charset, which is not done here, and no text is
+    shown. Neither is it for a charset label that is not read here
+    (``label`` None or not in ``charsets.CHARSETS``), or text
+    ``charsets.decode`` does not show.
+    """
+    codec = None if label is None else charsets.codec(label)
+    if codec is None:
+        return "", "UnknownCharsetDefect"
+    if codec == charsets.UTF8:
+        try:
+            return body.decode("utf-8"), None
+        except UnicodeDecodeError:
+            if fallback is None:
+                return "", "FallbackCharsetDefect"
+            return charsets.decode(body, fallback) or "", "FallbackCharsetDefect"
+    text = charsets.decode(body, codec)
+    return ("", "InvalidIso2022JpDefect") if text is None else (text, None)
+
+
+def _part_ext(defects: list[str]) -> EmailBodyPartExt | None:
+    """A part's ``_ext``, None without defects."""
+    return {"defects": list(defects)} if defects else None
+
+
+def _build_body_part_dict(
+    part_info: dict[str, Any], options: ParseOptions, counter: dict[str, Any]
+) -> EmailBodyPart:
     """Build a JMAP ``EmailBodyPart`` for textBody/htmlBody arrays.
 
-    Returns ``(part, encoding_problem)``. ``encoding_problem`` is True
-    when the text decode hit a missing-charset / wrong-charset fallback;
-    callers route it into ``bodyValues[partId].isEncodingProblem``.
+    When the body is withheld (``_decoded_part_body``) or its charset does
+    not read it (``_body_text``), ``counter["encoding_problems"]`` records
+    it for ``bodyValues[partId].isEncodingProblem``, and the charset's
+    defect goes to ``counter["defects"]``.
 
     Per RFC 8621 §4.1.4: ``partId``, ``size``, ``name``, ``type``,
     ``charset``, ``disposition``, ``cid`` are first-class fields. We
@@ -1365,36 +1733,24 @@ def _build_body_part_dict(part_info: dict[str, Any]) -> tuple[EmailBodyPart, boo
     body = part_info["body"]
     part_type = part_info["type"]
 
-    # Binary types (images, audio, video) — base64-encode for JSON transport.
-    encoding_problem = False
+    encoding_problem = part_info["withheld"]
+    defects = part_info["defects"]
+    # Binary types (images, audio, video): base64-encode for JSON transport.
     if _is_inline_media_type(part_type):
-        if body is None:
-            content = ""
-            size = 0
-        elif isinstance(body, bytes):
-            content = base64.b64encode(body).decode("ascii")
-            size = len(body)
-        else:
-            content = base64.b64encode(body.encode("latin-1")).decode("ascii")
-            size = len(body.encode("latin-1"))
-    # Text types — decode using the part's declared charset (RFC 2045)
-    # so Windows-1252, ISO-8859-*, GB2312 etc. survive intact. Falls
-    # back to UTF-8 with replacement on missing/unknown charsets so
-    # untagged 8-bit input still produces a printable string.
-    elif body is not None and not isinstance(body, str):
-        charset = part_info.get("charset") or "utf-8"
-        try:
-            content = body.decode(charset, errors="replace")
-        except (LookupError, ValueError, TypeError):
-            # See ``decode_rfc2047_header`` for why the catch is this wide:
-            # the charset comes off the wire, and a decode call can be
-            # rejected for reasons that are not ``UnicodeDecodeError``.
-            content = body.decode("utf-8", errors="replace")
-            encoding_problem = True
-        size = len(body)
+        content = base64.b64encode(body).decode("ascii")
+    elif encoding_problem:
+        content = ""
     else:
-        content = body or ""
-        size = len(content.encode("utf-8")) if content else 0
+        content, text_defect = _body_text(
+            body, part_info.get("charset_label"), options.fallback_codec
+        )
+        if text_defect:
+            encoding_problem = True
+            defects = [*defects, text_defect]
+            counter.setdefault("defects", set()).add(text_defect)
+    if encoding_problem:
+        counter.setdefault("encoding_problems", {})[part_info["part_id"]] = True
+    size = len(body)
 
     part = EmailBodyPart(
         partId=part_info["part_id"],
@@ -1414,9 +1770,15 @@ def _build_body_part_dict(part_info: dict[str, Any]) -> tuple[EmailBodyPart, boo
         headers=part_info.get("part_headers") or [],
         # Leaf parts have no children.
         subParts=None,
-        content=_strip_nul_bytes(content),
+        # Marked, not dropped: rspamd keeps them, so ``c\0l\0i\0c\0k``
+        # (UTF-16 labelled UTF-8) holds no word or link for its rules.
+        content=content.replace("\x00", "\N{REPLACEMENT CHARACTER}"),
     )
-    return part, encoding_problem
+    if encoding_problem:
+        part["isEncodingProblem"] = True
+    if ext := _part_ext(defects):
+        part["_ext"] = ext
+    return part
 
 
 def _build_attachment_from_part_info(
@@ -1425,19 +1787,15 @@ def _build_attachment_from_part_info(
     """Build a JMAP ``EmailBodyPart`` for the attachments array."""
     disposition = part_info["disposition"] or disposition_override
     # JMAP spec: ``name`` is ``String | null``. We don't substitute
-    # ``"unnamed"`` here — if a downstream consumer wants a default,
-    # they can synthesize one. ``sanitize_filename`` returns ``None``
-    # for a missing name and for one that sanitizes away to nothing,
-    # which is exactly the field's shape.
+    # ``"unnamed"`` here: a downstream consumer wanting a default can
+    # synthesize one. The name is already sanitized (``_get_part_info``).
     body_bytes = part_info["body"] or b""
-    if isinstance(body_bytes, str):
-        body_bytes = body_bytes.encode("utf-8")
-    return {
+    part: EmailBodyPart = {
         "partId": part_info["part_id"],
         "blobId": None,
         "type": part_info["type"],
         "size": len(body_bytes),
-        "name": sanitize_filename(part_info["name"]),
+        "name": part_info["name"],
         "charset": part_info.get("charset") or None,
         "disposition": disposition,
         "cid": part_info["content_id"],
@@ -1451,6 +1809,11 @@ def _build_attachment_from_part_info(
         "content": body_bytes,
         "sha256": hashlib.sha256(body_bytes).hexdigest(),
     }
+    if part_info["withheld"]:
+        part["isEncodingProblem"] = True
+    if ext := _part_ext(part_info["defects"]):
+        part["_ext"] = ext
+    return part
 
 
 def _build_body_structure(
@@ -1479,8 +1842,8 @@ def _build_body_structure_node(
     path: list[str],
     *,
     options: ParseOptions,
+    counter: dict[str, int],
     depth: int = 0,
-    counter: dict[str, int] | None = None,
 ) -> EmailBodyPart:
     """Build a single node of the bodyStructure tree.
 
@@ -1493,10 +1856,8 @@ def _build_body_structure_node(
     Per RFC 8621 §4.1.4: ``partId`` (and ``blobId``) MUST be ``null``
     if and only if the part is ``multipart/*``.
     """
-    if counter is None:
-        counter = {"parts": 0, "next_part_id": 0}
     counter.setdefault("next_part_id", 0)
-    is_multipart = part.get_content_maintype() == "multipart"
+    is_multipart = part.is_multipart()
 
     # Leaf partIds must match the flat counter assigned by
     # ``_parse_body_structure`` so ``bodyStructure["partId"]`` can be
@@ -1510,8 +1871,10 @@ def _build_body_structure_node(
     else:
         leaf_part_id = None
 
+    # A multipart at the deepest level allowed is split (``_fill``): its
+    # parts, one level below, are kept.
     if (
-        depth > options.max_mime_nesting_depth
+        depth > options.max_mime_nesting_depth + 1
         or counter["parts"] >= options.max_mime_parts
     ):
         # Truncated stub: still spec-shaped (null partId/blobId for
@@ -1519,7 +1882,7 @@ def _build_body_structure_node(
         return {
             "partId": leaf_part_id,
             "blobId": None,
-            "type": part.get_content_type() or "text/plain",
+            "type": _part_type(part),
             "size": 0,
             "name": None,
             "charset": None,
@@ -1532,7 +1895,7 @@ def _build_body_structure_node(
         }
     counter["parts"] += 1
 
-    info = _get_part_info(part)
+    info = _get_part_info(part, options)
     info["part_id"] = leaf_part_id or ""
     node: EmailBodyPart = EmailBodyPart(
         # multipart/* parts: partId and blobId are null per RFC 8621 §4.1.4
@@ -1551,6 +1914,8 @@ def _build_body_structure_node(
         headers=info.get("part_headers") or [],
         subParts=None,
     )
+    if ext := _part_ext(info["defects"]):
+        node["_ext"] = ext
     if is_multipart:
         # Truncate the subParts list at the part-count cap. The deep-cap
         # check at function entry catches one runaway level; this loop-
@@ -1580,18 +1945,8 @@ def _build_body_structure_node(
 
 
 def _subparts(part: Message) -> list[Message]:
-    """Return the list of immediate sub-parts of ``part`` (empty if none).
-
-    A multipart container's payload is a list of ``Message`` objects;
-    a leaf part's payload is a str/bytes. We never want str/bytes to be
-    interpreted as a sub-part list, so guard explicitly.
-    """
-    if not part.is_multipart():
-        return []
-    payload = part.get_payload()
-    if not isinstance(payload, list):
-        return []
-    return [p for p in payload if isinstance(p, Message)]
+    """Return the parts of the multipart part ``part`` (see ``_fill``)."""
+    return cast(list[Message], part.get_payload())
 
 
 def _parse_body_structure(
@@ -1603,9 +1958,9 @@ def _parse_body_structure(
     attachments: list[EmailBodyPart],
     *,
     options: ParseOptions,
+    counter: dict[str, Any],
     depth: int = 0,
-    counter: dict[str, Any] | None = None,
-    parent_boundaries: tuple[str, ...] = (),
+    parent_boundaries: tuple[bytes, ...] = (),
 ) -> None:
     """
     Recursively parse MIME structure following JMAP spec algorithm (Section 4.1).
@@ -1636,14 +1991,14 @@ def _parse_body_structure(
             is safer than surfacing parts that other receivers might
             interpret differently.
     """
-    if counter is None:
-        counter = {"parts": 0, "next_part_id": 0}
     counter.setdefault("next_part_id", 0)
 
     # Hard depth cap to defeat MIME-bomb style inputs (deeply nested
     # multiparts crafted to exhaust CPython's recursion limit). Below
-    # the cap, real-world legitimate messages are unaffected.
-    if depth > options.max_mime_nesting_depth:
+    # the cap, real-world legitimate messages are unaffected. A multipart
+    # at the deepest level allowed is split (``_fill``): its parts, one
+    # level below, are kept.
+    if depth > options.max_mime_nesting_depth + 1:
         logger.warning(
             "MIME nesting depth %d exceeds limit %d; truncating walk",
             depth,
@@ -1663,23 +2018,23 @@ def _parse_body_structure(
             )
             return
         counter["parts"] += 1
-        part_type = (part.get_content_type() or "text/plain").lower()
-        # ``part.is_multipart()`` is True for both ``multipart/*`` *and*
-        # ``message/*`` (since stdlib parses message/rfc822 recursively
-        # into a sub-Message). For the JMAP structure walk we only want
-        # to recurse into real multipart containers — a message/rfc822
-        # sub-message must be surfaced as a single attachment, not
-        # exploded into its inner parts.
-        is_multipart = part.get_content_maintype() == "multipart"
+        part_type = _part_type(part)
+        # A message/rfc822 part is a leaf: surfaced as one attachment, not
+        # exploded into its inner parts (see ``_fill``).
+        is_multipart = part.is_multipart()
 
         # Get part info for classification, assigning a stable partId.
-        part_info = _get_part_info(part)
+        part_info = _get_part_info(part, options)
         # Multipart containers don't get a partId in our flattened
         # output (they have no body content). Leaf parts get a stable
         # incrementing ID.
+        scanned_as = part_info["scanned_as"]
         if not is_multipart:
             counter["next_part_id"] += 1
             part_info["part_id"] = str(counter["next_part_id"])
+            if scanned_as:
+                # Shown as a file, not as the text rspamd did not scan.
+                counter.setdefault("defects", set()).add(scanned_as)
 
         # Determine if this is an inline body part (not attachment)
         # Per JMAP spec: disposition != "attachment" AND
@@ -1687,6 +2042,7 @@ def _parse_body_structure(
         # (first part OR (not in related AND (is inline media OR no filename)))
         is_inline = (
             part_info["disposition"] != "attachment"
+            and not scanned_as
             and (
                 part_type in {"text/plain", "text/html"}
                 or _is_inline_media_type(part_type)
@@ -1695,7 +2051,7 @@ def _parse_body_structure(
                 i == 0
                 or (
                     multipart_type != "related"
-                    and (_is_inline_media_type(part_type) or not part_info["name"])
+                    and (_is_inline_media_type(part_type) or not part_info["named"])
                 )
             )
         )
@@ -1708,13 +2064,13 @@ def _parse_body_structure(
             # and lenient parsers will split the tree differently, so
             # an attacker can hide content that some receivers surface
             # and others don't. Refuse the recursion and drop the
-            # opaque subtree.
-            sub_boundary = part.get_boundary()
+            # opaque subtree. Compared as the delimiter lines were.
+            sub_boundary = cast(_Part, part).boundary_key
             if sub_boundary and sub_boundary in parent_boundaries:
                 logger.warning(
                     "MIME boundary %r reused at depth %d; "
                     "marking structure ambiguous (body-smuggling defence)",
-                    sub_boundary,
+                    sub_boundary[:100],
                     depth + 1,
                 )
                 # Once any ancestor's boundary is re-declared, stdlib's
@@ -1729,7 +2085,9 @@ def _parse_body_structure(
                 continue
 
             # Recurse into multipart
-            sub_multipart_type = part.get_content_subtype() or "mixed"
+            # Read like the part's type, so a folded "multipart/\r\n
+            # alternative" is routed as the alternative it is.
+            sub_multipart_type = _part_type(part).partition("/")[2]
             sub_parts = _subparts(part)
             sub_parents = (
                 (*parent_boundaries, sub_boundary)
@@ -1751,21 +2109,18 @@ def _parse_body_structure(
 
         elif is_inline:
             # Handle inline parts based on context
-            encoding_problems = counter.setdefault("encoding_problems", {})
             if multipart_type == "alternative":
                 # In direct alternative: route based on type only
                 if part_type == "text/plain":
                     if text_body is not None:
-                        body_part, ep = _build_body_part_dict(part_info)
-                        text_body.append(body_part)
-                        if ep:
-                            encoding_problems[part_info["part_id"]] = True
+                        text_body.append(
+                            _build_body_part_dict(part_info, options, counter)
+                        )
                 elif part_type == "text/html":
                     if html_body is not None:
-                        body_part, ep = _build_body_part_dict(part_info)
-                        html_body.append(body_part)
-                        if ep:
-                            encoding_problems[part_info["part_id"]] = True
+                        html_body.append(
+                            _build_body_part_dict(part_info, options, counter)
+                        )
                 else:
                     # Other types in alternative go to attachments
                     attachments.append(_build_attachment_from_part_info(part_info))
@@ -1782,9 +2137,7 @@ def _parse_body_structure(
 
             # Push to both arrays if not nullified
             if text_body is not None or html_body is not None:
-                body_part, ep = _build_body_part_dict(part_info)
-                if ep:
-                    encoding_problems[part_info["part_id"]] = True
+                body_part = _build_body_part_dict(part_info, options, counter)
                 if text_body is not None:
                     text_body.append(body_part)
                 if html_body is not None:
@@ -1816,7 +2169,7 @@ def _parse_body_structure(
 
 
 def _parse_message_content(
-    message,
+    message: Message,
     *,
     options: ParseOptions = DEFAULT_PARSE_OPTIONS,
     defects: list[str] | None = None,
@@ -1833,33 +2186,8 @@ def _parse_message_content(
     provided) so consumers see a programmatic signal beyond a log line.
     """
     result: dict[str, Any] = {"textBody": [], "htmlBody": [], "attachments": []}
-
-    # Some malformed inputs end up as a ``Message`` with no Content-Type
-    # at all and a raw str body. Stdlib defaults Content-Type to
-    # ``text/plain`` so most paths just work, but we still keep the
-    # explicit fallback for non-``Message`` inputs (tests poke us with
-    # mocks).
-    if not isinstance(message, Message):
-        body = getattr(message, "body", None)
-        if isinstance(body, str):
-            result["textBody"].append(
-                {
-                    "partId": "1",
-                    "blobId": None,
-                    "type": "text/plain",
-                    "size": len(body.encode("utf-8")),
-                    "name": None,
-                    "charset": None,
-                    "disposition": None,
-                    "cid": None,
-                    "language": None,
-                    "location": None,
-                    "headers": [],
-                    "subParts": None,
-                    "content": _strip_nul_bytes(body),
-                }
-            )
-        return result
+    if defects is None:
+        defects = []
 
     counter: dict[str, Any] = {"parts": 0, "next_part_id": 0}
     try:
@@ -1877,22 +2205,30 @@ def _parse_message_content(
         )
     except Exception as e:  # pylint: disable=broad-exception-caught
         logger.error("Error parsing message body structure: %s", e, exc_info=True)
-        if defects is not None:
-            defects.append("BodyStructureWalkError")
+        defects.append("BodyStructureWalkError")
+    defects.extend(sorted(counter.get("defects", ())))
 
     # Boundary-reuse defence (Mailsploit class): once any inner multipart
     # re-declares an ancestor's boundary, stdlib's split of the rest of
     # the tree is ambiguous — sibling parts at outer levels may actually
     # belong to the hidden inner subtree. We clear everything so strict
     # and lenient receivers agree on what the message carries (nothing).
-    if counter.get("ambiguous_structure"):
-        if defects is not None:
+    # Likewise when a reader could split the message at other lines
+    # (``multipart.Split.ambiguous``).
+    ambiguous = any(
+        {"AmbiguousDelimiterDefect", "BoundaryReuseAmbiguousStructure"}
+        & set(cast(_Part, part).structure_defects)
+        for part in message.walk()
+    )
+    if counter.get("ambiguous_structure") or ambiguous:
+        if counter.get("ambiguous_structure"):
             defects.append("BoundaryReuseAmbiguousStructure")
         return {
             "textBody": [],
             "htmlBody": [],
             "attachments": [],
             "encoding_problems": {},
+            "withheld": True,
         }
 
     result["encoding_problems"] = counter.get("encoding_problems") or {}
@@ -1904,16 +2240,17 @@ def _parse_message_content(
 # ────────────────────────────────────────────────────────────────────
 
 
-def _jmap_addresses(pairs: list[tuple[str, str]]) -> list[EmailAddress] | None:
+def _jmap_addresses(pairs: list[tuple[str, str]]) -> list[EmailAddress]:
     """Convert a list of ``(name, addr)`` tuples to JMAP ``EmailAddress[]``.
 
     Per RFC 8621 §4.1.2.3, ``EmailAddress = {name: String|null, email: String}``.
-    Returns ``None`` when ``pairs`` is empty so callers can distinguish
-    "no header" from "header present but empty".
     """
-    if not pairs:
-        return None
     return [{"name": name or None, "email": addr} for name, addr in pairs]
+
+
+# RFC 5322 §2.1.1 caps a line at 998 characters and a msg-id cannot be
+# folded, so no conforming writer sends a longer one.
+_MAX_MSG_ID_CHARS = 998
 
 
 def _jmap_message_ids(raw_header_value: str) -> list[str] | None:
@@ -1923,7 +2260,7 @@ def _jmap_message_ids(raw_header_value: str) -> list[str] | None:
     the msg-id with surrounding ``<>`` AND surrounding CFWS removed.
     Comments may appear between ids (``<id1@x> (forwarded) <id2@x>``),
     so we strip CFWS via :func:`_strip_cfws` before splitting on
-    whitespace.
+    whitespace. An id longer than ``_MAX_MSG_ID_CHARS`` is dropped.
 
     Returns ``None`` when the header value is empty / absent.
     """
@@ -1935,7 +2272,7 @@ def _jmap_message_ids(raw_header_value: str) -> list[str] | None:
         stripped = token.strip()
         if stripped.startswith("<") and stripped.endswith(">") and len(stripped) >= 2:
             stripped = stripped[1:-1]
-        if stripped:
+        if stripped and len(stripped) <= _MAX_MSG_ID_CHARS:
             ids.append(stripped)
     return ids or None
 
@@ -1963,12 +2300,14 @@ def _nfc(text: str) -> str:
 
 
 def _jmap_subject(raw_value: str | None) -> str | None:
-    """Return the JMAP ``subject`` field: NFC-normalized text, ``None``
-    when the Subject header was absent (preserves the spec's null-vs-
-    empty distinction)."""
+    """Return the JMAP ``subject`` field: one line of NFC-normalized text
+    (``_one_line``) without bidi controls (``_SUBJECT_STRIPPED_TABLE``).
+    Its other controls are "?" already (``decode_rfc2047_header``).
+    ``None`` when the Subject header was absent (preserves the spec's
+    null-vs-empty distinction)."""
     if raw_value is None:
         return None
-    return _nfc(_strip_nul_bytes(raw_value))
+    return _nfc(_one_line(raw_value).translate(_SUBJECT_STRIPPED_TABLE))
 
 
 def _jmap_headers(raw_headers: list[tuple[str, str, str]]) -> list[dict[str, str]]:
@@ -1976,9 +2315,9 @@ def _jmap_headers(raw_headers: list[tuple[str, str, str]]) -> list[dict[str, str
 
     Per RFC 8621 §4.1.1 + §4.1.2 Raw form: ``EmailHeader = {name: String,
     value: String}`` where ``name`` preserves the wire case and ``value``
-    is the **raw** header octets — surrogate-repaired, but NOT RFC 2047-
-    decoded, NOT internal-whitespace-collapsed beyond the unfolding the
-    spec mandates (CRLF+WSP → SP). Consumers needing decoded text
+    is the **raw** header octets, folds kept: surrogate-repaired, NULs
+    dropped, the white space after the colon removed, NOT RFC 2047-
+    decoded. Consumers needing decoded text
     should use the typed projections (``subject``, ``from``, etc.) or
     pass each ``value`` through :func:`decode_rfc2047_header` themselves.
 
@@ -2121,21 +2460,19 @@ def _build_body_values(
     to ``\\n`` (CR / CRLF / LF all collapse to LF).
 
     ``isTruncated`` is always ``false`` — we never truncate.
-    ``isEncodingProblem`` flips when the part's charset was missing or
-    unknown and the body decoder fell back to utf-8/replace; the
-    producer records that signal in ``encoding_problems`` keyed by
-    ``partId``.
+    ``isEncodingProblem`` is set when the body is not shown or its charset
+    does not read it (``_build_body_part_dict``); the producer records
+    that signal in ``encoding_problems`` keyed by ``partId``.
     """
     values: dict[str, dict[str, Any]] = {}
     for part in (*text_body, *html_body):
         part_id = part.get("partId")
-        if not part_id:
-            continue
         # Spec restricts the map to ``text/*`` parts. An inline image
         # in textBody has type=image/png and its ``content`` is base64
         # — emitting it as a string value here would be a category
-        # error for clients reading ``bodyValues``.
-        if not (part.get("type") or "").lower().startswith("text/"):
+        # error for clients reading ``bodyValues``. Leaf parts always
+        # have a partId; the check narrows the type.
+        if not part_id or not (part.get("type") or "").lower().startswith("text/"):
             continue
         raw = _inline_text_content(part)
         # Per spec §4.1.4: "CRLF, LF, and CR should be normalized to LF."
@@ -2190,10 +2527,11 @@ def parse_email(
         The raw RFC 5322 message.
     extensions : bool, default False
         Emit the ``_ext`` sub-dict carrying project extensions outside
-        the RFC 8621 wire shape: ``ext["defects"]`` (stdlib MIME
-        defect class names) and ``ext["resent"]`` (Resent-* typed
-        projection, present only when the wire actually carries any
-        Resent-* header). Set ``True`` to read them.
+        the RFC 8621 wire shape: ``ext["defects"]`` (defect names),
+        ``ext["withheld"]`` (parts left out of the body projections) and
+        ``ext["resent"]`` (Resent-* typed projection, present only when
+        the wire actually carries any Resent-* header). Set ``True`` to
+        read them.
     body_values : bool, default True
         Emit a top-level ``bodyValues`` map keyed by ``partId`` per
         RFC 8621 §4.1.5. Body parts then carry only metadata; the
@@ -2251,7 +2589,7 @@ def _parse_email(
     function carries a clean docstring and signature while this carries
     the per-header view construction.
 
-    Three header views are computed in lockstep during the parse walk:
+    Two header views are computed in lockstep during the parse walk:
     - ``decoded_by_name`` — ``dict[str, list[str]]`` keyed by lowercase
       header name. Every occurrence of every header in document order;
       scalar JMAP fields read ``[0]`` (first wins on duplication,
@@ -2259,10 +2597,6 @@ def _parse_email(
     - ``wire_headers`` — every header in document order as
       ``(wire_case_name, decoded_value, raw_value)``; surfaced as
       ``parsed["headers"]`` (a JMAP ``EmailHeader[]``).
-    - ``headers_blocks`` — ``list[dict[str, list[str]]]``. Each block
-      ends with a ``Received`` header; everything above (earlier) it
-      is in the same trust scope. Values inside a block are *always*
-      ``list[str]`` so trusted-relays filters can index uniformly.
 
     Args:
         raw_email_bytes: Raw email data as bytes.
@@ -2279,23 +2613,18 @@ def _parse_email(
         return None
 
     try:
-        # Stdlib parser under compat32. ``message_from_bytes`` never
-        # raises on malformed input under this policy — recoverable
-        # damage is recorded in ``message.defects`` and we walk the
-        # structure best-effort.
-        message = _message_from_bytes(raw_email_bytes)
-
-        if message is None:
+        message, section_defects = _read_message(raw_email_bytes, options)
+        if "TooManyHeaderFieldsDefect" in section_defects:
             logger.warning(
-                "parse_email: stdlib produced no Message (input length %d); returning None",
-                len(raw_email_bytes),
+                "parse_email: more than %d header fields; returning None",
+                options.max_header_fields,
             )
             return None
 
         # Extract all headers, normalizing keys to lowercase. We use
         # ``raw_items()`` rather than ``items()`` to get the *raw*
-        # string the parser stored (under compat32, BytesFeedParser
-        # escapes non-ASCII bytes via ``surrogateescape``). The public
+        # string stored (non-ASCII bytes escaped via ``surrogateescape``,
+        # see ``header_section.stored_field``). The public
         # items() view wraps each value in a ``Header`` object whose
         # str() collapses lone surrogates to U+FFFD, irreversibly
         # destroying non-ASCII content (e.g. UTF-8 X-Gmail-Labels).
@@ -2304,24 +2633,22 @@ def _parse_email(
         # document order. Scalar JMAP fields take ``[0]`` (first wins,
         # matching stdlib ``email.message.Message[name]`` semantics).
         decoded_by_name: dict[str, list[str]] = defaultdict(list)
-        # First-occurrence raw value per header name (surrogate-repaired
-        # but NOT RFC 2047 decoded). Used by ``parse_address`` /
+        # First-occurrence raw value per header name (as on the wire, not
+        # RFC 2047 decoded), or for To, Cc and Bcc every occurrence
+        # (``_parse_address_fields``). Used by ``parse_address`` /
         # ``parse_addresses`` to defend against the PortSwigger
         # "Splitting the Email Atom" smuggling technique: pre-decoding
         # the whole header would let encoded-words inside the addr-spec
         # surface ``@``/``<``/``,`` as structural splitters.
-        raw_addr_headers: dict[str, str] = {}
+        raw_addr_headers: dict[str, list[str]] = {}
         # Document-order header source-of-truth: each tuple is
         # ``(wire_case_name, decoded_value, raw_value)``. ``decoded_value``
         # has RFC 2047 + surrogate repair applied; ``raw_value`` is the
         # surrogate-repaired but otherwise-untouched header text.
         wire_headers: list[tuple[str, str, str]] = []
-        # Lowercase-key view in document order, used to build
-        # ``headers_blocks`` (Received-bounded trust scopes).
-        lower_headers: list[tuple[str, str]] = []
 
         for k, v in message.raw_items():
-            raw_value = _repair_surrogate_escaped(str(v))
+            wire_value = str(v)
             # Cap on individual header values, matching Postfix's
             # ``header_size_limit``. RFC 5322 §2.2.3 puts no limit on a
             # field ("may be indeterminately long" — folding makes it
@@ -2340,10 +2667,15 @@ def _parse_email(
             # Measured in octets, not characters: the value has already
             # been decoded from the wire, so a non-ASCII field is up to
             # 4x longer in bytes than in ``len()`` and a character count
-            # would let it past a cap named for bytes.
+            # would let it past a cap named for bytes. Counted before a byte
+            # that is not UTF-8 becomes a 3-octet U+FFFD.
+            #
+            # Destination lists are cut at their last address before
+            # ``max_address_list_bytes`` instead, which manufactures no
+            # address: a message to thousands of named recipients is mail.
             if (
-                len(raw_value.encode("utf-8", "surrogateescape"))
-                > options.max_header_value_bytes
+                k.lower() not in _MERGED_ADDRESS_FIELDS
+                and len(_octets(wire_value)) > options.max_header_value_bytes
             ):
                 logger.warning(
                     "parse_email: header %s exceeds %d bytes; returning None",
@@ -2355,14 +2687,19 @@ def _parse_email(
             # store (PostgreSQL rejects \x00 in TEXT) or smuggle past a
             # naive C-string parser. Strip before any decode + before
             # the value lands in wire_headers.
-            raw_value = _strip_nul_bytes(raw_value)
+            wire_value = _strip_nul_bytes(wire_value)
+            raw_value = _repair_surrogate_escaped(wire_value)
             decoded_value = decode_rfc2047_header(raw_value)
             key_lower = k.lower()
             wire_headers.append((k, decoded_value, raw_value))
-            lower_headers.append((key_lower, decoded_value))
 
             decoded_by_name[key_lower].append(decoded_value)
-            raw_addr_headers.setdefault(key_lower, raw_value)
+            # Unrepaired: the address parser measures its budget in wire
+            # octets, then repairs.
+            if key_lower in _MERGED_ADDRESS_FIELDS or key_lower == "reply-to":
+                raw_addr_headers.setdefault(key_lower, []).append(wire_value)
+            else:
+                raw_addr_headers.setdefault(key_lower, [wire_value])
 
         def _first_value(name: str) -> str:
             """Return the first decoded occurrence of ``name`` or ``""``.
@@ -2384,32 +2721,43 @@ def _parse_email(
         # 2047-decoded) header values to defend against PortSwigger
         # "Splitting the Email Atom" smuggling.
         truncated_address_lists: set[str] = set()
+        refused_address_lists: set[str] = set()
 
         def _addrs(name: str) -> list[EmailAddress] | None:
             """Header-present → list (possibly empty after validation);
-            header-absent → None. Spec mandates the null-vs-empty
-            distinction (RFC 8621 §4.1.2.2)."""
+            header-absent → None (RFC 8621 §4.1.3)."""
             if name not in decoded_by_name:
                 return None
-            # ``options=`` must be threaded through: without it every
-            # address header is parsed under the module default, so
-            # ``max_address_list_bytes`` — the CVE-2024-23184 analogue,
-            # Dovecot's unbounded address-list allocation — was inert for
-            # anyone tuning it on ``parse_email``, which is the entry
-            # point that actually meets hostile mail.
-            addresses, truncated = _parse_addresses_ex(
-                raw_addr_headers.get(name, ""), options
+            # ``options`` carries ``max_address_list_bytes``, the bound on
+            # a hostile list (Dovecot CVE-2024-23184 class).
+            addresses, refused, truncated = _parse_address_fields(
+                raw_addr_headers.get(name, []), options
             )
+            # Either way the reported list is shorter than the wire's.
             if truncated:
-                # Entries past the cut are dropped, so the reported list
-                # is shorter than the wire's — a recipient we never
-                # surface is one a consumer cannot act on.
                 truncated_address_lists.add(name)
+            if refused:
+                refused_address_lists.add(name)
             return _jmap_addresses(addresses)
 
         jmap_from = _addrs("from")
         jmap_sender = _addrs("sender")
         jmap_reply_to = _addrs("reply-to")
+        # RFC 5322 allows one Reply-To. Of several, rspamd reads the first,
+        # other readers may take another: they are shown only when they
+        # agree, else none is (a reply goes to the sender).
+        reply_tos = raw_addr_headers.get("reply-to", [])
+        conflicting_reply_to = len(reply_tos) > 1 and any(
+            _parse_address_fields([value], options)[0]
+            != _parse_address_fields([reply_tos[0]], options)[0]
+            for value in reply_tos[1:]
+        )
+        if conflicting_reply_to:
+            jmap_reply_to = []
+        elif len(reply_tos) > 1:
+            jmap_reply_to = _jmap_addresses(
+                _parse_address_fields([reply_tos[0]], options)[0]
+            )
         jmap_to = _addrs("to")
         jmap_cc = _addrs("cc")
         jmap_bcc = _addrs("bcc")
@@ -2424,7 +2772,7 @@ def _parse_email(
         # absent — we do NOT synthesize ``now()`` (anti-conformant).
         jmap_sent_at = _jmap_iso_date(parse_date(_first_value("date")))
 
-        # Defects collected from the stdlib parse + our recursive walks.
+        # Defects collected from our recursive walks.
         # Populated by the walks below and harvested after body parsing —
         # see the collection site further down for why the order matters.
         defects: list[str] = []
@@ -2472,27 +2820,27 @@ def _parse_email(
             result["textBody"] = _strip_body_part_content(text_body)
             result["htmlBody"] = _strip_body_part_content(html_body)
         if body_structure:
-            result["bodyStructure"] = _build_body_structure(message, options)
+            tree = _build_body_structure(message, options)
+            if tree is not None and body_parts.get("withheld"):
+                # No part the body projections leave out.
+                tree["subParts"] = []
+            result["bodyStructure"] = tree
 
         # ─── Extensions (project-specific) ───
         if extensions:
-            # Harvested HERE, not before the body walk. The stdlib attaches
-            # several of its defects while *decoding* a payload rather than
-            # while parsing structure — ``InvalidBase64CharactersDefect``,
-            # ``InvalidBase64PaddingDefect``, ``InvalidBase64LengthDefect``
-            # — so a collection that ran before ``_parse_message_content``
-            # (and before ``_build_body_structure``) silently dropped every
-            # one of them.
-            try:
-                for part in message.walk():
-                    for defect in getattr(part, "defects", ()) or ():
-                        defects.append(type(defect).__name__)
-                    _collect_ambiguity_defects(part, defects)
-            except RecursionError:
-                defects.append("RecursionError")
+            # The stdlib parses nothing, so it records no defect of its own.
+            # ``walk`` recurses once per level, at most ``max_mime_nesting_depth``.
+            defects.extend(section_defects)
+            # Parts left out of the body projections, not only withheld.
+            withheld = bool(body_parts.get("withheld")) or (
+                "BodyStructureWalkError" in defects
+            )
+            for part in message.walk():
+                defects.extend(_part_defects(part, options))
+                withheld = withheld or part.parts_left_out
             _collect_message_ambiguity_defects(message, defects)
 
-            ext: dict[str, Any] = {"defects": defects}
+            ext: dict[str, Any] = {"defects": defects, "withheld": withheld}
             # Resent-* typed projection. RFC 8621 §4.1.3 names only the
             # 11 base convenience properties; Resent-* is a §4.1.2
             # typed-projection idiom we pre-compute and surface here so
@@ -2516,6 +2864,10 @@ def _parse_email(
             # into ``ext``, so the append lands in ``_ext.defects``.
             if truncated_address_lists:
                 defects.append("AddressListTruncatedDefect")
+            if refused_address_lists:
+                defects.append("InvalidAddressDefect")
+            if conflicting_reply_to:
+                defects.append("ConflictingReplyToDefect")
             result["_ext"] = ext
 
         return cast(JmapEmail, result)

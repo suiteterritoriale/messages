@@ -6,23 +6,19 @@ It only deals with inbound email and won't even send bounces by itself.
 
 The MTA is entirely stateless and configured from env vars.
 
-## Two implementations, same contract
+## Overview
 
-This directory ships **two** implementations. pymta is the one to deploy.
+The server is pymta, in `src/pymta`: an SMTP server on asyncio and the standard library, talking to the MDA over `httpx`. The Postfix + milter image it replaced was removed after v0.10.0.
 
-> **The Postfix + milter image is deprecated.** It is kept for now and will be removed. It receives no further fixes: the behaviour described in this document is pymta's, and the Postfix image no longer matches it (sender address forms, MAIL/RCPT parameters, session limits, the `Received` trace, and more). Do not start a new deployment on it.
+| | |
+|---|---|
+| Compose service | `mta-in-py` (host port `8920`) |
+| Image | `Dockerfile`, published as `mta-in-py` |
+| Prometheus metrics | `/metrics` on port `9100` |
+| Tests | `make test-mta-in` |
+| Lint | `make lint-mta-in` |
 
-| | Postfix + milter (**deprecated**) | pymta |
-|---|---|---|
-| Compose service | `mta-in` (host port `8910`) | `mta-in-py` (host port `8920`) |
-| Image | `Dockerfile` | `Dockerfile.pymta` |
-| SMTP server | Postfix `smtpd` | `pymta.smtp_protocol`, on asyncio and the standard library |
-| MDA glue | `src/delivery_milter.py` + `src/api/mda.py` (sync `requests`) | `src/pymta/*` (async `httpx`) |
-| Prometheus metrics | none | `/metrics` on port `9100` |
-| Tests | `make test-mta-in` | `make test-mta-in-py` |
-| Lint | `make lint-mta-in` | `make lint-mta-in-py` |
-
-Both run as a stateless, queue-less SMTP front-end. After receiving an email through SMTP each message is processed synchronously during the SMTP session by:
+It runs as a stateless, queue-less SMTP front-end. After receiving an email through SMTP each message is processed synchronously during the SMTP session by:
 
 - Validating each recipient with a REST API call to `{env.MDA_API_BASE_URL}/inbound/mta/check/` during the RCPT TO command.
 - Delivering the complete message via REST API call to `{env.MDA_API_BASE_URL}/inbound/mta/deliver/` during the DATA command.
@@ -37,7 +33,8 @@ The table below maps the response to `deliver/`; `check/` has its own table unde
 | MDA `deliver/` response | SMTP reply | Why |
 |---|---|---|
 | `200` + `{"status": "ok"}` | `250` | Delivered to every recipient. |
-| `400`, `413` with the MDA's own body (`"status": "error"`) | `554` | The message itself is unacceptable: unparseable or oversize. A retry sends the same bytes. |
+| `400` with the MDA's own body and `"reason"` `duplicate_headers` or `malformed_headers` | `550 5.7.1 Message not RFC 5322 compliant: duplicate headers` (or `malformed headers`) | The header section is one the MDA refuses to read (see `core/mda/refusal.py`). Gmail's wording, so a sender's postmaster recognises it. |
+| `400`, `413` with the MDA's own body (`"status": "error"`), any other reason | `554` | The message itself is unacceptable: unparseable or oversize. A retry sends the same bytes. |
 | `400`, `413` with any other body | `451` | Something in front of the MDA answered (an ingress with a smaller body limit). Not a verdict on the message. |
 | `415` | `451` | The MDA does not know the request form: an MDA older than this pymta, mid-rollout. Deploying the MDA clears it. |
 | `207 Multi-Status` | `451` | Partial delivery. The MDA cannot ask us to retry only the failed recipients, so the whole envelope must be retried. That duplicates for the recipients already served, which is preferable to losing the rest. Requires per-recipient delivery to be idempotent on the MDA side. |
@@ -63,14 +60,13 @@ The last two rows are the reason `MDAResult.payload` is normalised to a dict and
 
 Each MTA → MDA call is an HTTP `POST` carrying:
 
-- **Body**: for `check/`, an `application/json` document `{"addresses": [...]}`, plus what is known of the SMTP session at RCPT time: `sender`, `client_address`, `client_helo`, and from the milter `client_hostname`. Each of these may be `null`, and an MDA that predates them ignores them. The MDA keeps them only for the refused recipients it lists in the domain admin panel. For `deliver/`, one of two forms, which the MDA tells apart by Content-Type:
-  - pymta sends `application/vnd.stmsg.mta-delivery`: the envelope (`sender`, `original_recipients`, `client_address`, `client_port`, `client_helo`, `size`, and how the message arrived: `protocol`, `tls_version`, `tls_cipher`, `server_name`) as one line of JSON, a newline, then the full RFC 5322 message.
-  - the Postfix milter sends `message/rfc822`: the message alone, with the same envelope fields as JWT claims. An HTTP header caps that form (gunicorn refuses one over 8190 bytes, which about 100 recipients exceed), which is why pymta moved the envelope into the body.
+- **Body**: for `check/`, an `application/json` document `{"addresses": [...]}`, plus what is known of the SMTP session at RCPT time: `sender`, `client_address` and `client_helo` (the Postfix milter of the images up to v0.10.0 also sends `client_hostname`). Each of these may be `null`, and an MDA that predates them ignores them. The MDA keeps them only for the refused recipients it lists in the domain admin panel. For `deliver/`, `application/vnd.stmsg.mta-delivery`: the envelope (`sender`, `original_recipients`, `client_address`, `client_port`, `client_helo`, `size`, and how the message arrived: `protocol`, `tls_version`, `tls_cipher`, `server_name`) as one line of JSON, a newline, then the full RFC 5322 message. The MDA also still takes the form of the images up to v0.10.0, `message/rfc822` with the envelope as JWT claims; an HTTP header caps that form (gunicorn refuses one over 8190 bytes, which about 100 recipients exceed), which is why the envelope moved into the body.
 - **Authorization**: `Bearer <jwt>` where the JWT is signed HS256 with `env.MDA_API_SECRET` and carries:
   - `exp`: `env.MDA_API_JWT_TTL` seconds from issuance, anchored in UTC. It has to cover the whole request *plus* clock skew against the MDA.
   - `body_hash`: `sha256(body).hexdigest()`, which binds the token to the exact bytes posted, so a captured token cannot be reused to send *different* content. The MDA tracks no nonce, so replaying the same token with the same body until `exp` is not prevented; the two claims bound a captured token together, one in content and one in time.
   - `mta_session`: the SMTP session id, so the MDA's log lines join up with pymta's.
-  - Plus, in the milter's `deliver/` form only, the envelope fields. In pymta's form they are in the body, which `body_hash` covers.
+
+  The envelope is in the body, which `body_hash` covers.
 
 Deploy the MDA before a pymta that sends the enveloped form. An older MDA answers it `415`, which pymta treats as a deferral, so the wrong order delays mail without bouncing it.
 - **Response**: see the outcome table above.
@@ -92,38 +88,31 @@ Received: from mx.sender.example ([203.0.113.9])
 
 One writer, in the MDA, for three reasons: the header and `Return-Path` stay in a fixed order above everything the sender sent, which is what the MDA's spam rules and `Authentication-Results` reader rely on; pymta does not copy a 35 MiB body to put a line in front of it; and pymta adds nothing of its own to the message (it only removes the dot-stuffing and rewrites bare line endings, see *Line endings* below). The same facts are kept in the queued message's envelope and given to rspamd as `TLS-Version` / `TLS-Cipher`.
 
-`make test-mta-in-py-e2e` checks this over a real SMTP session, pymta and the backend running together.
+`make test-mta-in-e2e` checks this over a real SMTP session, pymta and the backend running together.
 
 **Redelivery and duplicates.** There is no queue here, so any `4xx` at the end of DATA has the sender resend the whole message later: after a partial delivery (`207`), an MDA timeout, or a shutdown that cut the session. The MDA drops a redelivered copy by its `Message-ID`, per mailbox, including when the first copy is still in its inbound queue. A message that has **no `Message-ID`** is not recognised and is stored again each time. This is accepted: such mail is rare, and a duplicate is not a loss. `core/tests/mda/test_inbound.py::test_without_a_message_id_a_redelivery_is_a_second_message` pins it.
 
-## Which one to use
+## Images
 
-**Use pymta.** It is the implementation being developed. Postfix + milter is deprecated: it still runs and the shared tests still run against it, but it gets no further fixes and will be removed.
+The `Dockerfile` has two production targets. `runtime-distroless-prod` is the one CI publishes as `mta-in-py` and the one `make test-mta-in-e2e` runs: no shell, no package manager, a read-only root filesystem and no writable mount at all. `runtime-prod` is the same server on Debian slim, for those who need a shell in the container; build it yourself.
 
-The case for pymta is smaller attack surface and better operability: no Postfix binary, no `libmilter` C glue, no on-disk queue, a distroless image that runs with a read-only root filesystem and no writable mount at all, Prometheus metrics, and per-IP admission control the Postfix config disables. It is also simply easier to change, which is why the security fixes in this directory landed there first.
+pymta holds each message in memory rather than spooling to disk, so concurrency times message size is a real memory ceiling, and it enforces a per-IP concurrent session cap. Both are covered below.
 
-Two things pymta does that Postfix does not, worth knowing before switching: it enforces a per-IP concurrent session cap (the shipped Postfix config turns per-client limits off entirely), and it holds each message in memory rather than spooling to disk, so concurrency times message size is a real memory ceiling. Both are covered below.
+### Moving from the Postfix image
 
-`Dockerfile.pymta` has two production targets. `runtime-distroless-prod` is the one CI publishes as `mta-in-py` and the one `make test-mta-in-py-e2e` runs: no shell, no package manager. `runtime-prod` is the same server on Debian slim, for those who need a shell in the container; build it yourself.
-
-Switching production from one to the other only requires re-pointing the inbound public IP to the other container: the MDA back-end is unchanged, and pymta reads the Postfix image's variable names as fallbacks so an existing env file keeps working (see [Naming](#naming)).
+The `mta-in` image (Postfix + milter) is no longer built. Point the inbound public IP at an `mta-in-py` container instead: the MDA is unchanged, and pymta reads the Postfix image's variable names as fallbacks, so an existing env file keeps working (see [Naming](#naming)). Before switching, read the per-IP cap and the memory ceiling below: the Postfix config had per-client limits off and spooled to disk.
 
 ## Running
 
 ```bash
-# Default Postfix-based service
 make test-mta-in
 make lint-mta-in
-
-# Pure-Python service
-make test-mta-in-py
-make lint-mta-in-py
-make fuzz-mta-in-py            # Hypothesis suite, about a minute
-make fuzz-mta-in-py-intensive  # the same with 10x the examples, about 10 minutes
-make test-mta-in-py-e2e        # pymta and the real backend together, over SMTP
+make fuzz-mta-in            # Hypothesis suite, about a minute
+make fuzz-mta-in-intensive  # the same with 10x the examples, about 10 minutes
+make test-mta-in-e2e        # pymta and the real backend together, over SMTP
 ```
 
-`make test-mta-in-py` fails under 100% coverage of `src/pymta`, lines and branches. A branch that no test can reach is removed, not excused.
+`make test-mta-in` fails under 100% coverage of `src/pymta`, lines and branches. A branch that no test can reach is removed, not excused.
 
 ### How pymta is laid out
 
@@ -149,7 +138,7 @@ pymta first ran on [aiosmtpd](https://github.com/aio-libs/aiosmtpd) and `smtp_pr
 
 ### Fuzzing
 
-`tests/test_*_fuzz.py` are property tests, marked `fuzz` and left out of `make test-mta-in-py`. CI runs them as its own job (`fuzz-mta-in-py`), with fewer examples on a pull request. `FUZZ_EXAMPLES=n make fuzz-mta-in-py` sets the count.
+`tests/test_*_fuzz.py` are property tests, marked `fuzz` and left out of `make test-mta-in`. CI runs them as its own job (`fuzz-mta-in-py`), with fewer examples on a pull request. `FUZZ_EXAMPLES=n make fuzz-mta-in` sets the count.
 
 | File | What it throws at pymta | What must hold |
 |---|---|---|
@@ -166,34 +155,11 @@ A failure prints the smallest input that reproduces it, and Hypothesis stores it
 
 `tests/test_known_defects.py` is the other half: defects published against other SMTP servers (aiosmtpd, which this one ran on at first, Postfix, Exim, OpenSMTPD, Haraka, Mailpit and others), replayed here. Each test names its source. It runs with the normal suite. Add to it when a new advisory describes a class of bug this server could have.
 
-The shared test suite under `tests/` runs against both via the `MTA_HOST` / `MTA_PORT` env vars. A few tests assert implementation-specific behaviour and skip on the other impl (e.g. `tests/test_metrics.py` is pymta-only; the strict NUL-byte rejection test skips on Postfix). The fixtures `mta_impl`, `mta_address`, and `mta_metrics_url` in `tests/conftest.py` are how a test sees which impl it is running against.
+The suite under `tests/` talks to the server named by the `MTA_HOST` / `MTA_PORT` env vars, through the `mta_address` fixture of `tests/conftest.py`. `tests/test_metrics.py` skips when `MTA_METRICS_URL` is unset.
 
 ## Environment variables
 
-Both images are stateless and configured entirely from the environment. Each section below is the **complete** list its image reads; nothing else in the environment reaches either process. `deploy/env/mta-in.defaults` is loaded by both compose services, with `deploy/env/mta-in-py.defaults` layered on top for pymta.
-
-### Postfix + milter (`mta-in`)
-
-Most of this image's behaviour lives in `etc/main.cf` rather than in the environment; `entrypoint.sh` translates only the variables below into `main.cf` directives before starting Postfix.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `MDA_API_BASE_URL` | none — **required** | Base URL of the MDA REST API, with trailing slash. Unset, every MDA call raises and the milter tempfails, so all mail defers |
-| `MDA_API_SECRET` | none — **required** | HS256 shared secret for the MDA bearer token. Unset, it fails the same way. This image has no startup validation of either; pymta refuses to start without the secret |
-| `MDA_API_TIMEOUT` | `30` | Per-attempt HTTP timeout (s) for MDA calls |
-| `MDA_API_JWT_TTL` | `MDA_API_TIMEOUT * 10 + 60` (`360`) | Lifetime (s) of the JWT signed for each MDA call. Much longer than pymta's because this client retries internally (urllib3 `total=5`, `backoff_factor=1`) on one token, so it has to outlive every attempt plus the backoff sleeps |
-| `MAX_INCOMING_EMAIL_SIZE` | `10240000` | Total message size cap → `message_size_limit` |
-| `MYHOSTNAME` | Postfix's own default | → `myhostname`; the banner and `Received` host name |
-| `MYORIGIN` | Postfix's own default | → `myorigin` |
-| `MYDOMAIN` | Postfix's own default | → `mydomain` |
-| `ENABLE_PROXY_PROTOCOL` | `false` | → `postscreen_upstream_proxy_protocol = haproxy`. `haproxy` enables it; unset / `false` / `0` / `off` / `no` disable it; **anything else exits non-zero at startup** rather than being read as off, since a value like `true` is someone asking for PROXY protocol and booting without it would stamp every message with the balancer's IP |
-| `STARTTLS_CHAIN_FILES` | empty | Comma-separated PEM bundle(s) → `smtpd_tls_chain_files`. Non-empty also switches `smtpd_tls_security_level` to `may` and loads the post-quantum `openssl.cnf` |
-| `EXEC_CMD` | `false` | Start Postfix + milter, then run the container command (used by `make test-mta-in`) |
-| `EXEC_CMD_ONLY` | `false` | Skip startup entirely and exec the container command (used by ad-hoc tooling) |
-
-The limits pymta exposes as `PYMTA_MAX_RECIPIENTS_PER_ENVELOPE` / `PYMTA_MAX_ERRORS_PER_SESSION` are fixed in `etc/main.cf` here (`smtpd_recipient_limit = 100`, `smtpd_hard_error_limit = 50`), and per-client rate limiting is disabled outright (`smtpd_client_event_limit_exceptions = static:all`). Changing them means editing that file, not the environment.
-
-### pymta (`mta-in-py`)
+The server is stateless and configured entirely from the environment. The tables below are the **complete** list it reads; nothing else in the environment reaches the process. The compose services load `deploy/env/mta-in.defaults`, then `deploy/env/mta-in.local`.
 
 Grouped as `src/pymta/settings.py` groups them.
 
@@ -205,7 +171,7 @@ Grouped as `src/pymta/settings.py` groups them.
 | `MDA_API_SECRET` | none — **required** | HS256 shared secret for the MDA bearer token. pymta refuses to start without it, and warns under 32 bytes |
 | `MDA_API_TIMEOUT` | `30` | Timeout (s) for each phase of an MDA call (connect, each read, each write), and for a recipient check as a whole. A delivery as a whole is bounded by `PYMTA_DATA_TIMEOUT`. A timeout counts toward the breaker on both: it is no verdict on a message, and an MDA that hangs has to be shed |
 | `MDA_API_JWT_TTL` | `MDA_API_TIMEOUT + 90` | Lifetime (s) of the JWT signed for each MDA call. Must cover the request plus clock skew against the MDA |
-| `MDA_BREAKER_THRESHOLD` | `10` (0 = off) | Consecutive MDA failures before short-circuiting to 451. pymta-only; the milter has no breaker and ignores it |
+| `MDA_BREAKER_THRESHOLD` | `10` (0 = off) | Consecutive MDA failures before short-circuiting to 451 |
 | `MDA_BREAKER_COOLDOWN` | `30` | Seconds the breaker stays open before probing the MDA again. After it, one call goes through as a probe while the others are still answered 451; its success closes the breaker, its failure starts another cooldown. A timeout waiting for a free connection in pymta's own HTTP pool is not counted as an MDA failure. Must be ≥ 1: a zero would reopen the breaker to the very next call, which neuters it rather than disabling it — use the threshold for that |
 
 **SMTP listener and identity**
@@ -267,8 +233,8 @@ No TLS session tickets are issued, in any version. OpenSSL encrypts them with a 
 | `PYMTA_LOG_LEVEL` | `INFO` | Root log level: `CRITICAL`, `ERROR`, `WARNING`, `INFO` or `DEBUG` |
 | `PYMTA_LOG_VERBOSE_LIBRARIES` | `false` | Let httpx/httpcore/asyncio log too. Debugging only: every MDA request is traced, headers included |
 | `PYMTA_LOG_SESSIONS` | `true` | One `session_closed` line per connection at INFO (see [Tracing a message](#tracing-a-message-that-never-arrived)). `false` drops it to DEBUG, and the `reject` lines with it, for a connection flood |
-| `EXEC_CMD` | `false` | Start pymta in the background, then run the container command (used by `make test-mta-in-py`) |
-| `EXEC_CMD_ONLY` | `false` | Skip startup entirely and exec the container command (used by `make lint-mta-in-py`) |
+| `EXEC_CMD` | `false` | Start pymta in the background, then run the container command (used by `make test-mta-in`) |
+| `EXEC_CMD_ONLY` | `false` | Skip startup entirely and exec the container command (used by `make lint-mta-in`) |
 
 `EXEC_CMD` and `EXEC_CMD_ONLY` are read by the entrypoint script of the dev and `runtime-prod` images. The distroless image has no shell and no such script: it runs the server and nothing else.
 
@@ -282,7 +248,7 @@ Two more differences between the two commands. `%` is accepted in a MAIL FROM lo
 
 **Waiting for replies.** A peer that sends before it is asked is answered `554 5.5.0 Error: SMTP protocol synchronization` and disconnected, as Postfix does: bytes before the greeting, or already waiting behind `EHLO`/`HELO`, `STARTTLS` or `DATA` (a body sent before its `354`). Those are the points where what follows changes meaning, and where smuggled commands, HTTP requests aimed at port 25 and scripts that ignore replies show up. MAIL and RCPT sent together, or QUIT sent right behind a message, are accepted. Logged as a `reject` line with `reason=protocol_synchronization`.
 
-**MAIL and RCPT parameters.** `SIZE=`, `BODY=` and `SMTPUTF8` are honoured. `AUTH=`, `RET=` and `ENVID=` on MAIL, and `NOTIFY=` and `ORCPT=` on RCPT, are accepted and ignored: DSN and AUTH are not offered, but senders send these anyway, the Postfix image accepts them, and nothing here would act on them (this server sends no DSN and relays nowhere). They are counted in `pymta_ignored_parameters_total{parameter}` and named in `ignored_parameters=` on `session_closed`. Any other parameter is answered `555`, as Postfix does, including the ones that ask for a behaviour (`REQUIRETLS`, `BY=`, `HOLDFOR=`).
+**MAIL and RCPT parameters.** `SIZE=`, `BODY=` and `SMTPUTF8` are honoured. `AUTH=`, `RET=` and `ENVID=` on MAIL, and `NOTIFY=` and `ORCPT=` on RCPT, are accepted and ignored: DSN and AUTH are not offered, but senders send these anyway, the Postfix image accepted them, and nothing here would act on them (this server sends no DSN and relays nowhere). They are counted in `pymta_ignored_parameters_total{parameter}` and named in `ignored_parameters=` on `session_closed`. Any other parameter is answered `555`, as Postfix does, including the ones that ask for a behaviour (`REQUIRETLS`, `BY=`, `HOLDFOR=`).
 
 A HELO name with control characters or bytes that are not UTF-8 does not refuse the session: the offending characters are forwarded to the MDA as `?`, and `session_closed` keeps what was sent, escaped, in `helo=`.
 
@@ -337,9 +303,9 @@ There is no setting to drain a node: SIGTERM is the only way in, and a node that
 
 ### Where the defaults come from
 
-Each limit is set against what Postfix does for the same thing, since the two run side by side and a switchover should not change who gets served. `postconf -d` on the shipping image, versus what we ship:
+Each limit was set against what the removed Postfix image did for the same thing, so that moving from it does not change who gets served. `postconf -d` on that image, its `main.cf`, and what pymta ships:
 
-| | Postfix default | Our `main.cf` | pymta default |
+| | Postfix default | Postfix image `main.cf` | pymta default |
 |---|---|---|---|
 | Per-IP concurrent sessions | `smtpd_client_connection_count_limit` = 50 | **disabled** (`smtpd_client_event_limit_exceptions = static:all`) | a share of the total, no flag |
 | Per-IP session rate | `smtpd_client_connection_rate_limit` = 0 (off) | disabled | none, as Postfix |
@@ -349,7 +315,7 @@ Each limit is set against what Postfix does for the same thing, since the two ru
 | Command idle timeout | `smtpd_timeout` = 300 s | 300 s | 300 s |
 | Line length | `line_length_limit` = 2048 (wraps output) | 2048 | 65536 (accepts) |
 
-Two need explaining. Per-IP concurrency is a tightening, not a loosening: the shipping Postfix config turns per-client limits off entirely, so any per-source ceiling at all is stricter than production is today. In pymta a source's ceiling is its share of `PYMTA_MAX_SESSIONS_TOTAL`: `PYMTA_MAX_SHARE_PER_SOURCE` of it (0.1, so 12 of 120), and less once more than ten sources are present. Read the queue-flush note in the checklist below before lowering the total. Global concurrency is 120 sessions against Postfix's 100 processes, which is reasonable for one async process, but it sets the memory ceiling:
+Two need explaining. Per-IP concurrency is a tightening, not a loosening: the Postfix image turned per-client limits off entirely, so any per-source ceiling at all is stricter than it was. In pymta a source's ceiling is its share of `PYMTA_MAX_SESSIONS_TOTAL`: `PYMTA_MAX_SHARE_PER_SOURCE` of it (0.1, so 12 of 120), and less once more than ten sources are present. Read the queue-flush note in the checklist below before lowering the total. Global concurrency is 120 sessions against Postfix's 100 processes, which is reasonable for one async process, but it sets the memory ceiling:
 
 > **`PYMTA_MAX_CONCURRENT_DATA` (40) is the bound on memory.** Each message is held in RAM with no spool file, so messages in flight times the size cap is the heap. The session caps do not bound it: until it says DATA a connection costs a few kB, and at most about 400 kB (two line lengths and one read) if it keeps sending without waiting for replies.
 >
@@ -528,7 +494,7 @@ Without Loki the same reads work with `grep 'event=reject' | grep -o 'reason=[^ 
 
 Every variable pymta owns is namespaced: `PYMTA_*` for the SMTP server itself, `MDA_*` for the channel to the MDA. The only unprefixed names it reads are the four Postfix-image fallbacks listed below — `MAX_INCOMING_EMAIL_SIZE`, `MYHOSTNAME`, `ENABLE_PROXY_PROTOCOL` and `STARTTLS_CHAIN_FILES` — and each is read only when its prefixed counterpart is unset, so nothing else the Postfix image defines can change pymta's behaviour by accident. `MYORIGIN` and `MYDOMAIN` have no counterpart at all, because pymta never rewrites or completes an envelope address: it requires a fully-qualified one and rejects the rest.
 
-Four Postfix-image variables are still **read as fallbacks**, so one env file can drive both images through a switchover and pymta starts correctly against a file written for Postfix. The prefixed name always wins when both are set:
+Four Postfix-image variables are still **read as fallbacks**, so pymta starts correctly against an env file written for the Postfix image. The prefixed name always wins when both are set:
 
 | read as a fallback | preferred |
 |---|---|

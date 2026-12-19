@@ -897,6 +897,7 @@
   "This email prefix is not allowed for personal mailboxes. Please choose a different prefix.": "Этот префикс электронной почты не допускается для личных почтовых ящиков. Пожалуйста, выберите другой префикс.",
   "This event has been cancelled": "Это событие отменено",
   "This event has been cancelled by the organizer.": "Это событие было отменено организатором.",
+  "This file has no extension. Only open it if you trust the sender.": "У этого файла нет расширения. Открывайте его, только если доверяете отправителю.",
   "This file looks suspicious": "Этот файл выглядит подозрительным",
   "This is the mailbox owner, its access cannot be modified.": "Это владелец почтового ящика, его доступ не может быть изменён.",
   "This is the only admin of this mailbox, you cannot therefore modify its access.": "Это единственный администратор данного почтового ящика, поэтому вы не можете изменить доступ к нему.",

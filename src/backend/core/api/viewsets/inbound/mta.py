@@ -29,6 +29,7 @@ from core.mda.inbound import (
     deliver_inbound_message,
 )
 from core.mda.raw_mime import remove_mime_headers
+from core.mda.refusal import header_refusal
 from core.services.refused_recipients import record_refused_recipients
 
 logger = logging.getLogger(__name__)
@@ -315,8 +316,8 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
         - ``message/rfc822``: the body is the message, and the SMTP envelope
           (sender, recipients, client address…) rides in the JWT claims. An
           HTTP header caps what an envelope can hold (8190 bytes on gunicorn),
-          which about 100 recipients exceed. Kept for the Postfix milter and
-          for an mta-in older than this endpoint.
+          which about 100 recipients exceed. Kept for the mta-in images up to
+          v0.10.0 (pymta, and the removed Postfix image).
         - ``ENVELOPED_CONTENT_TYPE``: the body is the envelope as one line of
           JSON, a newline, then the message. The token's ``body_hash`` covers
           the whole body, so the envelope is authenticated exactly as the
@@ -389,12 +390,10 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
             _mta_session(mta_metadata),
         )
 
-        # Strip sender-supplied headers we own or authoritatively rewrite:
-        #  - ``X-StMsg-*``: our pipeline namespace (sender-auth etc.) — must not
-        #    be forgeable.
-        #  - ``Return-Path``: only the delivering MTA may write it (RFC 5321
-        #    §4.4); we rewrite it below from the real envelope MAIL FROM, so any
-        #    inbound copy is forged and must go first.
+        # Only the delivering MTA may write ``Return-Path`` (RFC 5321 §4.4): we
+        # write it below from the envelope MAIL FROM, so a sender's copy goes.
+        # ``X-StMsg-*`` is no longer read, but versions up to 0.10.0 read it
+        # as our verdicts: a sender's copy goes too, so a rollback is safe.
         raw_data = remove_mime_headers(
             raw_data, prefixes=["x-stmsg-"], names=["return-path"]
         )
@@ -425,13 +424,14 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
         # Cut inside the brackets, so a long sender keeps the closing one:
         # 256 octets with them (RFC 5321 section 4.5.3.1.3).
         return_path = f"<{sanitize_header(sender)[:254]}>" if sender else "<>"
+        starts_folded = raw_data[:1] in (b" ", b"\t")
         raw_data = (
             f"Return-Path: {return_path}\r\n"
             + _received_header(mta_metadata, timezone.now())
         ).encode("utf-8") + raw_data
 
         # Parse the email message once
-        parsed_email = parse_email(raw_data)
+        parsed_email = parse_email(raw_data, extensions=True)
         if parsed_email is None:
             # Sender-supplied malformed input; not an internal error.
             logger.warning("Failed to parse inbound email (returning 400)")
@@ -440,6 +440,23 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
                 {"status": "error", "detail": "Failed to parse email"},
                 status=status.HTTP_400_BAD_REQUEST,  # Bad request as email is malformed
             )
+
+        # Refused while pymta still holds the session, so the sender is told.
+        refusal = header_refusal(
+            parsed_email,
+            starts_folded=starts_folded,
+            accepted=frozenset(settings.MESSAGES_INBOUND_ACCEPTED_DEFECTS),
+        )
+        if refusal is not None:
+            logger.warning(
+                "Refused inbound email: %s [mta_session=%s]",
+                refusal["detail"],
+                _mta_session(mta_metadata),
+            )
+            return Response(
+                {"status": "error", **refusal}, status=status.HTTP_400_BAD_REQUEST
+            )
+        parsed_email.pop("_ext", None)
 
         # Structured SMTP envelope carried alongside the bytes while the
         # message is queued, for the pipeline (rspamd, autoreply). ``sender``

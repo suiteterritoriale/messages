@@ -53,7 +53,7 @@ dependencies = [
     "factory_boy==3.3.3",
     "gunicorn==25.3.0",
     "icalendar==7.3.0",
-    "jmap-email==0.3.0",
+    "jmap-email",
     "jsonschema==4.26.0",
     "nested-multipart-parser==1.6.0",
     "openai==2.54.0",
@@ -71,7 +71,7 @@ dependencies = [
     "redis==6.4.0",
     "requests==2.34.2",
     "sentry-sdk[django]==2.72.0",
-    "libpff-python==20231205",
+    "libpff-python==20261030",
     "url-normalize==2.2.1",
     "whitenoise==6.12.0",
     "prometheus-client==0.26.0",
@@ -109,6 +109,11 @@ dev = [
 [build-system]
 requires = ["uv_build>=0.12.0,<0.13.0"]
 build-backend = "uv_build"
+
+[tool.uv.sources]
+# In-tree, not from PyPI: dev, CI and prod run the jmap-email of the same
+# commit as the backend. Installed as a regular (non-editable) package.
+jmap-email = { path = "../jmap-email" }
 
 [tool.uv.build-backend]
 module-root = ""
@@ -174,6 +179,14 @@ extra-standard-library = ["tomllib"]
 "jmap_email.preview".msg = "Import from the top-level `jmap_email` package (shapes: `jmap_email.types`)."
 "jmap_email.addresses".msg = "Import from the top-level `jmap_email` package (shapes: `jmap_email.types`)."
 "jmap_email.filenames".msg = "Import from the top-level `jmap_email` package (shapes: `jmap_email.types`)."
+"jmap_email.multipart".msg = "Import from the top-level `jmap_email` package (shapes: `jmap_email.types`)."
+"jmap_email.header_section".msg = "Import from the top-level `jmap_email` package (shapes: `jmap_email.types`)."
+# One address parser: jmap_email's. The stdlib ones read a display name as an
+# address on some inputs (CVE-2023-27043) and disagree with ours on others.
+"email.utils.getaddresses".msg = "Parse addresses with `jmap_email.parse_addresses` / `parse_address` / `single_from_address`."
+"email.utils.parseaddr".msg = "Parse addresses with `jmap_email.parse_addresses` / `parse_address` / `single_from_address`."
+"email._header_value_parser".msg = "Parse addresses with `jmap_email.parse_addresses` / `parse_address` / `single_from_address`."
+"email.headerregistry".msg = "Parse addresses with `jmap_email.parse_addresses` / `parse_address` / `single_from_address`."
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/*" = ["S", "SLF"]

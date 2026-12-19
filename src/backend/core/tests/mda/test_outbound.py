@@ -1864,6 +1864,57 @@ def test_outgoing_dkim_check_passes_require_dnssec(mailbox_sender, require):
 
 
 @pytest.mark.django_db
+class TestSendMessageSender:
+    """The stored message names exactly one author, the message's sender."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, settings):
+        settings.MESSAGES_SPF_CHECK_OUTGOING = False
+        settings.MESSAGES_DKIM_VERIFY_OUTGOING = False
+
+    @staticmethod
+    def _with_from(mailbox_sender, from_lines):
+        message, sender_correspondent, _, _, _ = _create_spf_test_message(
+            mailbox_sender
+        )
+        message.blob = factories.BlobFactory(
+            mailbox=mailbox_sender,
+            content=from_lines.format(sender=sender_correspondent.email).encode()
+            + b"To: external@other.com\r\nSubject: Test\r\n\r\nBody\r\n",
+            content_type="message/rfc822",
+        )
+        message.save()
+        return message
+
+    @pytest.mark.parametrize(
+        "from_lines",
+        [
+            "From: {sender}, ceo@bank.example\r\n",
+            "From: {sender}; ceo@bank.example\r\n",
+            "From: {sender}\r\nFrom: ceo@bank.example\r\n",
+            "From: ceo@bank.example\r\n",
+        ],
+    )
+    @patch("core.mda.outbound.send_outbound_message")
+    def test_refused_without_the_sender_as_single_from(
+        self, mock_send_outbound, mailbox_sender, from_lines
+    ):
+        message = self._with_from(mailbox_sender, from_lines)
+        with pytest.raises(ValueError, match="does not match the raw message sender"):
+            outbound.send_message(message)
+        mock_send_outbound.assert_not_called()
+
+    @patch("core.mda.outbound.send_outbound_message")
+    def test_sent_with_the_sender_as_single_from(
+        self, mock_send_outbound, mailbox_sender
+    ):
+        message = self._with_from(mailbox_sender, "From: Sender <{sender}>\r\n")
+        mock_send_outbound.return_value = {"external@other.com": {"delivered": True}}
+        outbound.send_message(message)
+        assert mock_send_outbound.called
+
+
+@pytest.mark.django_db
 class TestSendMessageSPFCheck:
     """Test SPF check in send_message."""
 
