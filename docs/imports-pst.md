@@ -229,7 +229,8 @@ bodies.
 `PST_PLAN_VERSION`. A position saved under another version, by a run the
 deploy of a new plan interrupted, is dropped: the import starts again from
 the first message, and those delivered already are found by their
-Message-ID.
+Message-ID. Do not roll back to a version with another plan while an import
+runs: it would read the position under its own plan and skip messages.
 
 ### Flag and Label Mapping
 

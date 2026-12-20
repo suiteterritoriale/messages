@@ -2,19 +2,22 @@ options.fallback_charset: the charset of text that is not valid UTF-8 and has
 no charset, an unknown one, or a UTF-8 or ASCII one, used instead of the one
 CED detects from its content (text parts, RFC 2231 parameters, names in
 archives). An application that shows the message can then read such text
-exactly as rspamd scanned it. The /checkv2 reply names it, as configured, in
-"fallback_charset". Unset, nothing changes. A configuration loaded without it
-(from Lua, for one) leaves it as set: removing it takes a restart.
+exactly as rspamd scanned it. The /checkv2 reply names the one in force, as
+configured, in "fallback_charset". Unset, nothing changes. A configuration
+loaded without it (from Lua, for one) leaves it as set: removing it takes a
+restart. An unknown name also leaves the one set before.
 
 diff --git a/src/libmime/mime_encoding.c b/src/libmime/mime_encoding.c
 index 992cd2e..554ca2f 100644
 --- a/src/libmime/mime_encoding.c
 +++ b/src/libmime/mime_encoding.c
-@@ -797,6 +797,36 @@ rspamd_ced_name_substitute(const char *ced_name)
+@@ -797,6 +797,46 @@ rspamd_ced_name_substitute(const char *ced_name)
  	return ced_name;
  }
 
 +static char *fallback_charset = NULL;
++/* As configured, for the /checkv2 reply */
++static char *fallback_charset_name = NULL;
 +
 +gboolean
 +rspamd_mime_charset_set_fallback(const char *charset, rspamd_mempool_t *pool)
@@ -34,6 +37,8 @@ index 992cd2e..554ca2f 100644
 +
 +	g_free(fallback_charset);
 +	fallback_charset = canon ? g_strdup(canon) : NULL;
++	g_free(fallback_charset_name);
++	fallback_charset_name = canon ? g_strdup(charset) : NULL;
 +
 +	return TRUE;
 +}
@@ -44,10 +49,16 @@ index 992cd2e..554ca2f 100644
 +	return fallback_charset;
 +}
 +
++const char *
++rspamd_mime_charset_get_fallback_name(void)
++{
++	return fallback_charset_name;
++}
++
  const char *
  rspamd_mime_charset_find_by_content(const char *in, gsize inlen,
  									bool check_utf8)
-@@ -811,6 +841,10 @@ rspamd_mime_charset_find_by_content(const char *in, gsize inlen,
+@@ -811,6 +851,10 @@ rspamd_mime_charset_find_by_content(const char *in, gsize inlen,
  		}
  	}
 
@@ -62,7 +73,7 @@ diff --git a/src/libmime/mime_encoding.h b/src/libmime/mime_encoding.h
 index a6565b9..5c4f619 100644
 --- a/src/libmime/mime_encoding.h
 +++ b/src/libmime/mime_encoding.h
-@@ -91,6 +91,19 @@ gboolean rspamd_mime_to_utf8_byte_array(GByteArray *in,
+@@ -91,6 +91,24 @@ gboolean rspamd_mime_to_utf8_byte_array(GByteArray *in,
  void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
  										 struct rspamd_mime_text_part *text_part);
 
@@ -78,6 +89,11 @@ index a6565b9..5c4f619 100644
 + * The charset set by rspamd_mime_charset_set_fallback, or NULL
 + */
 +const char *rspamd_mime_charset_get_fallback(void);
++
++/**
++ * That charset as it was configured, or NULL
++ */
++const char *rspamd_mime_charset_get_fallback_name(void);
 +
  /**
   * Checks utf8 charset and normalize/validate utf8 string
@@ -157,8 +173,8 @@ index d695632..1c10608 100644
  	}
 
  	if (flags & RSPAMD_PROTOCOL_BASIC) {
-+		if (rspamd_mime_charset_get_fallback() != NULL) {
-+			ucl_object_insert_key(top, ucl_object_fromstring(task->cfg->fallback_charset),
++		if (rspamd_mime_charset_get_fallback_name() != NULL) {
++			ucl_object_insert_key(top, ucl_object_fromstring(rspamd_mime_charset_get_fallback_name()),
 +								  "fallback_charset", 0, false);
 +		}
 +

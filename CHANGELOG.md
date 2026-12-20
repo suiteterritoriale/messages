@@ -131,14 +131,11 @@ and this project adheres to
   6 and the other npm dependencies in the Keycloak theme
 - Bump the Maven dependencies of the bulk-role-membership Keycloak extension
 - Bump @gouvfr-lasuite/ui-components to 1.3.0
-- PST import: libpff-python 20261030 reads the recipients of mail without
-  transport headers (sent items); the sender is the mailbox sent on behalf
-  of, never the item's creator; Exchange, IMCEA and Lotus Notes addresses
-  are resolved; ANSI archives are read in their codepage; an RTF-only body
-  is kept as `message.rtf`; messages at the top of the archive are
-  imported. An import the upgrade interrupts starts again from its first
-  message. Do not roll back while one runs: the previous version would
-  misread its position and skip messages
+- PST import (libpff-python 20261030): recipients of sent items, the sender
+  sent on behalf of, Exchange, IMCEA and Lotus Notes addresses, ANSI
+  codepages, RTF-only bodies and top-level messages. An interrupted import
+  restarts from its first message; do not roll back while one runs. See
+  `docs/imports-pst.md`
 - Use the container IP as Host in the backend healthcheck
 - The published `mta-in-py` image is now the distroless build
   (`runtime-distroless-prod`): no shell, and no `EXEC_CMD` / `EXEC_CMD_ONLY`
@@ -180,12 +177,17 @@ and this project adheres to
   writes it
 - The Postfix inbound MTA image `mta-in`: run `mta-in-py`, which reads the
   Postfix image's variables when its `PYMTA_*` ones are unset (see
-  `src/mta-in/README.md`). Move the lines of `deploy/env/mta-in-py.local`
-  to `deploy/env/mta-in.local`. The `make *-mta-in-py` targets are now
+  `src/mta-in/README.md`). It no longer reads `deploy/env/mta-in.defaults`
+  and `deploy/env/mta-in.local`: move what it needs from the latter to
+  `deploy/env/mta-in-py.local`. The `make *-mta-in-py` targets are now
   `*-mta-in`
 
 ### Fixed
 
+- Keep senders and recipients whose display name is longer than 255
+  characters, and store a message with a Message-ID longer than a line
+  instead of retrying it until abandoned
+- An attachment type holding a line break made its download fail
 - An inbound or imported message whose date has an offset beyond ±15:59, or
   is outside the years 1-9999 once in UTC, is delivered instead of being
   retried until abandoned #855
@@ -252,19 +254,21 @@ and this project adheres to
   `docs/mail-parsing.md`
 - A file whose name has no extension downloads as
   `application/octet-stream`, and the app warns about it
-- `X-StMsg-*` headers in stored messages are no longer read: verdicts come
-  from `postmark` only, and the widget's Referer moves there. After the
-  upgrade, once the inbound queue holds nothing queued before it, run
-  `reparse_messages --apply`, then again with each `--resume-from` it
-  prints until it reports 0 threads. Stop the previous version's workers
-  first: one that delivers a widget message queued by this version drops
-  its Referer
+- The message frame and its print show the nodes DOMPurify checked, never
+  their HTML parsed again
+- `X-StMsg-*` headers in stored messages are no longer read, nor removed
+  from received mail: verdicts come from `postmark` only, and the widget's
+  Referer moves there. Stop the
+  previous version's workers, and once nothing queued before the upgrade
+  is left, run `reparse_messages --apply`, then with each `--resume-from`
+  it prints, until it reports 0 threads
 - Read headers written with white space before the colon (`Subject : x`):
   the app ended the headers there
 - Show only what rspamd 4.3.3 scanned: a part, name, charset or link
   readers may read otherwise is shown as an unnamed attachment, or not at
   all. Subjects and display names are on one line, without bidi controls.
-  `reparse_messages --apply` applies this to stored mail. See
+  `reparse_messages --apply` applies this to stored mail, the subjects of
+  sent mail aside. See
   `docs/mail-parsing.md`
 - The MPA image rebuilds ICU 76 with the fix for ICU-23165, and patches
   rspamd 4.3.3 to read invalid UTF-8 and base64 as the app does. A stock
@@ -397,10 +401,6 @@ and this project adheres to
 
 ### Fixed
 
-- Keep senders and recipients whose display name is longer than 255
-  characters, and store a message with a Message-ID longer than a line
-  instead of retrying it until abandoned
-- An attachment type holding a line break made its download fail
 - Fix a draft update / send race that could re-send an already delivered
   email, and keep the autosave out of the send window
 - Add the channel to messages sent through the submit API #794

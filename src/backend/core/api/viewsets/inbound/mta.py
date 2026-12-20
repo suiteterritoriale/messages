@@ -28,7 +28,7 @@ from core.mda.inbound import (
     check_local_recipients,
     deliver_inbound_message,
 )
-from core.mda.raw_mime import remove_mime_headers
+from core.mda.raw_mime import remove_return_path
 from core.mda.refusal import header_refusal
 from core.services.refused_recipients import record_refused_recipients
 
@@ -392,11 +392,7 @@ class InboundMTAViewSet(viewsets.GenericViewSet):
 
         # Only the delivering MTA may write ``Return-Path`` (RFC 5321 §4.4): we
         # write it below from the envelope MAIL FROM, so a sender's copy goes.
-        # ``X-StMsg-*`` is no longer read, but versions up to 0.10.0 read it
-        # as our verdicts: a sender's copy goes too, so a rollback is safe.
-        raw_data = remove_mime_headers(
-            raw_data, prefixes=["x-stmsg-"], names=["return-path"]
-        )
+        raw_data = remove_return_path(raw_data)
 
         def sanitize_header(header: str) -> str:
             # NUL and TAB alongside CR/LF: pymta forbids all four in these

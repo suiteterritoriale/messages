@@ -19,7 +19,7 @@ from dkim.util import parse_tag_value
 
 from core.enums import DKIMAlgorithmChoices
 from core.mda import signing
-from core.mda.raw_mime import remove_mime_headers
+from core.mda.raw_mime import remove_return_path
 from core.mda.signing import generate_dkim_key, sign_message_dkim, verify_message_dkim
 from core.models import DKIMKey, Mailbox, MailDomain
 from core.services.dns.resolver import (
@@ -1404,13 +1404,16 @@ def test_present_sender_is_signed_without_the_extra_entry(signing_domain):
 
 @pytest.mark.django_db
 def test_signature_survives_our_inbound_header_stripping(signing_domain):
-    """The inbound MTA endpoint strips X-StMsg-* and Return-Path, and prepends
-    Return-Path and Received: our signature must still verify after that."""
+    """The inbound MTA endpoint strips Return-Path and prepends Return-Path
+    and Received, instances up to 0.10.0 also strip X-StMsg-*: our signature
+    must still verify after that."""
     mail_domain, record = signing_domain
     signed = sign_message_dkim(_RAW_TO_SIGN, mail_domain) + b"\r\n" + _RAW_TO_SIGN
-    received = (
+    trace = (
         b"Return-Path: <test@example.com>\r\nReceived: from mx by mx.example.com\r\n"
-        + remove_mime_headers(signed, prefixes=["x-stmsg-"], names=["return-path"])
     )
+    received = trace + remove_return_path(b"Return-Path: <a@b>\r\n" + signed)
+    by_old_instance = trace + signed.replace(b"X-StMsg-Sender-Auth: none\r\n", b"")
 
     assert _verify(received, record) == "example.com"
+    assert _verify(by_old_instance, record) == "example.com"

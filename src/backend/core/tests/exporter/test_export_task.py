@@ -1671,6 +1671,29 @@ def test_strip_stale_headers_drops_a_cr_led_fold_of_a_stripped_header():
     assert imported_flags == {"is_unread": False}
 
 
+@pytest.mark.parametrize(
+    ("raw", "stripped"),
+    [
+        # An mbox line is skipped by the parser: the folds after it are
+        # still the stripped header's.
+        (
+            b"Subject: s\nStatus: RO\nFrom x\n fold\n\rcr\n\nbody\n",
+            b"Subject: s\nFrom x\n\nbody\n",
+        ),
+        # The parser ends the headers at a line that is no field: the rest
+        # is body, kept.
+        (
+            b"Subject: s\nno field\nStatus: RO\n\nbody\n",
+            b"Subject: s\nno field\nStatus: RO\n\nbody\n",
+        ),
+        # A lone CR before the colon is a space to the parser.
+        (b"Status\r: RO\nSubject: s\n\nbody\n", b"Subject: s\n\nbody\n"),
+    ],
+)
+def test_strip_stale_headers_reads_lines_as_the_parser(raw, stripped):
+    assert _strip_stale_headers(raw) == stripped
+
+
 def test_strip_stale_headers_two_lone_crs_do_not_end_the_headers():
     """The parser reads the headers after "\\r\\r": they are stripped too."""
     raw = b"Subject: x\r\rY: z\nX-Gmail-Labels: Trash, Starred\n\nbody\n"

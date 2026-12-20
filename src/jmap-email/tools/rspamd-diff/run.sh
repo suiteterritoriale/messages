@@ -7,7 +7,7 @@ set -eu
 msgdir=$(cd "$1" && pwd)
 out=${2:-$msgdir.rspamd.jsonl}
 here=$(cd "$(dirname "$0")" && pwd)
-image=rspamd/rspamd:4.3.3
+image=rspamd/rspamd:4.3.3@sha256:03afc1fc363b96d4bfa54dabed7af312428dc1ceaf04761859f07ad047d07581
 
 # As the caller, so files only the caller may read are read.
 docker run --rm --user "$(id -u):$(id -g)" \

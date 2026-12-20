@@ -1,0 +1,95 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { Message } from "@/features/api/gen/models";
+import usePrint from "./use-print";
+
+vi.mock("react-i18next", () => ({
+    useTranslation: () => ({ t: (key: string) => key, i18n: { resolvedLanguage: "en" } }),
+}));
+
+const MESSAGE = {
+    id: "m1",
+    subject: "Hello",
+    sender: { name: "Ann", email: "ann@a.example" },
+    to: [{ contact: { name: null, email: "bob@b.example" } }],
+    cc: [],
+    bcc: [],
+    sent_at: "2026-01-01T10:00:00Z",
+    created_at: "2026-01-01T10:00:00Z",
+} as unknown as Message;
+
+/** A window.open window whose document is parsed from what is written. */
+function fakeWindow() {
+    const printed = document.implementation.createHTMLDocument("");
+    let written = "";
+    const doc = {
+        write: (html: string) => { written += html; },
+        close: () => {
+            const parsed = new DOMParser().parseFromString(written, "text/html");
+            printed.replaceChild(printed.importNode(parsed.documentElement, true), printed.documentElement);
+        },
+        querySelector: (selector: string) => printed.querySelector(selector),
+    };
+    return { printed, window: { document: doc, addEventListener: vi.fn(), close: vi.fn(), print: vi.fn() } };
+}
+
+function renderPrint(): (message: Message) => void {
+    let print: ((message: Message) => void) | undefined;
+    const Probe = () => {
+        print = usePrint().print;
+        return null;
+    };
+    const root = createRoot(document.createElement("div"));
+    act(() => root.render(<Probe />));
+    return print!;
+}
+
+describe("usePrint", () => {
+    let frame: HTMLIFrameElement;
+
+    beforeEach(() => {
+        const container = document.createElement("div");
+        container.id = "thread-message-m1";
+        frame = document.createElement("iframe");
+        frame.className = "thread-message__body";
+        container.append(frame);
+        document.body.append(container);
+    });
+
+    afterEach(() => {
+        document.body.replaceChildren();
+        vi.restoreAllMocks();
+    });
+
+    it("prints copies of the nodes shown, not their HTML parsed again", () => {
+        const shown = frame.contentDocument!;
+        const table = shown.createElement("table");
+        const paragraph = shown.createElement("p");
+        paragraph.textContent = "in a table";
+        // A tree no HTML parses to: a p child of a table.
+        table.append(paragraph);
+        shown.body.append(table);
+        const { printed, window: printWindow } = fakeWindow();
+        vi.spyOn(window, "open").mockReturnValue(printWindow as unknown as Window);
+
+        renderPrint()(MESSAGE);
+
+        const body = printed.querySelector(".body")!;
+        expect(body.childNodes.length).toBe(shown.body.childNodes.length);
+        body.childNodes.forEach((node, index) => expect(node.isEqualNode(shown.body.childNodes[index])).toBe(true));
+        expect(body.querySelector("table > p")!.textContent).toBe("in a table");
+        expect(body.firstChild).not.toBe(table);
+        // The message stays shown.
+        expect(shown.body.firstChild).toBe(table);
+        expect(printed.querySelector('meta[http-equiv="Content-Security-Policy"]')!.getAttribute("content"))
+            .toContain("default-src 'none'");
+        expect(printed.body.textContent).toContain("Hello");
+    });
+
+    it("prints nothing for an empty message", () => {
+        const open = vi.spyOn(window, "open");
+        renderPrint()(MESSAGE);
+        expect(open).not.toHaveBeenCalled();
+    });
+});

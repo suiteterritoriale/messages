@@ -19,7 +19,7 @@ overrides the same variable in `.defaults`:
 - `frontend.defaults` - Frontend configuration
 - `postgresql.defaults` - PostgreSQL database configuration
 - `keycloak.defaults` - Keycloak configuration
-- `mta-in.defaults` - Inbound mail server settings (pymta)
+- `mta-in-py.defaults` - Inbound mail server settings (pymta)
 - `socks-proxy.defaults` - SOCKS proxy used for outbound delivery
 - `crowdin.defaults` - Translation service configuration
 
@@ -860,7 +860,7 @@ The application uses environment files located in `deploy/env/` for different se
 - `frontend.defaults` - Frontend configuration
 - `postgresql.defaults` - PostgreSQL database configuration
 - `keycloak.defaults` - Keycloak configuration
-- `mta-in.defaults` - Inbound mail server settings (pymta)
+- `mta-in-py.defaults` - Inbound mail server settings (pymta)
 - `socks-proxy.defaults` - SOCKS proxy used for outbound delivery
 - `crowdin.defaults` - Translation service configuration
 

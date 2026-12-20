@@ -19,7 +19,7 @@ diff --git a/src/libmime/mime_parser.c b/src/libmime/mime_parser.c
 +		 * the same bytes as the whole data
 +		 * when nothing follows the padding
 +		 */
-+		const char *pad = memchr(part->raw_data.begin, '=', part->raw_data.len);
++		const char *pad = part->raw_data.len ? memchr(part->raw_data.begin, '=', part->raw_data.len) : NULL;
 +
  		parsed = rspamd_fstring_sized_new(part->raw_data.len / 4 * 3 + 12);
  		rspamd_cryptobox_base64_decode(part->raw_data.begin,

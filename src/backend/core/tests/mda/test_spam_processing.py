@@ -14,6 +14,7 @@ import requests
 from jmap_email import parse_email
 
 from core import enums, factories, models
+from core.mda import spam
 from core.mda.inbound import deliver_inbound_message
 from core.mda.inbound_pipeline import (
     Decision,
@@ -153,6 +154,7 @@ class TestRspamdSpamCheck:
         self, mock_post, caplog, reported, logged
     ):
         """rspamd must read text with no usable charset as the app shows it."""
+        spam._reported_fallback_charsets.clear()  # pylint: disable=protected-access
         reply = {"action": "no action", "score": 0.0}
         if reported is not None:
             reply["fallback_charset"] = reported
@@ -163,6 +165,23 @@ class TestRspamdSpamCheck:
         assert (action, error) == ("no action", None)
         errors = [r for r in caplog.records if "fallback_charset" in r.getMessage()]
         assert bool(errors) is logged
+
+    @patch("core.mda.spam.requests.post")
+    def test_a_wrong_fallback_charset_is_logged_once(self, mock_post, caplog):
+        """Each error is a Sentry event: one per value, not per message."""
+        spam._reported_fallback_charsets.clear()  # pylint: disable=protected-access
+        replies = [
+            {"action": "no action", "score": 0.0},
+            {"action": "no action", "score": 0.0},
+            {"action": "no action", "score": 0.0, "fallback_charset": "shift_jis"},
+        ]
+        mock_post.side_effect = [Mock(json=Mock(return_value=r)) for r in replies]
+
+        for _ in replies:
+            call_rspamd(b"raw", {"rspamd_url": "http://rspamd"})
+
+        errors = [r for r in caplog.records if "fallback_charset" in r.getMessage()]
+        assert [r.args[0] for r in errors] == [None, "shift_jis"]
 
     @override_settings(SPAM_CONFIG={"rspamd_url": "http://rspamd:8010/_api"})
     @patch("core.mda.spam.requests.post")

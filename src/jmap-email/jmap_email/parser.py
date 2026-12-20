@@ -133,6 +133,10 @@ class _Part(Message):
         # of a leaf part as sent.
         self.transfer_encoding: str | None = None
         self.raw_body = b""
+        # Where that body is in the body of ``tree``, which a message's
+        # root part holds.
+        self.span = (0, 0)
+        self.tree: _Tree | None = None
         # A leaf whose body the spam filter may decode and we do not
         # (``_fill``): it is not shown.
         self.undecodable = False
@@ -144,6 +148,17 @@ class _Part(Message):
         self.own_defects: list[str] | None = None
         # Its ``Content-Disposition``, once read.
         self.disposition: dispositions.Disposition | None = None
+        # Its fields by lowercased name, in order, as ``_part_with_fields``
+        # sets them: they are not changed after.
+        self.fields: dict[str, list[tuple[str, str]]] = {}
+
+    def get(self, name, failobj=None):
+        """``Message.get``, read from ``fields``: a lookup would otherwise
+        read all the part's fields."""
+        found = self.fields.get(name.lower())
+        if not found:
+            return failobj
+        return self.policy.header_fetch_parse(*found[0])
 
 
 def _part_with_fields(fields: list[tuple[str, str]]) -> _Part:
@@ -152,12 +167,13 @@ def _part_with_fields(fields: list[tuple[str, str]]) -> _Part:
     part = _Part()
     for name, value in fields:
         part.set_raw(name, value)
+        part.fields.setdefault(name.lower(), []).append((name, value))
     return part
 
 
 def _field_values(part: _Part, name: str) -> list[str]:
     """The values of the ``name`` fields of ``part``, as written."""
-    return [str(v) for k, v in part.raw_items() if k.lower() == name]
+    return [value for _, value in part.fields.get(name, ())]
 
 
 def _unfold(value: str) -> str:
@@ -265,6 +281,7 @@ def _fill(
     media = part.media = _content_type(part) if part.media is None else part.media
     if media is None or media.type != "multipart":
         data = part.raw_body = tree.body[start:end]
+        part.span = (start, end)
         part.set_payload(data.decode("ascii", "surrogateescape"))
         encoded = bool(not encodings and inherited and multipart.looks_base64(data))
         if encoded:
@@ -282,7 +299,7 @@ def _fill(
     part.parts_left_out = True
     if depth > tree.options.max_mime_nesting_depth:
         logger.warning(
-            "MIME nesting depth %d exceeds limit %d; parts dropped",
+            "MIME nesting depth %d exceeds limit %d; parts not read",
             depth,
             tree.options.max_mime_nesting_depth,
         )
@@ -331,7 +348,7 @@ def _fill(
     for part_start, part_end in found.parts:
         if tree.parts >= tree.options.max_mime_parts:
             logger.warning(
-                "MIME part count exceeds limit %d; parts dropped",
+                "MIME part count exceeds limit %d; parts not read",
                 tree.options.max_mime_parts,
             )
             part.structure_defects.append("MimePartLimitDefect")
@@ -378,7 +395,8 @@ def _read_message(
     """
     fields, body, section_defects = read_header_section(raw, options.max_header_fields)
     message = _part_with_fields(fields)
-    _fill(message, _Tree(body, options), 0, len(body), 0)
+    message.tree = _Tree(body, options)
+    _fill(message, message.tree, 0, len(body), 0)
     return message, section_defects
 
 
@@ -394,11 +412,14 @@ def _strip_nul_bytes(text: str) -> str:
     return text.replace("\x00", "") if text else ""
 
 
+_SURROGATE_ESCAPED = re.compile("[\udc80-\udcff]")
+
+
 def _repair_surrogate_escaped(text: str) -> str:
     """Read the raw 8-bit header bytes the stdlib keeps as surrogates
     (U+DC80..U+DCFF) as rspamd reads them: UTF-8, each byte that is no
     UTF-8 as U+FFFD (``encoded_words.raw_text``)."""
-    if not any(0xDC80 <= ord(c) <= 0xDCFF for c in text):
+    if not _SURROGATE_ESCAPED.search(text):
         return text
     try:
         as_bytes = text.encode("utf-8", errors="surrogateescape")
@@ -833,7 +854,9 @@ def _has_current_domain(text: str) -> bool:
     domain, so its DMARC check cannot fail where we show ``bank.test``. A
     byte that is no UTF-8 leaves no domain to check. A domain that IDNA
     maps to another (``bank\\u200b.test`` to ``bank.test``) shows as one
-    and is checked as the other.
+    and is checked as the other: only case may differ, and a U-label is
+    NFC (RFC 5891 §5.3), which ``lower()`` alone lets through for the
+    Kelvin, Ångström and Ohm signs (``ban\\u212a.test``).
     """
     domain = _split_comments(text)[0].rpartition("@")[2]
     domain = domain.strip(_FOLDING_WHITE_SPACE)
@@ -849,7 +872,11 @@ def _has_current_domain(text: str) -> bool:
         return True
     a_label = normalize_domain(domain)
     try:
-        return a_label.isascii() and idna.decode(a_label) == domain.lower()
+        return (
+            a_label.isascii()
+            and unicodedata.is_normalized("NFC", domain)
+            and idna.decode(a_label) == domain.lower()
+        )
     except idna.IDNAError:
         return False
 
@@ -880,11 +907,12 @@ _QUOTED_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*(?:"|\\?\Z)', re.DOTALL)
 
 
 def _address_count(value: str) -> int:
-    """How many addresses rspamd 4.3.3 reads in the address list *value*:
-    in each entry, outside quoted-strings and comments, one per ``<…>``
-    pair (``John <j@x.test> <k@y.test>`` is two), else one if it holds an
-    ``@`` or a ``<``, whether they give a mailbox or not (``a@x.test, <>``
-    is two)."""
+    """How many addresses the address list *value* holds, counted close to
+    rspamd 4.3.3: in each entry, outside quoted-strings and comments, one
+    per ``<…>`` pair (``John <j@x.test> <k@y.test>`` is two), else one if it
+    holds an ``@`` or a ``<``, whether they give a mailbox or not
+    (``a@x.test, <>`` is two). rspamd counts ``<ceo@bank.test> x@evil.test``
+    as two, this one: that entry gives no mailbox, so no From is shown."""
     count = 0
     for entry in _scan_address_list(value)[0]:
         text = _split_comments(value[entry.start : entry.end])[0]
@@ -894,7 +922,8 @@ def _address_count(value: str) -> int:
     return count
 
 
-_ANGLE_PAIR_RE = re.compile(r"<[^>]*>")
+# Not ``<[^>]*>``: from each "<" with no ">" after, a scan to the end.
+_ANGLE_PAIR_RE = re.compile(r"<[^<>]*>")
 
 
 def _addr_spec(text: str) -> str | None:
@@ -1179,14 +1208,11 @@ _MIME_RELEVANT_HEADERS = frozenset(
 
 
 def _iter_mime_header_values(part: Message):
-    """Yield ``(name, raw_value)`` for the MIME-structural headers."""
-    try:
-        items = list(part.items())
-    except Exception:  # pylint: disable=broad-exception-caught
-        return
-    for name, value in items:
-        if str(name).lower() in _MIME_RELEVANT_HEADERS:
-            yield str(name), str(value)
+    """Yield ``(name, value)`` for the MIME-structural headers, values as
+    ``Message.items`` gives them."""
+    for key in _MIME_RELEVANT_HEADERS:
+        for name, value in cast(_Part, part).fields.get(key, ()):
+            yield name, str(part.policy.header_fetch_parse(name, value))
 
 
 # Content types whose payload this parser reports as one opaque
@@ -1293,9 +1319,22 @@ def _media_key(media: multipart.MediaType | None) -> tuple[Any, ...] | None:
     return (media.type, media.subtype, tuple(params))
 
 
-def _collect_ambiguity_defects(
-    part: Message, defects: list[str], options: ParseOptions
-) -> None:
+_COMMENT_RE = re.compile(r"\([^()]*\)")
+
+
+def _unread_media_key(value: str) -> tuple[str, str, str] | None:
+    """A ``Content-Type`` we cannot read, as a lenient reader may take it:
+    its type and subtype before any ";" or comment, then the rest as
+    written. None when it names no type: no reader takes one from it."""
+    text = " ".join(_COMMENT_RE.sub(" ", _unfold(value)).split())
+    head, _, rest = text.partition(";")
+    kind, slash, subtype = head.partition("/")
+    if not (slash and kind.strip() and subtype.strip()):
+        return None
+    return (kind.strip().lower(), subtype.strip().lower(), rest.strip())
+
+
+def _collect_ambiguity_defects(part: Message, defects: list[str]) -> None:
     """Record MIME constructs that different parsers resolve differently.
 
     None of these stop us producing output: where readers differ, we show
@@ -1319,7 +1358,10 @@ def _collect_ambiguity_defects(
     # (``_content_type``, ``multipart.transfer_encoding``).
     if len(content_types) > 1:
         defects.append("DuplicateContentTypeDefect")
-        keys = {_media_key(multipart.media_type(_unfold(v))) for v in content_types}
+        keys = {
+            _media_key(multipart.media_type(_unfold(v))) or _unread_media_key(v)
+            for v in content_types
+        }
         if len(keys) > 1:
             defects.append("ConflictingContentTypeDefect")
     if len(encodings) > 1:
@@ -1448,13 +1490,13 @@ def _collect_ambiguity_defects(
         defects.append("ConflictingAttachmentExtensionDefect")
 
 
-def _part_defects(part: Message, options: ParseOptions) -> list[str]:
+def _part_defects(part: Message) -> list[str]:
     """The defects of ``part`` itself, not of the parts in it: those of its
     structure, then the ambiguities found in it."""
     leaf = cast(_Part, part)
     if leaf.own_defects is None:
         leaf.own_defects = list(leaf.structure_defects)
-        _collect_ambiguity_defects(part, leaf.own_defects, options)
+        _collect_ambiguity_defects(part, leaf.own_defects)
     return leaf.own_defects
 
 
@@ -1511,25 +1553,30 @@ def _scanned_as_other_type(
     - text/plain named ``*.htm(l)``, or starting with enough HTML markup, is
       parsed as HTML: the text of its comments and attributes is not
       scanned;
-    - text/plain or text/html with more than one control byte in 32 is
-      binary data: rspamd reads no text in a part without Content-Type
-      when its first 4 KB are, nor in a text part over its first 64 KB
-      when lua_magic finds a file format in it.
+    - text/plain or text/html named with another extension than txt,
+      htm or html is a file: rspamd reads no text in a part named as the
+      format it starts with (``%PDF-``, ``BEGIN:VCALENDAR``...), nor in one
+      named ``*.zip`` where it finds an archive;
+    - so is one holding a control byte: rspamd reads no text in binary
+      data, nor in a part where it finds an archive (one starting with
+      ``PK\\x03\\x04``, or with ``MZ`` and ending with a zip), and every
+      archive holds one.
 
-    It checks more than rspamd does (every name a reader may pick, no
-    "looks like text" test first, binary whatever the format), which only
-    makes more parts files."""
+    It checks more than rspamd does (every name a reader may pick, any
+    extension, any control byte), which only makes more parts files."""
     if part_type in {"message/rfc822", "message/global"}:
+        return None
+    if _named_as_message(part):
+        return "PartNamedAsMessageDefect"
+    if part_type not in {"text/plain", "text/html"}:
         return None
     extensions = {
         dispositions.checked_extension(name)
         for name in dispositions.names(_disposition_fields(part), _type_fields(part))
     }
-    if b"eml" in extensions:
-        return "PartNamedAsMessageDefect"
-    if part_type in {"text/plain", "text/html"} and (
-        _is_binary((body or b"")[:4096]) or _is_binary((body or b"")[:65536])
-    ):
+    if extensions - {None, b"txt", b"htm", b"html"}:
+        return "TextNamedAsFileDefect"
+    if _is_binary(body or b""):
         return "BinaryTextDefect"
     if part_type != "text/plain":
         return None
@@ -1540,14 +1587,121 @@ def _scanned_as_other_type(
     return "PlainTextReadAsHtmlDefect" if weight >= _HTML_WEIGHT else None
 
 
+def _named_as_message(part: _Part) -> bool:
+    """Whether a name of ``part`` ends in ``.eml``, which rspamd parses as
+    a message (lua_magic's ``detect_mime_part``)."""
+    return any(
+        dispositions.checked_extension(name) == b"eml"
+        for name in dispositions.names(_disposition_fields(part), _type_fields(part))
+    )
+
+
+# rspamd's max_mime_parts and max_nested (mime_parser.c).
+_RSPAMD_MAX_PARTS = 10000
+_RSPAMD_MAX_NESTED = 64
+
+
+class _Count:
+    """What ``_count_parts`` may still count and decode."""
+
+    def __init__(self, parts: int, decoded: int):
+        self.parts = parts
+        self.decoded = decoded
+
+
+def _rspamd_part_limit_reached(message: _Part) -> bool:
+    """Whether rspamd 4.3.3 reads ``_RSPAMD_MAX_PARTS`` parts in ``message``:
+    past them, it scans none of the next ones.
+
+    It parses the decoded body of a ``message/*`` part, or of one named
+    ``*.eml``, as a message, and counts its parts with the others (the
+    delivery reports it reads as text too: that only counts more). One
+    not encoded is split in the body it is in, so nesting costs no new
+    pass. One we do not decode (``_Part.undecodable``), damaged
+    quoted-printable, or decoding more than three times the size of
+    ``message``, counts as reaching the limit. Base64 shrinks by a
+    quarter, so carried messages in base64 decode to less than that,
+    however nested."""
+    tree = cast(_Tree, message.tree)
+    left = _Count(_RSPAMD_MAX_PARTS, 3 * len(tree.body))
+    _count_parts(message, tree, left, 0, owned=False)
+    return left.parts <= 0
+
+
+def _count_parts(
+    part: _Part, tree: _Tree, left: _Count, depth: int, owned: bool
+) -> None:
+    """Count ``part``, and the parts rspamd reads in it, off ``left``. The
+    body of a carried message is dropped once split when ``owned``: the
+    tree is ours, not the one shown."""
+    if depth > _RSPAMD_MAX_NESTED or left.parts <= 0:
+        return
+    left.parts -= 1
+    if part.is_multipart():
+        for child in cast(list[_Part], part.get_payload()):
+            _count_parts(child, tree, left, depth + 1, owned)
+        return
+    if not (_part_type(part).startswith("message/") or _named_as_message(part)):
+        return
+    if part.undecodable:
+        # rspamd may decode it (uuencode, "base64;"): its parts are unknown.
+        left.parts = 0
+        return
+    start, end = part.span
+    decoded = None
+    if part.transfer_encoding == "base64":
+        decoded = multipart.decode_base64(part.raw_body)
+        if decoded is None:
+            # Decoders differ only in its last bytes, where rspamd may end
+            # one more part.
+            decoded = cast(bytes, multipart.decode_base64(part.raw_body, True))
+            left.parts -= 1
+    elif part.transfer_encoding == "quoted-printable":
+        decoded = multipart.decode_quoted_printable(part.raw_body)
+        if decoded is None:
+            # Damaged, decoders read it each their own way.
+            left.parts = 0
+            return
+    if decoded is not None:
+        if len(decoded) > left.decoded:
+            left.parts = 0
+            return
+        left.decoded -= len(decoded)
+        tree = _Tree(decoded, tree.options)
+        start, end = 0, len(decoded)
+    if owned:
+        part.raw_body = b""
+    # The header section ends at the first empty line, at the latest.
+    lf = tree.body.find(b"\n\n", start, end)
+    cut = end if lf < 0 else lf + 2
+    crlf = tree.body.find(b"\n\r\n", start, cut)
+    cut = cut if crlf < 0 else crlf + 3
+    fields, rest, _ = read_header_section(
+        tree.body[start:cut], tree.options.max_header_fields
+    )
+    if tree.lines is None:
+        tree.lines = multipart.Lines(tree.body)
+    inner = _part_with_fields(fields)
+    inner.tree = _Tree(
+        tree.body,
+        replace(
+            tree.options,
+            max_mime_parts=left.parts,
+            max_mime_nesting_depth=_RSPAMD_MAX_NESTED - depth,
+        ),
+    )
+    inner.tree.lines = tree.lines
+    _fill(inner, inner.tree, cut - len(rest), end, 0)
+    _count_parts(inner, inner.tree, left, depth + 1, owned=True)
+
+
 # rspamd_mime_part_data_is_binary: the controls other than tab, the line
 # breaks, and ESC, SO and SI, which ISO-2022 charsets use.
 _BINARY_BYTES = bytes([*range(0x09), *range(0x10, 0x1B), *range(0x1C, 0x20), 0x7F])
 
 
 def _is_binary(data: bytes) -> bool:
-    """rspamd's test: more than one byte in 32 is such a control."""
-    return (len(data) - len(data.translate(None, _BINARY_BYTES))) * 32 > len(data)
+    return len(data.translate(None, _BINARY_BYTES)) < len(data)
 
 
 def _is_inline_media_type(content_type: str) -> bool:
@@ -1626,7 +1780,7 @@ def _get_part_info(part: Message, options: ParseOptions) -> dict[str, Any]:
         if part.is_multipart()
         else _scanned_as_other_type(cast(_Part, part), part_type, body)
     )
-    defects = _part_defects(part, options) + ([scanned_as] if scanned_as else [])
+    defects = _part_defects(part) + ([scanned_as] if scanned_as else [])
 
     # The label the text is read with, None when there is no reading it.
     charset_label = multipart.charset_param(media) if media else ""
@@ -2556,13 +2710,13 @@ def parse_email(
     -------
     dict or None
         A JMAP Email object on success (see module docstring for the
-        property table). ``None`` when the input cannot be parsed at
-        all (empty bytes, wrong type, stdlib producing no
-        :class:`email.message.Message`, an unhandled exception during
-        the walk). Every failure is logged at WARNING level.
+        property table). ``None`` for empty or non-bytes input, a header
+        field or section over ``options``' caps (WARNING), or an
+        unexpected error (ERROR, with its traceback). An error in the
+        body walk is ``BodyStructureWalkError`` instead.
 
         Recoverable damage (a salvageable malformed header, an unknown
-        encoding, etc.) does **not** trigger ``None`` — it surfaces in
+        encoding, etc.) does **not** trigger ``None``: it surfaces in
         ``result["_ext"]["defects"]`` so callers can flag the message
         while still using its parsed fields.
     """
@@ -2603,7 +2757,7 @@ def _parse_email(
 
     Returns:
         Dict of parsed fields, or ``None`` on fundamental parse failure
-        (logged at WARNING level). Never raises.
+        (logged, see ``parse_email``). Never raises.
     """
     if not raw_email_bytes or not isinstance(raw_email_bytes, bytes):
         logger.warning(
@@ -2836,8 +2990,12 @@ def _parse_email(
                 "BodyStructureWalkError" in defects
             )
             for part in message.walk():
-                defects.extend(_part_defects(part, options))
+                defects.extend(_part_defects(part))
                 withheld = withheld or part.parts_left_out
+            if "MimePartLimitDefect" not in defects and _rspamd_part_limit_reached(
+                message
+            ):
+                defects.append("MimePartLimitDefect")
             _collect_message_ambiguity_defects(message, defects)
 
             ext: dict[str, Any] = {"defects": defects, "withheld": withheld}

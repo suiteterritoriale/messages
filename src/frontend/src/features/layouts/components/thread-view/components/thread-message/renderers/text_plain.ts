@@ -1,21 +1,17 @@
 /**
  * Renderer for text/plain body parts.
  *
- * Converts plain text to HTML by escaping special characters
- * and wrapping in a paragraph with appropriate styling for whitespace preservation.
+ * Wraps plain text in a paragraph with appropriate styling for whitespace
+ * preservation. The text is set as textContent: it is never parsed as HTML.
  */
 
-/**
- * Render a text/plain body part to HTML.
- * Escapes the content using browser-native textContent for safe XSS prevention.
- */
-export function renderTextPlain(content: string): string {
+/** The paragraph of a text/plain body part, in `doc`. */
+export function textPlainNode(doc: Document, content: string): HTMLElement | null {
     if (!content) {
-        return "";
+        return null;
     }
-    const paragraph = document.createElement("p");
+    const paragraph = doc.createElement("p");
     paragraph.textContent = content;
     paragraph.classList.add("text-plain-content");
-    return paragraph.outerHTML;
+    return paragraph;
 }
-

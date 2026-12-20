@@ -90,4 +90,5 @@ def read_header_section(
             break
         pos = end
     stored = [stored_field(name, b"".join(lines)) for name, lines in fields]
-    return stored, raw[pos:], defects
+    # Each named once, however many lines have it.
+    return stored, raw[pos:], list(dict.fromkeys(defects))

@@ -10,6 +10,7 @@ import sys
 from datetime import datetime
 from datetime import timezone as dt_timezone
 from email.header import Header
+from email.message import Message
 
 import pytest
 
@@ -764,19 +765,12 @@ This is a test email body.
 
     def test_parse_email_with_nul_bytes(self):
         """PostgreSQL text fields cannot store NUL (0x00) bytes. rspamd drops
-        them from a header value; a body shows each as U+FFFD."""
+        them from a header value; a body holding one is binary data, no
+        text."""
         head = b"Subject: Test\x00Subject\x00With\x00NUL\nFrom: a@b.c\nTo: d@e.f\n\n"
-        raw = head + b"Body\x00with\x00NUL\x00bytes." + b" more text" * 10
-        parsed = parse_email(raw)
+        parsed = parse_email(head + b"The body" + b" more text" * 100 + b"\x00")
         assert parsed is not None
         assert parsed["subject"] == "TestSubjectWithNUL"
-        assert len(parsed["textBody"]) == 1
-        body_text = _body_text(parsed, parsed["textBody"][0])
-        assert body_text == "\N{REPLACEMENT CHARACTER}".join(
-            ["Body", "with", "NUL", "bytes." + " more text" * 10]
-        )
-        # More than one NUL in 32 bytes: binary data, no text.
-        parsed = parse_email(head + b"Body\x00with\x00NUL\x00bytes.")
         assert parsed["textBody"] == []
         assert len(parsed["attachments"]) == 1
 
@@ -4926,6 +4920,16 @@ class TestHeaderSection:
         # For a signer: dkimpy refuses the field.
         assert parsed["_ext"]["defects"] == ["WhiteSpaceBeforeColonDefect"]
 
+    def test_a_defect_of_many_lines_is_named_once(self):
+        parsed = self._parse(
+            b"From: a@x.example\r\nX-A : 1\r\nX-B : 2\r\nX-C: a\rb\r\nX-D: c\rd\r\n"
+            b"\r\nbody\r\n"
+        )
+        assert parsed["_ext"]["defects"] == [
+            "WhiteSpaceBeforeColonDefect",
+            "LoneCarriageReturnInHeaderDefect",
+        ]
+
     def test_from_with_white_space_is_a_from(self):
         """dkimpy skips it as an mbox line; rspamd reads a From. Read as one,
         a second From is a duplicate, which is refused."""
@@ -5625,19 +5629,31 @@ class TestPreviewDisabled:
         assert parsed["bodyValues"]["1"]["value"] == "hello\n"
 
 
-class TestBrokenStdlibAccessors:
-    def test_items_failure_skips_header_value_checks(self, monkeypatch):
-        """The control character would otherwise be flagged."""
-        _patch_parsed(
-            monkeypatch,
-            lambda m: setattr(m, "items", _raise(ValueError("damaged"))),
-        )
-        parsed = _parse(
-            b'Content-Disposition: inline; filename="a\x01b"\r\n\r\nx\r\n',
-            extensions=True,
-        )
-        assert parsed["_ext"]["defects"] == []
+class TestFieldIndex:
+    RAW = (
+        b"Content-Type: text/plain; name=\xc3\xa9\r\n"
+        b"content-type: text/html\r\n"
+        b"CONTENT-ID: <a>\r\n"
+        b"X-Other: 1\r\n"
+        b'Content-Disposition: attachment;\r\n filename="a\x01b"\r\n'
+        b"\r\nx\r\n"
+    )
 
+    def test_lookups_read_what_the_stdlib_reads(self):
+        part = _stdlib_message(self.RAW)
+        for name in ("content-type", "Content-ID", "x-other", "missing"):
+            assert part.get(name) == Message.get(part, name)
+            assert parser_module._field_values(part, name.lower()) == [
+                v for k, v in part.raw_items() if k.lower() == name.lower()
+            ]
+        assert sorted(parser_module._iter_mime_header_values(part)) == sorted(
+            (k, str(v))
+            for k, v in Message.items(part)
+            if k.lower() in parser_module._MIME_RELEVANT_HEADERS
+        )
+
+
+class TestBrokenStdlibAccessors:
     def test_keys_failure_skips_message_level_checks(self, monkeypatch):
         """The duplicate From would otherwise be flagged."""
         _patch_parsed(

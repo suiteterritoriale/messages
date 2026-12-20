@@ -22,7 +22,7 @@ from typing import Any
 
 from .addresses import STRIPPED_HEADER_CHARS, is_valid_addr_spec
 from .options import DEFAULT_PARSE_OPTIONS, ParseOptions
-from .parser import _SHOWN_ONCE_HEADERS, parse_address
+from .parser import _SHOWN_ONCE_HEADERS, _has_malformed_address, parse_address
 from .types import EmailAddress
 
 __all__ = [
@@ -98,7 +98,8 @@ def single_from_address(
     only the first; RFC 9989 §11.5 describes the bypass). A From field
     with an entry that is not a mailbox, or a second From field, is
     refused for the same reason: ``Doe, John <j@x.com>`` is one address to
-    rspamd and two entries to the stdlib.
+    rspamd and two entries to the stdlib. So is a From with a domain
+    readers may read otherwise (``MalformedFromAddressDefect``).
 
     For a parsed message (it has ``headers``), the raw From field is
     parsed again with :func:`jmap_email.parse_address`, which accepts
@@ -115,6 +116,10 @@ def single_from_address(
             if _entry_name_matches(entry, "from")
         ]
         if len(values) != 1 or not isinstance(values[0], str):
+            return None
+        # ``MalformedFromAddressDefect``: ``ceo@bank .test`` reads as
+        # ``ceo@bank.test`` here, not to rspamd.
+        if _has_malformed_address(values[0]):
             return None
         name, address = parse_address(values[0], options=options)
         return {"name": name or None, "email": address} if address else None

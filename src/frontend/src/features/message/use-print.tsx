@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useTranslation } from "react-i18next";
 import { Message } from "@/features/api/gen/models";
+import { copyMessageInto } from "@/features/layouts/components/thread-view/components/thread-message/renderers/utils";
 
 const formatContact = (c: { name?: string | null; email: string }) =>
     c.name ? `${c.name} <${c.email}>` : c.email;
@@ -15,8 +16,8 @@ const usePrint = () => {
     const print = useCallback((message: Message) => {
         const iframe = document
             .querySelector(`#thread-message-${message.id} .thread-message__body`) as HTMLIFrameElement | null;
-        const bodyHtml = iframe?.contentDocument?.body?.innerHTML;
-        if (!bodyHtml) return;
+        const messageDocument = iframe?.contentDocument;
+        if (!messageDocument?.body.hasChildNodes()) return;
 
         const date = new Date(message.sent_at ?? message.created_at);
         const formattedDate = date.toLocaleString(i18n.resolvedLanguage, {
@@ -68,7 +69,7 @@ const usePrint = () => {
                         ))}
                     </table>
                     <hr />
-                    <div className="body" dangerouslySetInnerHTML={{ __html: bodyHtml }} />
+                    <div className="body" />
                 </body>
             </html>
         );
@@ -78,6 +79,9 @@ const usePrint = () => {
 
         printWindow.document.write(html);
         printWindow.document.close();
+        // Copies of the nodes shown, not their HTML parsed again.
+        const body = printWindow.document.querySelector(".body");
+        if (body) copyMessageInto(body, messageDocument);
         printWindow.addEventListener('afterprint', () => printWindow.close());
         printWindow.onload = () => printWindow.print();
     }, [t, i18n.resolvedLanguage]);

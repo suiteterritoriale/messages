@@ -1,7 +1,7 @@
 # Pure-Python inbound MTA image (pymta).
 #
 # Image layout mirrors src/backend/Dockerfile:
-#   * debian:trixie-slim base (not python:slim — Python comes from uv).
+#   * debian:trixie-slim base (not python:slim: Python comes from uv).
 #   * uv pinned by SHA256 digest for supply chain integrity.
 #   * uv-managed python-build-standalone (most C deps statically linked).
 #   * `python-runtime` stage strips pip/idle/tkinter/headers.
@@ -177,7 +177,7 @@ ENV PYTHONPATH="/app/src"
 # As in runtime-base: freed message blocks go back to the system.
 ENV MALLOC_MMAP_THRESHOLD_=65536
 
-# No shell entrypoint — distroless has no /bin/sh. The shell wrapper
+# No shell entrypoint: distroless has no /bin/sh. The shell wrapper
 # (entrypoint.sh) is only for dev-time EXEC_CMD modes.
 CMD ["python", "-m", "pymta.server"]
 

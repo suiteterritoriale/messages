@@ -1,70 +1,43 @@
-"""Raw-byte manipulation of RFC 5322 message head sections.
+"""Removal of a sender's ``Return-Path`` from received bytes, byte for byte,
+so that a DKIM signature over what is kept still verifies."""
 
-Used by the inbound MTA path to strip a sender's ``Return-Path`` and
-``X-StMsg-*`` from received bytes, without going through the stdlib ``email``
-parser/serialiser round-trip (which would re-fold every retained header
-and break DKIM signatures).
-"""
+import re
 
-import typing
+# A field name, then the colon (RFC 5322 §4.5 allows white space before it).
+_FIELD = re.compile(rb"([\x21-\x39\x3b-\x7e]+)[ \t]*:")
 
 
-def remove_mime_headers(
-    raw_email: bytes,
-    *,
-    names: typing.Iterable[str],
-    prefixes: typing.Iterable[str] = (),
-) -> bytes:
-    """Remove headers from the head section of a raw MIME message.
+def remove_return_path(raw_email: bytes) -> bytes:
+    """Remove the ``Return-Path`` fields of ``raw_email``, their folded lines
+    included: only the delivering MTA writes one (RFC 5321 §4.4), and Postfix
+    and Exim remove a sender's.
 
-    A header is dropped when its name (case-insensitive, ASCII) equals one
-    of *names* or starts with one of *prefixes*. RFC 5322 §2.2.3 folded
-    continuation lines (lines beginning with SP or HTAB) are dropped along
-    with the header they continue.
+    Only from a header section that ends at CRLF CRLF with no bare LF, up to
+    its first line that is no field, where the parser ends it. A field read
+    otherwise stays, and two Return-Path fields are refused
+    (``header_refusal``): no line of the body is ever removed.
 
-    Operates on the head as raw bytes split at the first blank line;
-    the body and the bytes of every retained header are left byte-
-    identical. DKIM body hashing is unaffected, and signed headers we
-    keep are not refolded or re-encoded.
-
-    Returns the input unchanged when nothing matched.
+    Returns the input unchanged when nothing is removed.
     """
-    name_set = {n.lower().encode("ascii") for n in names}
-    prefix_tuple = tuple(p.lower().encode("ascii") for p in prefixes)
-    if not name_set and not prefix_tuple:
+    end = raw_email.find(b"\r\n\r\n")
+    head = raw_email[:end]
+    if end < 0 or b"\n" in head.replace(b"\r\n", b""):
         return raw_email
-
-    split = raw_email.find(b"\r\n\r\n")
-    if split < 0:
-        split = raw_email.find(b"\n\n")
-    if split < 0:
-        head, body = raw_email, b""
-    else:
-        head, body = raw_email[:split], raw_email[split:]
-
-    out: list[bytes] = []
+    lines = head.split(b"\r\n")
+    kept: list[bytes] = []
     dropping = False
-    for line in head.splitlines(keepends=True):
+    for index, line in enumerate(lines):
         if line[:1] in (b" ", b"\t"):
             if not dropping:
-                out.append(line)
+                kept.append(line)
             continue
-        name, sep, _ = line.partition(b":")
-        if not sep:
-            # Malformed line — preserve and stop any in-progress drop.
-            dropping = False
-            out.append(line)
-            continue
-        # White space before the colon is RFC 5322 §4.5 syntax, which
-        # jmap_email reads: "Return-Path : x" is a Return-Path.
-        name_lc = name.rstrip(b" \t").lower()
-        if name_lc in name_set or (prefix_tuple and name_lc.startswith(prefix_tuple)):
-            dropping = True
-            continue
-        dropping = False
-        out.append(line)
-
-    cleaned = b"".join(out)
-    if cleaned == head:
+        field = _FIELD.match(line)
+        if field is None:
+            kept.extend(lines[index:])
+            break
+        dropping = field[1].lower() == b"return-path"
+        if not dropping:
+            kept.append(line)
+    if len(kept) == len(lines):
         return raw_email
-    return cleaned + body
+    return b"".join(line + b"\r\n" for line in kept) + raw_email[end + 2 :]

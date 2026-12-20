@@ -71,6 +71,11 @@ class TestSingleFromAddress:
             "Doe, John <j@x.com>",
             "a@x.com, garbage",
             "",
+            # A domain rspamd reads otherwise (MalformedFromAddressDefect).
+            "ceo@bank .test",
+            "ceo@bank(x).test",
+            "<@relay.test:ceo@bank.test>",
+            "ceo@banK.test",
         ],
     )
     def test_anything_but_one_mailbox(self, value):

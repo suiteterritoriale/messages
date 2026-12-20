@@ -179,6 +179,16 @@ def test_a_from_of_quotes_ending_in_a_backslash_is_read_in_linear_time():
     assert "MultipleFromAddressesDefect" not in parsed["_ext"]["defects"]
 
 
+def test_a_from_of_angle_brackets_is_read_in_linear_time():
+    """Each unclosed ``<`` was a scan to the end of the value: about 4 s
+    for a 100 KB From."""
+    raw = b"From: " + b"<" * 99_000 + b"\r\nSubject: s\r\n\r\nx\r\n"
+    start = time.perf_counter()
+    parsed = parse_email(raw, extensions=True)
+    assert time.perf_counter() - start < 1.0
+    assert parsed is not None
+
+
 @pytest.mark.parametrize(
     ("value", "subject"),
     [

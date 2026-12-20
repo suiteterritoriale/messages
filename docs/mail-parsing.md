@@ -33,6 +33,7 @@ shows within what a spam filter scanned.
 | Defects refused by `/submit/` | [SMTP refusal](#smtp-refusal) |
 | A part not shown, a file without extension | frontend `thread-message/renderers/index.ts`, `thread-attachment-list` |
 | Autolinking | frontend `thread-message/renderers/linkify.ts` |
+| Shown HTML: sanitized nodes, copied into the frame, never parsed again | frontend `thread-message/renderers/text_html.ts`, `thread-message-body.tsx` |
 | rspamd made to read as the app reads | [rspamd patches](#rspamd-patches) |
 | Checking the app against rspamd | `make rspamd-diff-jmap-email`, [rspamd-diff](../src/jmap-email/tools/rspamd-diff/README.md) |
 | Checking the app against mail-parser | `make mailparser-diff-jmap-email`, [mailparser-diff](../src/jmap-email/tools/mailparser-diff/README.md) |
@@ -75,7 +76,7 @@ each `/checkv2` reply.
 
 A stock rspamd guesses the charset of such text instead. Mail still flows,
 but the reader may see that text otherwise than rspamd scanned it, and
-each reply logs the error `rspamd fallback_charset is None`. Set
+each worker process logs the error `rspamd fallback_charset is None` once. Set
 `options.fallback_charset` to `windows-1252` on a patched one.
 
 ### Base64

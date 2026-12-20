@@ -574,8 +574,10 @@ class TestSubmitValidation:
                 b"Content-Transfer-Encoding: 7bit\r\n",
                 "A Content-Transfer-Encoding header is repeated",
             ),
+            # With a delimiter line, or it would have none either.
             (
-                b"Content-Type: multipart/mixed; boundary=a; boundary=a\r\n",
+                b"Content-Type: multipart/mixed; boundary=a; boundary=a\r\n"
+                b"\r\n--a\r\n\r\nx\r\n--a--\r\n",
                 "A boundary parameter is repeated",
             ),
             (

@@ -159,7 +159,7 @@ The suite under `tests/` talks to the server named by the `MTA_HOST` / `MTA_PORT
 
 ## Environment variables
 
-The server is stateless and configured entirely from the environment. The tables below are the **complete** list it reads; nothing else in the environment reaches the process. The compose services load `deploy/env/mta-in.defaults`, then `deploy/env/mta-in.local`.
+The server is stateless and configured entirely from the environment. The tables below are the **complete** list it reads; nothing else in the environment reaches the process. The compose services load `deploy/env/mta-in-py.defaults`, then `deploy/env/mta-in-py.local`.
 
 Grouped as `src/pymta/settings.py` groups them.
 

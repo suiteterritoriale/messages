@@ -259,6 +259,16 @@ def test_unparseable_and_refused_messages_are_reported():
     assert f"would be refused: duplicate_headers: 1 ({refused.id})" in output
 
 
+def test_sent_messages_are_not_reported_as_refused():
+    _thread(
+        raw=_RAW.replace(b"\r\n\r\n", b"\r\nSubject: again\r\n\r\n"), is_sender=True
+    )
+
+    output, _writes = _run()
+
+    assert "would be refused" not in output
+
+
 @pytest.mark.parametrize(
     "repeated",
     [b"Subject: again\r\n", b"Return-Path: <a@x.test>\r\nReturn-Path: <b@x.test>\r\n"],
@@ -468,16 +478,36 @@ def test_a_thread_is_renamed_when_its_latest_blob_is_skipped():
 
 
 def test_a_message_is_renamed_with_its_thread_or_not_at_all():
-    _thread_, message = _thread()
+    thread, message = _thread()
 
-    with (
-        patch.object(models.Thread, "save", side_effect=RuntimeError("killed")),
-        pytest.raises(RuntimeError),
-    ):
-        _run("--apply")
+    with patch.object(models.Thread, "save", side_effect=RuntimeError("killed")):
+        output, _writes = _run("--apply")
 
     message.refresh_from_db()
     assert message.subject == _OLD_SUBJECT
+    assert f"error, not updated: 1 ({thread.id})" in output
+
+
+def test_a_thread_that_fails_does_not_stop_the_next_ones():
+    threads = sorted([_thread(), _thread()], key=lambda pair: pair[0].id)
+    first_save = models.Thread.save
+    calls = []
+
+    def save(self, *args, **kwargs):
+        calls.append(self.id)
+        if len(calls) == 1:
+            raise RuntimeError("killed")
+        return first_save(self, *args, **kwargs)
+
+    with patch.object(models.Thread, "save", save):
+        output, _writes = _run("--apply")
+
+    (failed, kept), (_done, renamed) = threads
+    kept.refresh_from_db()
+    renamed.refresh_from_db()
+    assert kept.subject == _OLD_SUBJECT
+    assert renamed.subject != _OLD_SUBJECT
+    assert f"error, not updated: 1 ({failed.id})" in output
 
 
 def test_a_dry_run_says_what_it_cannot_report():

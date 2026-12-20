@@ -48,7 +48,8 @@ class ParseOptions:
     Pass an instance to :func:`jmap_email.parse_email` or
     :func:`jmap_email.parse_addresses` via the ``options=`` keyword.
     Excess input is silently truncated and a WARNING is logged, except
-    for ``max_header_value_bytes``, which **rejects** the message.
+    for ``max_header_value_bytes`` and ``max_header_fields``, which
+    **reject** the message.
 
     Attributes
     ----------
@@ -67,9 +68,8 @@ class ParseOptions:
         Maximum number of MIME parts, multiparts included. Default: 1000,
         Go's ``multipartmaxparts``: each part is a ``bodyStructure``
         entry. rspamd stops at 10000 parts in the order it reads them,
-        the parts of carried messages included, which this parser does
-        not count: parts after a carried message of thousands of parts
-        can be shown while rspamd did not scan them.
+        the parts of carried messages included: reaching that is
+        ``MimePartLimitDefect`` too.
     max_header_value_bytes : int
         Maximum octet-length of a single header value. A message
         carrying a longer field is **rejected** (``parse_email``

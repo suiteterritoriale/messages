@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { htmlSourceText, linkifyHtml } from "./linkify";
+import { htmlSourceText, linkifyNode } from "./linkify";
 
-describe("linkifyHtml", () => {
+/** `linkifyNode` on the body `html` gives, as HTML: `html` itself when no link is added. */
+const linkifyHtml = (html: string, sources?: readonly string[]): string => {
+    const doc = document.implementation.createHTMLDocument("");
+    doc.body.innerHTML = html;
+    return linkifyNode(doc.body, sources) ? doc.body.innerHTML : html;
+};
+
+describe("linkifyNode", () => {
     it("should return empty content unchanged", () => {
         expect(linkifyHtml("")).toBe("");
     });
@@ -104,6 +111,11 @@ describe("linkifyHtml", () => {
         ["see https://a.example\\@good.example/ next", null],
         ["see https://%61.example/x next", null],
         ["see https://bé.example/x next", null],
+        // Browsers open 0.0.0.127 and 1.2.3.8.
+        ["see https://0x7f/x next", null],
+        ["see https://1.2.3.010/x next", null],
+        ["see https://a.0X1f/x next", null],
+        ["see https://1.2.3.256/x next", null],
     ])("links %j only as rspamd extracts it", (text, href) => {
         const container = document.createElement("div");
         container.innerHTML = linkifyHtml(`<p>${text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</p>`);
@@ -136,6 +148,27 @@ describe("linkifyHtml", () => {
         expect(linkifyHtml(html)).toBe(html);
     });
 
+    it("should change only the nodes under the root, and tell whether it did", () => {
+        const doc = document.implementation.createHTMLDocument("");
+        doc.body.innerHTML = "<p>https://a.example</p> <p>https://b.example</p>";
+        const [first, second] = Array.from(doc.querySelectorAll("p"));
+        expect(linkifyNode(second, undefined)).toBe(true);
+        expect(first.innerHTML).toBe("https://a.example");
+        expect(second.querySelector("a")?.getAttribute("href")).toBe("https://b.example");
+        expect(linkifyNode(second, undefined)).toBe(false);
+    });
+
+    // An anchor added there would be an SVG or MathML element: the
+    // sanitizer leaves MathML no link.
+    it.each([
+        "<math>https://a.example</math>",
+        "<math><mi>https://a.example</mi></math>",
+        "<svg><text>https://a.example</text></svg>",
+        "<svg><desc>https://a.example</desc></svg>",
+    ])("should not linkify in SVG or MathML: %s", (html) => {
+        expect(linkifyHtml(html)).toBe(html);
+    });
+
     it("should exclude trailing sentence punctuation from the URL", () => {
         expect(linkifyHtml("<p>Go to https://example.com/page.</p>")).toBe(
             '<p>Go to <a href="https://example.com/page" target="_blank" rel="noopener noreferrer">https://example.com/page</a>.</p>'
@@ -162,7 +195,7 @@ describe("linkifyHtml", () => {
     });
 });
 
-describe("linkifyHtml with the sources", () => {
+describe("linkifyNode with the sources", () => {
     const linked = (source: string): string[] => {
         const result = linkifyHtml(source, [htmlSourceText(source)]);
         return Array.from(new DOMParser().parseFromString(result, "text/html").querySelectorAll("a")).map(
@@ -201,5 +234,36 @@ describe("linkifyHtml with the sources", () => {
 
     it("should read the sources as text", () => {
         expect(htmlSourceText("a<b>c</b>&lt;d&gt;<!--e-->f&amp;g")).toBe("a\nc\n<d>\nf&g");
+    });
+
+    it("should read an unclosed quote to the end, as browsers do", () => {
+        expect(htmlSourceText('a<p title="x>https://evil.example')).toBe("a\n");
+    });
+});
+
+// Each took seconds to minutes on a message of a few hundred KB, which
+// froze the tab of whoever opened it.
+describe("linkifyNode in linear time", () => {
+    const fast = (run: () => unknown) => {
+        const start = performance.now();
+        run();
+        expect(performance.now() - start).toBeLessThan(1000);
+    };
+
+    it("should read many tags before an unclosed quote", () => {
+        fast(() => htmlSourceText("<a ".repeat(100_000) + '"'));
+    });
+
+    it("should trim many closing brackets", () => {
+        fast(() => linkifyHtml(`<p>https://a.example/${")".repeat(100_000)}</p>`));
+    });
+
+    it("should trim much punctuation after a host", () => {
+        fast(() => linkifyHtml(`<p>https://a${",".repeat(100_000)}x</p>`));
+    });
+
+    it("should check many URLs against a long source", () => {
+        const html = "<p>" + Array.from({ length: 2_000 }, (_, i) => `https://a${i}.example`).join(" ") + "</p>";
+        fast(() => linkifyHtml(html, ["x".repeat(5_000_000)]));
     });
 });

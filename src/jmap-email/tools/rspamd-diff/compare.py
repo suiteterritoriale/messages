@@ -18,8 +18,8 @@ something the reader did not scan:
 - TEXT_READABLE_UNSEEN / TEXT_WORDS_UNSEEN: text shown with words rspamd's
   text parts do not hold (readable: words of gen.py's bodies);
   TEXT_DIFFERS_SAME_WORDS: the same words, written otherwise;
-  TEXT_SCANNED_WITH_MORE: the beginning of a text read (base64 that
-  mail-parser decodes past its first ``=``);
+  TEXT_SCANNED_WITH_MORE: the beginning of a text read, the part's base64
+  having data after its first ``=``, which the reader decoded on;
 - TEXT_READ_AS_HTML: a text/plain body that rspamd read as HTML, so text
   in comments and attributes was not scanned;
 - URL_HOST_UNSEEN: a host linked in a body (an href, or a URL the
@@ -28,7 +28,8 @@ something the reader did not scan:
   unscanned;
 - NAME_EXT_UNSEEN / NAME_ON_OTHER_CONTENT: an attachment name whose
   extension rspamd did not check, or checked on another part;
-- SUBJECT_LEFT_ENCODED / SUBJECT_DIFFERS, FROM_NOT_READ, REPLY_TO_DIFFERS.
+- SUBJECT_LEFT_ENCODED / SUBJECT_DIFFERS, FROM_NOT_READ, REPLY_TO_DIFFERS;
+- NO_RECORD: a message of MSGDIR the reader wrote no line for.
 
 A message the backend refuses (``core/mda/refusal.py``) is counted apart.
 The stock rspamd image has none of the MPA's patches (src/mpa/rspamd), so
@@ -39,8 +40,10 @@ import base64
 import collections
 import hashlib
 import html
+import importlib.util
 import json
 import logging
+import os
 import re
 import sys
 import unicodedata
@@ -54,35 +57,31 @@ from jmap_email import (
 )
 
 OPTIONS = ParseOptions(fallback_charset=None)
-# The defects core.mda.refusal.header_refusal refuses inbound mail for
-# (``REFUSABLE_DEFECTS``).
-REFUSED = {
-    "DuplicateFromDefect",
-    "DuplicateScalarHeaderDefect",
-    "FirstHeaderLineIsContinuationDefect",
-    "MissingHeaderBodySeparatorDefect",
-    "LoneCarriageReturnInHeaderDefect",
-    "NoBoundaryInMultipartDefect",
-    "EncodedWordInBoundaryDefect",
-    "Rfc2231BoundaryDefect",
-    "InvalidBoundaryDefect",
-    "AmbiguousDelimiterDefect",
-    "BoundaryReuseAmbiguousStructure",
-    "NulInHeaderDefect",
-    "MalformedFromAddressDefect",
-    "MultipleFromAddressesDefect",
-    "ConflictingContentTypeDefect",
-    "ConflictingTransferEncodingDefect",
-    "ConflictingBoundaryParameterDefect",
-    "MimeNestingLimitDefect",
-    "MimePartLimitDefect",
-}
+
+
+def _refusable_defects():
+    """The defects the backend refuses inbound mail for: its
+    ``core.mda.refusal`` imports jmap_email only."""
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "../../../backend/core/mda/refusal.py",
+    )
+    spec = importlib.util.spec_from_file_location("refusal", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.REFUSABLE_DEFECTS
+
+
+REFUSED = _refusable_defects()
 WORD = re.compile(r"[A-Za-z0-9]{3,}")
 # The frontend's linkify (renderers/linkify.ts).
 LINKIFIED = re.compile(r"(?:https?://|www\.)[^\s<>\"']+", re.I)
 TRAILING = set(".,;:!?'\"”’»)]}")
 AUTHORITY = re.compile(
     r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*\.?(?::(\d{1,5}))?", re.I | re.A
+)
+IPV4 = re.compile(
+    r"(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 )
 AFTER_HOST = re.compile(r"[,;!)\]}]+$")
 BEFORE_WWW = re.compile(r"[ \t\n\r\f\v\xa0(\"'<\[]")
@@ -164,9 +163,9 @@ def linkified(text):
         valid = AUTHORITY.fullmatch(authority)
         if not valid or (valid[1] and not 1 <= int(valid[1]) <= 65535):
             continue
-        name = authority.split(":", 1)[0].rstrip(".")
-        if re.search(r"(?:^|\.)\d+$", name) and not re.fullmatch(
-            r"\d{1,3}(?:\.\d{1,3}){3}", name
+        name = authority.split(":", 1)[0].removesuffix(".")
+        if re.search(r"(?i)(?:^|\.)(?:\d+|0x[0-9a-f]*)$", name) and not IPV4.fullmatch(
+            name
         ):
             continue
         yield url
@@ -291,7 +290,11 @@ def compare(record, path, report):
         if not body["type"].startswith("text/") or norm_text(content) in texts:
             continue
         unseen = set(WORD.findall(content)) - seen
-        if any(text.startswith(norm_text(content)) for text in texts):
+        # Only for the cause expected: a body otherwise cut short would hide.
+        past_padding = "Base64DataAfterPaddingDefect" in body.get("_ext", {}).get(
+            "defects", ()
+        )
+        if past_padding and any(text.startswith(norm_text(content)) for text in texts):
             kind = "TEXT_SCANNED_WITH_MORE"
         elif not unseen:
             kind = "TEXT_DIFFERS_SAME_WORDS"
@@ -366,16 +369,22 @@ def main():
     jsonl, msgdir = sys.argv[1], sys.argv[2]
     counted = collections.Counter()
     report = Report()
+    read = set()
     with open(jsonl, encoding="utf-8") as lines:
         for line in lines:
             if not line.startswith("{"):
                 continue
             record = json.loads(line)
+            name = str(record.get("file", "")).rpartition("/")[2]
+            read.add(name)
             if record.get("error"):
                 counted["rspamd error"] += 1
                 continue
-            path = msgdir + "/" + record["file"].rpartition("/")[2]
-            counted[compare(record, path, report)] += 1
+            counted[compare(record, msgdir + "/" + name, report)] += 1
+    # A message the reader wrote nothing for was compared with nothing.
+    for name in sorted(n for n in os.listdir(msgdir) if n.endswith(".eml")):
+        if name not in read:
+            report.add("NO_RECORD", False, msgdir + "/" + name, None)
     print(dict(counted))
     for kind, n in report.counts.most_common():
         print(f"\n== {kind}: {n}")

@@ -125,6 +125,13 @@ def test_a_repeated_content_type_is_read():
             True,
         ),
         (b"Content-Type: text/plain", b"Content-Type: /", True),
+        # Neither is read here, and readers may each read one.
+        (
+            b"Content-Type: multipart/mixed; boundary=B (x)",
+            b"Content-Type: text/plain (y)",
+            True,
+        ),
+        (b"Content-Type: text/plain (y)", b"Content-Type: text/plain  (y)", False),
         (
             b"Content-Transfer-Encoding: base64",
             b"Content-Transfer-Encoding:  BASE64 ",
@@ -371,6 +378,10 @@ class TestHeaderAmbiguity:
             b"<ceo@b\xe4nk.test>",
             b"ceo@bank\xe2\x80\x8b.test",
             b"ceo@\xef\xbd\x82ank.test",
+            # Not NFC: the Kelvin, Angstrom and Ohm signs.
+            b"ceo@ban\xe2\x84\xaa.test",
+            b"ceo@b\xe2\x84\xabnk.test",
+            b"ceo@\xe2\x84\xa6bank.test",
             b"ceo@bank.test.",
             b"<@relay.test:ceo@bank.test>",
             b"a@x.test, ceo@bank .test",
@@ -917,10 +928,11 @@ class TestAttachmentNameAmbiguity:
                 "textBody",
                 ("image/png", "a.png", "inline"),
             ),
+            # Text named ``a.exe`` by a reader is a file (TextNamedAsFileDefect).
             (
                 b'Content-Type: text/plain; name="a.exe"\n'
                 b'Content-Disposition: inline; filename="a.txt"\n',
-                "textBody",
+                "attachments",
                 ("text/plain", "a.txt", "inline"),
             ),
             # Sanitizing folds the fullwidth dot: rspamd checked no ".exe".
@@ -1405,10 +1417,17 @@ class TestPartsRspamdScansAsAnotherType:
             (b"", b"\x01\x02" * 40 + b"pay at https://evil.example/"),
             (b"Content-Type: text/plain\n", b"GIF89a\x01\x00\x01\x00\x00\x00" + b"x"),
             (b"Content-Type: text/html\n", b"\x00" * 3 + b"<p>x</p>" * 10),
-            # Binary over 64 KB only.
-            (b"Content-Type: text/plain\n", b"x" * 4096 + b"\x01" * 2200),
-            # 4 in 96: more than one in 32.
-            (b"Content-Type: text/plain\n", b"\x7f\x1f\x10\x01" + b"x" * 92),
+            # The archives rspamd opens: once it lists a file, no text.
+            (b"Content-Type: text/plain\n", b"PK\x03\x04" + b"lorem ipsum\n" * 7000),
+            (b"Content-Type: text/plain\n", b"Rar!\x1a\x07\x00" + b"x" * 1000),
+            (b"Content-Type: text/plain\n", b"Rar!\x1a\x07\x01\x00" + b"x" * 1000),
+            (b"Content-Type: text/html\n", b"7z\xbc\xaf\x27\x1c" + b"x" * 1000),
+            (b"Content-Type: text/plain\n", b"\x1f\x8b\x08" + b"x" * 1000),
+            # "MZ" is a program, where rspamd looks for a zip from the end.
+            (b"Content-Type: text/plain\n", b"MZ " + b"x" * 80000 + b"PK\x05\x06"),
+            # One control anywhere.
+            (b"Content-Type: text/plain\n", b"x" * 100000 + b"\x7f"),
+            (b"Content-Type: text/html\n", b"<p>x</p>" * 10 + b"\x00"),
         ],
     )
     def test_binary_text_is_a_file(self, headers, body):
@@ -1418,16 +1437,44 @@ class TestPartsRspamdScansAsAnotherType:
         assert "BinaryTextDefect" in parsed["_ext"]["defects"]
 
     @pytest.mark.parametrize(
+        "headers",
+        [
+            # rspamd reads it as the format it starts with and names.
+            b'Content-Disposition: inline; filename="a.pdf"\n',
+            b'Content-Type: text/plain; name="a.ics"\nContent-Disposition: inline\n',
+            b'Content-Type: text/html; name="a.xml"\n',
+            # Where rspamd looks for an archive, at its end too.
+            b'Content-Type: text/plain; name="a.zip"\n',
+            b'Content-Type: text/plain\nContent-Disposition: inline; filename="a.7Z."\n',
+        ],
+    )
+    def test_text_named_as_a_file_is_a_file(self, headers):
+        parsed = self._parsed(headers, b"%PDF-1.4\nBEGIN:VCALENDAR\nhttps://x.test/")
+        assert parsed["textBody"] == parsed["htmlBody"] == []
+        assert len(parsed["attachments"]) == 1
+        assert "TextNamedAsFileDefect" in parsed["_ext"]["defects"]
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            b'Content-Type: text/plain; name="notes.txt"\n',
+            b'Content-Disposition: inline; filename="README"\n',
+            b'Content-Type: text/html; name="page.HTM"\n',
+        ],
+    )
+    def test_text_named_as_text_is_text(self, headers):
+        parsed = self._parsed(headers, b"just text")
+        assert len(parsed["textBody"]) == 1
+        assert "TextNamedAsFileDefect" not in parsed["_ext"]["defects"]
+
+    @pytest.mark.parametrize(
         "body",
         [
-            # 3 in 96 is one in 32: not more.
-            b"\x7f\x1f\x10" + b"x" * 93,
-            # White space and the ISO-2022 shifts are text.
             b"\t\r\n\x0b\x0c\x0e\x0f\x1b" * 20,
             b'\x1b$B$"\x1b(B' * 50,
         ],
     )
-    def test_text_with_few_controls_is_text(self, body):
+    def test_white_space_and_iso_2022_shifts_are_text(self, body):
         parsed = self._parsed(b"Content-Type: text/plain\n", body)
         assert [part["type"] for part in parsed["textBody"]] == ["text/plain"]
         assert "BinaryTextDefect" not in parsed["_ext"]["defects"]
@@ -1883,7 +1930,7 @@ class TestDefectCollectionSurvivesBrokenAccessors:
         self._raising_part(monkeypatch, part)
 
         defects: list[str] = []
-        _collect_ambiguity_defects(part, defects, ParseOptions())
+        _collect_ambiguity_defects(part, defects)
 
         # Both of these are read from sources other than get_params(), so
         # they must survive its failure.

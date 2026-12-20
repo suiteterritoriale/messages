@@ -379,8 +379,8 @@ def _headers_to_sign(dkim_obj: DKIM) -> list[bytes]:
     return [
         name
         for name, count in counts.items()
-        # Our inbound MTA endpoint strips X-StMsg-* headers, which would
-        # break the signature for recipients on this instance.
+        # Instances up to 0.10.0 strip X-StMsg-* headers on receipt, which
+        # would break the signature for their recipients.
         if name not in excluded and not name.startswith(b"x-stmsg-")
         for _ in range(count if name in _NOT_OVERSIGNED else count + 1)
     ]

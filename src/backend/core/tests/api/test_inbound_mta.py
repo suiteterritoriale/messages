@@ -455,10 +455,10 @@ class TestMTAInboundEmail:
 
     @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
     @patch("core.api.viewsets.inbound.mta.parse_email")
-    def test_sender_stmsg_headers_are_stripped(
+    def test_sender_stmsg_headers_are_kept(
         self, mock_parse, mock_deliver, api_client, valid_jwt_token
     ):
-        """Versions up to 0.10.0 read them as our verdicts, after a rollback."""
+        """Nothing reads them: they are the sender's like any other header."""
         mock_parse.return_value = {"subject": "t"}
         mock_deliver.return_value = True
         forged = (
@@ -478,7 +478,7 @@ class TestMTAInboundEmail:
         )
 
         assert response.status_code == status.HTTP_200_OK
-        assert b"X-StMsg" not in mock_parse.call_args[0][0]
+        assert mock_parse.call_args[0][0].endswith(forged)
 
     @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
     @patch("core.api.viewsets.inbound.mta.parse_email")
@@ -737,6 +737,17 @@ class TestMTAInboundEmail:
                 "malformed_headers",
                 "A nested multipart reuses a boundary",
             ),
+            # "Y--" has no delimiter line: rspamd takes the closing line of
+            # "Y" for one, and decodes the text otherwise than we do.
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\n"
+                b'Content-Type: multipart/mixed; boundary="Y--"\r\n\r\nx\r\n--X\r\n'
+                b"Content-Type: multipart/mixed; boundary=Y\r\n\r\n--Y\r\n"
+                b"Content-Type: text/plain\r\n\r\nhi\r\n--Y--\r\n--X--\r\n",
+                "malformed_headers",
+                "A multipart has no delimiter line",
+            ),
             # rspamd takes the multipart, other readers the first or the last.
             (
                 b"From: a@x.example\r\nContent-Type: text/plain\r\n"
@@ -888,14 +899,14 @@ class TestMTAInboundEmail:
     def test_a_return_path_the_strip_misses_is_refused(
         self, mock_deliver, api_client, valid_jwt_token
     ):
-        """Should ``remove_mime_headers`` not take a field for one, the
+        """Should ``remove_return_path`` not take a field for one, the
         message is refused rather than stored with it."""
         raw = b"From: a@x.example\r\nReturn-Path: <evil@x.example>\r\n\r\nb\r\n"
         token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
 
         with patch(
-            "core.api.viewsets.inbound.mta.remove_mime_headers",
-            side_effect=lambda raw_data, **_: raw_data,
+            "core.api.viewsets.inbound.mta.remove_return_path",
+            side_effect=lambda raw_data: raw_data,
         ):
             response = api_client.post(
                 "/api/v1.0/inbound/mta/deliver/",

@@ -105,6 +105,21 @@ const removeViewportHeightRules = (rules: CSSRuleList) => {
 };
 
 /**
+ * Replace the children of `target` by copies of the nodes of `message`'s
+ * body. Copies, so that `message` can fill another element again, and never
+ * serialized: `target` shows the tree that was checked.
+ *
+ * @param target - The element to fill, such as the body of the message iframe
+ * @param message - A document holding the message, or null for none
+ */
+export const copyMessageInto = (target: Element, message: Document | null): void => {
+    const doc = target.ownerDocument;
+    target.replaceChildren(
+        ...Array.from(message?.body.childNodes ?? [], (node) => doc.importNode(node, true)),
+    );
+};
+
+/**
  * Tell whether a message may hold lengths relative to the viewport height, by
  * testing its source text. It lets {@link removeViewportHeightLengths} walk the
  * style sheets of the few messages using such lengths only.

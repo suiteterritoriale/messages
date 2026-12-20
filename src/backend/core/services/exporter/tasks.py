@@ -250,6 +250,8 @@ MAX_LABELS_HEADER_BYTES = 8 * 1024
 LINE_BREAK = rb"\r?\n"
 LINE_PATTERN = re.compile(rb"[^\n]*\n|[^\n]+\Z")
 LONE_CR_PATTERN = re.compile(rb"\r(?!\n)")
+# A field name, as jmap_email's read_header_section reads one.
+FIELD_PATTERN = re.compile(rb"([\x21-\x39\x3b-\x7e]+)[ \t]*:")
 # The empty line ending the header block.
 HEADER_END_PATTERN = re.compile(rb"(" + LINE_BREAK + rb")" + LINE_BREAK)
 
@@ -542,17 +544,25 @@ def _strip_stale_headers(raw_content: bytes) -> bytes:
     # A continuation line before any header belongs to none (the parser skips
     # it), and would otherwise become a fold of the headers we prepend.
     dropping = True
-    for line in LINE_PATTERN.findall(raw_content[:header_end]):
+    section = LINE_PATTERN.findall(raw_content[:header_end])
+    for index, line in enumerate(section):
         # The parser reads a lone CR as a space (``read_header_section``).
-        if line[:1] in (b" ", b"\t", b"\r"):
+        read = LONE_CR_PATTERN.sub(b" ", line)
+        field = FIELD_PATTERN.match(read)
+        if read[:1] in (b" ", b"\t"):
             # Folded continuation line: belongs to the header above it.
             if dropping:
                 continue
-        else:
-            name = line.split(b":", 1)[0].strip().lower()
-            dropping = name in STRIPPED_HEADERS
+        elif field is not None:
+            dropping = field.group(1).lower() in STRIPPED_HEADERS
             if dropping:
                 continue
+        elif not read.startswith(b"From "):
+            # The parser ends the headers there: the rest is body.
+            kept.extend(section[index:])
+            break
+        # Else an mbox "From " line, which the parser skips: the folds after
+        # it still belong to the header above.
         kept.append(line)
 
     return b"".join(kept) + raw_content[header_end:]

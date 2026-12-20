@@ -220,8 +220,7 @@ class Split(NamedTuple):
     before the first delimiter and after the closing one, and whether a
     lenient reader could split it otherwise: at a line we did not take, in
     another case, after the closing delimiter, at a line that only begins
-    with the boundary, or past ``MAX_DELIMITERS``; or with a boundary ending
-    in "--", whose delimiter lines it reads as closing ones."""
+    with the boundary, or past ``MAX_DELIMITERS``."""
 
     parts: list[tuple[int, int]]
     preamble: tuple[int, int]
@@ -412,21 +411,24 @@ _NOT_BASE64 = bytes(set(range(256)) - set(_BASE64_CHARS))
 _BAD_QP = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r?\n)|\r(?!\n)")
 
 
-def decode_base64(data: bytes) -> bytes | None:
+def decode_base64(data: bytes, partial: bool = False) -> bytes | None:
     """A decoded base64 body, up to its first ``=`` (RFC 2045 §6.8: the
     end of the data), what is not of the alphabet skipped. Every decoder
     reads that much alike; past it, some stop (Perl's MIME::Base64, so
     SpamAssassin), others go on, each its own way. The MPA's rspamd stops
     there too (rspamd-base64-padding.patch). None when the data before it
     ends in a group of one character, or of two or three with no ``=``
-    after: decoders read the bits left otherwise."""
+    after: decoders read the bits left otherwise. With ``partial``, the
+    bytes before that group instead."""
     chars = data.translate(None, _NOT_BASE64)
     end = chars.find(b"=")
     if end != -1:
         chars = chars[:end]
     rest = len(chars) % 4
     if rest == 1 or (rest and end == -1):
-        return None
+        if not partial:
+            return None
+        chars, rest = chars[: len(chars) - rest], 0
     return binascii.a2b_base64(chars + b"=" * (-rest % 4))
 
 

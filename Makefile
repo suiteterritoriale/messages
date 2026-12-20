@@ -67,7 +67,7 @@ create-env-files: \
 	deploy/env/keycloak.local \
 	deploy/env/backend.local \
 	deploy/env/frontend.local \
-	deploy/env/mta-in.local \
+	deploy/env/mta-in-py.local \
 	deploy/env/socks-proxy.local
 .PHONY: create-env-files
 

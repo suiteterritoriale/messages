@@ -39,6 +39,7 @@ from jmap_email import (
     parse_email,
     single_from_address,
 )
+from jmap_email.parser import _has_malformed_address
 
 FUZZ_SETTINGS = {
     "max_examples": int(os.environ.get("FUZZ_EXAMPLES", "10000")),
@@ -733,6 +734,8 @@ def _check_damaged(value):
         assert [(a["name"] or "", a["email"]) for a in parsed[field] or []] == mailboxes
     name, address = parse_address(value.strip())
     expected = {"name": name or None, "email": address} if address else None
+    if _has_malformed_address(value.strip()):
+        expected = None
     assert single_from_address(parsed) == expected, value
 
 

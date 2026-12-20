@@ -1003,7 +1003,8 @@ class TestPrepareOutboundMessageSignature:
         message.refresh_from_db()
         content = message.blob.get_content().decode().replace("=\r\n", "")
         assert expected in content
-        assert "2099" not in content
+        # Not "2099" alone: the DKIM signature may hold it.
+        assert "01 Jan 2099" not in content
         assert "not a date" not in content
 
     @override_settings(SCHEMA_CUSTOM_ATTRIBUTES_USER=SCHEMA_CUSTOM_ATTRIBUTES)

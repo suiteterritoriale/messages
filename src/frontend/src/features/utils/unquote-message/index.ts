@@ -105,6 +105,19 @@ export class UnquoteMessage {
       };
     }
 
+    const hadQuotes = this.unquoteDocument(rootDocument);
+    return {
+      content: rootDocument.body.innerHTML.trim(),
+      hadQuotes,
+      detectionMethod: "handlers",
+    };
+  }
+
+  /**
+   * Handle the quotes of `rootDocument` in place, as the options say.
+   * Returns whether it had any.
+   */
+  public unquoteDocument(rootDocument: Document): boolean {
     const quotedElements = new Set<HTMLElement>();
     const elementsToHandle = new Set<HTMLElement>();
 
@@ -163,11 +176,7 @@ export class UnquoteMessage {
       }
     }
 
-    return {
-      content: rootDocument.body.innerHTML.trim(),
-      hadQuotes,
-      detectionMethod: "handlers",
-    };
+    return hadQuotes;
   }
 
   /**
@@ -251,8 +260,8 @@ export class UnquoteMessage {
   #cleanupEmptyElements(document: Document): void {
     const emptyElements: Element[] = [];
 
-    // Find all empty elements
-    document.querySelectorAll("*").forEach((el) => {
+    // Find all empty elements, in the body: not the body itself
+    document.body.querySelectorAll("*").forEach((el) => {
       const text = el.textContent?.trim() || "";
       const hasChildren = el.children.length > 0;
 

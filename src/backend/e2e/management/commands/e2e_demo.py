@@ -33,6 +33,7 @@ WITHHELD_TEXT_SUBJECT = "Withheld plain text thread"
 PARTIALLY_TRASHED_SUBJECT = "Partially trashed thread"
 PARTIALLY_SPAM_SUBJECT = "Partially spam thread"
 TRASHED_SPAM_SUBJECT = "Trashed spam thread"
+RENDERED_HTML_SUBJECT = "Rendered HTML thread"
 
 
 class Command(BaseCommand):
@@ -438,6 +439,7 @@ class Command(BaseCommand):
 
         self._create_inbox_link_thread(mailbox, browser)
         self._create_inbox_withheld_threads(mailbox, browser)
+        self._create_inbox_rendered_thread(mailbox, browser)
         # Listed both in the inbox and in the trash: the trash view opens a
         # thread that is not fully trashed, whose actions must only touch the
         # trashed message.
@@ -504,6 +506,30 @@ class Command(BaseCommand):
 
         # is_import bypasses the spam pipeline so the thread lands in the inbox
         # (the test is the one that reports it as spam).
+        deliver_inbound_message(recipient, parse_email(raw), raw, is_import=True)
+
+    def _create_inbox_rendered_thread(self, mailbox, browser):
+        """Deliver a message whose HTML body the frontend sanitizes, unquotes,
+        linkifies and puts in the message frame, for the E2E tests of what
+        that frame shows."""
+        recipient = f"{mailbox.local_part}@{mailbox.domain.name}"
+        raw = (
+            f"From: External Sender {browser} "
+            f"<external.{browser}@external.invalid>\r\n"
+            f"To: {recipient}\r\n"
+            f"Subject: {RENDERED_HTML_SUBJECT}\r\n"
+            f"Message-ID: <rendered-{browser}@external.invalid>\r\n"
+            "MIME-Version: 1.0\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n"
+            "\r\n"
+            # Without a doctype: a quirks mode parse keeps the table in the p.
+            "<p id=quirks><table><tr><td>Cell text</td></tr></table>\r\n"
+            "<p>Visit https://rendered.example/page today</p>\r\n"
+            '<div id=tall style="height:100vh">Tall block</div>\r\n'
+            "<img src=x onerror=\"document.title='pwned'\">\r\n"
+            '<div class="gmail_quote"><blockquote class="gmail_quote">'
+            "Quoted reply</blockquote></div>\r\n"
+        ).encode()
         deliver_inbound_message(recipient, parse_email(raw), raw, is_import=True)
 
     def _create_inbox_withheld_threads(self, mailbox, browser):

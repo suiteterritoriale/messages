@@ -813,6 +813,29 @@ Old content
                 </div>"
       `);
     });
+
+    it("should keep the body when removing every quote", () => {
+      const html = '<div class="gmail_quote"><blockquote class="gmail_quote">Quoted</blockquote></div>';
+      const result = new UnquoteMessage(html, "", { mode: "remove" }).getHtml();
+      expect(result).toEqual({ content: "", hadQuotes: true, detectionMethod: "handlers" });
+    });
+
+    it("should wrap the quotes of a document in place", () => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML =
+        '<div>New message</div><div class="gmail_quote"><blockquote class="gmail_quote">Quoted</blockquote></div>';
+      const message = doc.body.firstChild;
+      const quote = doc.querySelector("div.gmail_quote");
+
+      expect(new UnquoteMessage("", "", { mode: "wrap" }).unquoteDocument(doc)).toBe(true);
+
+      // The same nodes, moved: not parsed again.
+      expect(doc.body.firstChild).toBe(message);
+      expect(quote!.parentElement!.matches("details.email-quoted-content")).toBe(true);
+      const plain = document.implementation.createHTMLDocument("");
+      plain.body.innerHTML = "<p>No quote</p>";
+      expect(new UnquoteMessage("", "", { mode: "wrap" }).unquoteDocument(plain)).toBe(false);
+    });
   });
 
   describe("Options - depth", () => {

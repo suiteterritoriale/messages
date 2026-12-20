@@ -687,9 +687,10 @@ delivery.
 
 ## User-facing warnings in the reading UI
 
-The reading view shows up to four banners, derived from the message's
+The reading view shows up to three banners (one per `sender-auth` value,
+processing, spam), derived from the message's
 `stmsg_headers` (a serializer projection of the internal `Message.postmark`
-JSONField; Legacy `X-StMsg-*` MIME headers are not read anymore).
+JSONField; legacy `X-StMsg-*` MIME headers are not read anymore).
 
 > Naming note: "postmark" here is an **internal per-delivery pipeline record**
 > (`Message.postmark`), not the Postmark email SaaS.

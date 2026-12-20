@@ -333,14 +333,26 @@ def call_rspamd(
     return action, None, result
 
 
+# The ``fallback_charset`` values already logged by this process.
+_reported_fallback_charsets: set[str] = set()
+
+
 def _check_fallback_charset(result: Dict[str, Any]) -> None:
     """Log an error when rspamd reads text that has no usable charset in
     another charset than the app shows it in: the reader would be shown
     words the filter did not scan. rspamd names its ``options.fallback_charset``
-    in the reply, as configured (``rspamd-fallback-charset.patch``)."""
+    in the reply, as configured (``rspamd-fallback-charset.patch``).
+
+    Once per process and value: a stock rspamd names none in any reply, and
+    each error would be a Sentry event."""
     reported = result.get("fallback_charset")
     codec = charsets.codec(reported) if isinstance(reported, str) else None
-    if codec != DEFAULT_PARSE_OPTIONS.fallback_codec:
+    key = repr(reported)[:100]
+    if (
+        codec != DEFAULT_PARSE_OPTIONS.fallback_codec
+        and key not in _reported_fallback_charsets
+    ):
+        _reported_fallback_charsets.add(key)
         logger.error(
             "rspamd fallback_charset is %r, the app's is %r: set rspamd's "
             "options.fallback_charset to the app's",

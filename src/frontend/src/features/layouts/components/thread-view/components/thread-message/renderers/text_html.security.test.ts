@@ -8,7 +8,16 @@
  * remote loads (which survive sanitisation by design).
  */
 import { describe, it, expect } from "vitest";
-import { renderTextHtml, ExternalImageOptions } from "./text_html";
+import { sanitizeTextHtml, ExternalImageOptions } from "./text_html";
+
+/** The nodes shown, as HTML. */
+const renderTextHtml = (...args: Parameters<typeof sanitizeTextHtml>): string => {
+  const fragment = sanitizeTextHtml(...args);
+  if (!fragment) return "";
+  const container = fragment.ownerDocument.createElement("div");
+  container.append(fragment);
+  return container.innerHTML;
+};
 
 const render = (html: string) => renderTextHtml(html, new Map());
 

@@ -29,8 +29,10 @@ Rewritten:
 - The search index of each thread with a message reparsed: what is shown
   of a body (and so indexed) may have changed with nothing above.
 
-Reported only: messages that no longer parse, those SMTP would now refuse,
-and those whose Message-ID, date, sender or recipients now read otherwise.
+Reported only: messages that no longer parse, received or imported ones whose
+headers SMTP would now refuse (a folded first line aside: stored, it is
+under our Received header), and those whose Message-ID, date, sender or
+recipients now read otherwise.
 Threading, dedup and delivery state hang on these. Also counted: received
 messages repeating a Content-Type, a Content-Transfer-Encoding or a
 boundary, which only ``/submit/`` refuses, and messages with an attachment
@@ -52,6 +54,7 @@ Usage:
 """
 
 import datetime
+import logging
 import math
 import time
 import uuid
@@ -81,6 +84,8 @@ from core.mda.inbound_create import stored_subject
 from core.mda.refusal import header_refusal, mime_header_refusal
 from core.mda.utils import message_snippet
 from core.services.search.coalescer import enqueue_thread_reindex
+
+logger = logging.getLogger(__name__)
 
 # What ``clean_display_name`` changes, but spaces at either end. PostgreSQL
 # text holds no NUL, so the class leaves it out.
@@ -374,49 +379,66 @@ class Command(BaseCommand):
                 report.add("thread stats skipped: large latest blob", thread.id)
             source, snippet = latest.get(thread.id, (None, None))
             if apply:
-                # The messages and their thread change together: a run killed
-                # between the two would leave a thread subject no run renames.
-                with transaction.atomic():
-                    locked = models.Thread.objects.select_for_update().get(id=thread.id)
-                    # A split since the read moved them: the next run sees
-                    # them in their new thread, with its subject.
-                    here = set(
-                        locked.messages.filter(
-                            id__in=[message.id for message, _ in writes[thread.id]]
-                        ).values_list("id", flat=True)
+                try:
+                    changed = self._apply(
+                        thread.id,
+                        writes[thread.id],
+                        (source, snippet, renamed[thread.id], stats),
+                        thread.id in reparsed,
+                        report,
                     )
-                    for message, fields in writes[thread.id]:
-                        if message.id not in here:
-                            report.add("moved to another thread, kept", message.id)
-                            continue
-                        if "postmark" in fields:
-                            # Into the postmark as it is now, not as read
-                            # before parsing: another writer may have changed it.
-                            current = (
-                                models.Message.objects.select_for_update()
-                                .values_list("postmark", flat=True)
-                                .get(id=message.id)
-                            )
-                            message.postmark = {
-                                **(current or {}),
-                                "widget-referer": message.postmark["widget-referer"],
-                            }
-                        message.save(update_fields=fields)
-                    changed = self._refresh(
-                        locked, source, snippet, renamed[thread.id], stats
-                    )
-                    if changed:
-                        locked.save(update_fields=changed)
-                    if thread.id in reparsed and settings.OPENSEARCH_INDEX_THREADS:
-                        transaction.on_commit(
-                            lambda tid=thread.id: enqueue_thread_reindex(tid)
-                        )
+                except Exception:  # pylint: disable=broad-exception-caught
+                    # Rolled back, the next threads go on: a run takes it
+                    # again.
+                    logger.exception("Thread %s not updated", thread.id)
+                    report.add("error, not updated", thread.id)
+                    changed = []
             else:
                 changed = self._refresh(
                     thread, source, snippet, renamed[thread.id], stats
                 )
             for field in changed:
                 report.add(f"thread {field}", thread.id)
+
+    @classmethod
+    def _apply(cls, thread_id, writes, refresh, reindex, report):
+        """Write the message fields of one thread, then its own; return
+        the thread fields changed. ``refresh`` holds the arguments of
+        ``_refresh`` after the thread."""
+        # The messages and their thread change together: a run killed
+        # between the two would leave a thread subject no run renames.
+        with transaction.atomic():
+            locked = models.Thread.objects.select_for_update().get(id=thread_id)
+            # A split since the read moved them: the next run sees them in
+            # their new thread, with its subject.
+            here = set(
+                locked.messages.filter(
+                    id__in=[message.id for message, _ in writes]
+                ).values_list("id", flat=True)
+            )
+            for message, fields in writes:
+                if message.id not in here:
+                    report.add("moved to another thread, kept", message.id)
+                    continue
+                if "postmark" in fields:
+                    # Into the postmark as it is now, not as read before
+                    # parsing: another writer may have changed it.
+                    current = (
+                        models.Message.objects.select_for_update()
+                        .values_list("postmark", flat=True)
+                        .get(id=message.id)
+                    )
+                    message.postmark = {
+                        **(current or {}),
+                        "widget-referer": message.postmark["widget-referer"],
+                    }
+                message.save(update_fields=fields)
+            changed = cls._refresh(locked, *refresh)
+            if changed:
+                locked.save(update_fields=changed)
+            if reindex and settings.OPENSEARCH_INDEX_THREADS:
+                transaction.on_commit(lambda: enqueue_thread_reindex(thread_id))
+        return changed
 
     @staticmethod
     def _check(message, parsed, recipients, report, renamed):
@@ -425,7 +447,7 @@ class Command(BaseCommand):
         refusal = header_refusal(
             parsed, accepted=frozenset(settings.MESSAGES_INBOUND_ACCEPTED_DEFECTS)
         )
-        if refusal is not None:
+        if refusal is not None and not message.is_sender:
             report.add(f"would be refused: {refusal['reason']}", message.id)
         # Refused by /submit/ even when the repeated values are the same,
         # which inbound accepts: counted to decide whether inbound should

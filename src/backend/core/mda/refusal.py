@@ -21,9 +21,12 @@ _MALFORMED_HEADER_SECTION_DETAILS = {
 # pieces differently. Readers also differ on a boundary that ends in a space,
 # or holds a quote, a backslash, a ";" or a non-ASCII character, and on
 # delimiter lines in another case, after the closing one or after a lone CR,
-# and on a nested multipart that reuses an enclosing boundary. jmap_email
-# shows that multipart without its parts, and for the last two (ambiguous
-# delimiters, a reused boundary) no part of the message.
+# and on a nested multipart that reuses an enclosing boundary. A multipart
+# with no delimiter line, which RFC 2046 §5.1.1 forbids, rspamd splits at
+# the next line of its boundary anywhere in the message: another
+# multipart's closing ``--Y--`` reads as a delimiter of ``Y--``. jmap_email
+# shows that multipart without its parts, and for ambiguous delimiters and
+# a reused boundary no part of the message.
 _BOUNDARY_DETAILS = {
     "NoBoundaryInMultipartDefect": "A multipart has no boundary",
     "EncodedWordInBoundaryDefect": "A boundary holds an encoded word",
@@ -31,12 +34,14 @@ _BOUNDARY_DETAILS = {
     "InvalidBoundaryDefect": "A boundary is not one readers agree on",
     "AmbiguousDelimiterDefect": "A delimiter line may be read otherwise",
     "BoundaryReuseAmbiguousStructure": "A nested multipart reuses a boundary",
+    # Last: the cases above may leave a multipart without delimiter lines.
+    "StartBoundaryNotFoundDefect": "A multipart has no delimiter line",
 }
 
 # A NUL ends a value or a field name for some readers and not for others
 # (Inbox Invasion, CCS '24). An attachment named with two extensions is not
-# refused: it is served under the filename rspamd checked
-# (jmap_email's ``dispositions.read``).
+# refused: it is served unnamed, or under a name with the extension rspamd
+# checked (jmap_email's ``dispositions.read``).
 _AMBIGUOUS_MIME_DETAILS = {
     "NulInHeaderDefect": "A MIME header holds a NUL",
 }
@@ -67,7 +72,8 @@ _REPEATED_MIME_HEADER_DETAILS = {
 }
 
 # Parts past jmap_email's ``max_mime_nesting_depth`` or ``max_mime_parts``
-# are not shown. No real mail comes near either.
+# are not shown; past rspamd's 10000 parts, carried messages included, the
+# next ones were not scanned. No real mail comes near either.
 _MIME_LIMIT_DETAILS = {
     "MimeNestingLimitDefect": "Multiparts are nested too deep",
     "MimePartLimitDefect": "The message has too many MIME parts",
@@ -145,7 +151,8 @@ def header_refusal(
     - a Content-Type, Content-Transfer-Encoding or boundary repeated with
       another value, at any depth;
     - a NUL in a MIME header;
-    - multiparts nested deeper, or more parts, than jmap_email reads.
+    - multiparts nested deeper, or more parts, than jmap_email reads, or
+      more parts than rspamd scans.
 
     Each is a defect of ``REFUSABLE_DEFECTS``, refused unless in
     ``accepted``; a repeated header is ``DuplicateFromDefect`` for From,

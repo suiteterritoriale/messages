@@ -10,6 +10,8 @@ Pin the behavior that:
 - Concurrent calls with different ``options=`` do not interfere.
 """
 
+import base64
+import binascii
 import logging
 import threading
 from dataclasses import FrozenInstanceError
@@ -186,7 +188,7 @@ class TestCustomOptionsOnParseEmail:
                 self._nested_multipart(levels), body_structure=True, extensions=True
             )
         assert self._texts(parsed) == texts
-        assert ("parts dropped" in caplog.text) == (not texts)
+        assert ("parts not read" in caplog.text) == (not texts)
         assert ("MimeNestingLimitDefect" in parsed["_ext"]["defects"]) == (not texts)
         node = parsed["bodyStructure"]
         while node["subParts"]:
@@ -205,8 +207,130 @@ class TestCustomOptionsOnParseEmail:
                 extensions=True,
             )
         assert len(parsed["textBody"]) == 9
-        assert ("parts dropped" in caplog.text) == dropped
+        assert ("parts not read" in caplog.text) == dropped
         assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == dropped
+
+    @staticmethod
+    def _carrying(leaves: int, layers: list[bytes]) -> bytes:
+        """A text part after a message carrying ``leaves`` parts, wrapped
+        in each of ``layers``, a part's header section, the last outside."""
+        body = (
+            b"Content-Type: multipart/mixed; boundary=in\n\n"
+            + b"--in\n\nx\n" * leaves
+            + b"--in--\n"
+        )
+        for layer in layers:
+            if b"base64" in layer:
+                body = base64.encodebytes(body)
+            body = (
+                b"Content-Type: multipart/mixed; boundary=out\n\n--out\n"
+                + layer
+                + b"\n"
+                + body
+                + b"\n--out\nContent-Type: text/plain\n\nhttp://evil.test/\n--out--\n"
+            )
+        return b"From: a@x.test\n" + body
+
+    @pytest.mark.parametrize(
+        "layers",
+        [
+            [b"Content-Type: message/rfc822\n"],
+            [b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n"],
+            [
+                b"Content-Type: application/octet-stream; name=x.eml\n"
+                b"Content-Transfer-Encoding: base64\n"
+            ],
+            [
+                b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n",
+                b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n",
+            ],
+        ],
+    )
+    @pytest.mark.parametrize(("leaves", "hidden"), [(9000, False), (10050, True)])
+    def test_parts_of_carried_messages_count_as_rspamd_counts_them(
+        self, layers, leaves, hidden
+    ):
+        """rspamd parses a carried message and counts its parts with the
+        others: past 10000 it scans none, the text part after it either."""
+        parsed = parse_email(self._carrying(leaves, layers), extensions=True)
+        assert [p["type"] for p in parsed["textBody"]] == ["text/plain"]
+        assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == hidden
+
+    @pytest.mark.parametrize(("leaves", "hidden"), [(9994, False), (9995, True)])
+    def test_base64_damaged_at_its_end_counts_one_part_more(self, leaves, hidden):
+        """Its last bytes may end one more part for rspamd. 9995 parts in
+        base64 that reads alike are not enough (see above)."""
+        raw = self._carrying(
+            leaves,
+            [b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n"],
+        )
+        head, _, tail = raw.partition(b"\n\n--out\nContent-Type: text/plain")
+        damaged = head.rstrip(b"=\n") + b"\n\n--out\nContent-Type: text/plain" + tail
+        assert damaged != raw
+        parsed = parse_email(damaged, extensions=True)
+        assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == hidden
+
+    @pytest.mark.parametrize(
+        "layer",
+        [
+            b"Content-Type: message/rfc822\nContent-Transfer-Encoding: x-uuencode\n",
+            b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64;\n",
+            b"Content-Type: application/octet-stream; name=x.eml\n"
+            b"Content-Transfer-Encoding: (c) base64\n",
+        ],
+    )
+    def test_a_carried_message_not_decoded_counts_as_the_limit(self, layer):
+        """rspamd decodes these: what it counts in them is not known."""
+        parsed = parse_email(self._carrying(1, [layer]), extensions=True)
+        assert "MimePartLimitDefect" in parsed["_ext"]["defects"]
+
+    def test_a_carried_message_taking_its_multiparts_base64_counts_as_the_limit(
+        self,
+    ):
+        """rspamd decodes it with the base64 of the multipart it is in."""
+        raw = (
+            b"From: a@x.test\nContent-Type: multipart/mixed; boundary=out\n"
+            b"Content-Transfer-Encoding: base64\n\n--out\n"
+            b"Content-Type: message/rfc822\n\nRnJvbTogYUB4LnRlc3QKCng=\n--out--\n"
+        )
+        parsed = parse_email(raw, extensions=True)
+        assert "MimePartLimitDefect" in parsed["_ext"]["defects"]
+
+    def test_carried_messages_in_base64_never_decode_to_the_cap(self):
+        """Each layer of base64 is three quarters of the one around it."""
+        layer = b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n"
+        parsed = parse_email(self._carrying(100, [layer] * 30), extensions=True)
+        assert "MimePartLimitDefect" not in parsed["_ext"]["defects"]
+
+    @pytest.mark.parametrize(("layers", "reached"), [(3, False), (4, True)])
+    def test_decoding_thrice_the_message_counts_as_the_limit(self, layers, reached):
+        """Quoted-printable does not shrink: without a cap, each layer of
+        carried messages would cost a pass over the whole message."""
+        body = b"Content-Type: text/plain\n\n" + b"x\n" * 1000
+        for i in range(layers):
+            body = (
+                b"Content-Type: multipart/mixed; boundary=b%d\n\n--b%d\n" % (i, i)
+                + b"Content-Type: message/rfc822\n"
+                + b"Content-Transfer-Encoding: quoted-printable\n\n"
+                + binascii.b2a_qp(body)
+                + b"\n--b%d--\n" % i
+            )
+        parsed = parse_email(b"From: a@x.test\n" + body, extensions=True)
+        assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == reached
+
+    @pytest.mark.parametrize(
+        ("body", "reached"),
+        [(b"From: a@x.test\n\nx=\n", False), (b"From: a@x.test\n\nx=ZZ\n", True)],
+    )
+    def test_damaged_quoted_printable_counts_as_the_limit(self, body, reached):
+        """Decoders read it each their own way: what rspamd counts in it
+        is not known."""
+        raw = (
+            b"From: a@x.test\nContent-Type: message/rfc822\n"
+            b"Content-Transfer-Encoding: quoted-printable\n\n" + body
+        )
+        parsed = parse_email(raw, extensions=True)
+        assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == reached
 
     def test_parts_past_5000_are_the_callers_choice(self):
         raw = self._flat_multipart(6000)

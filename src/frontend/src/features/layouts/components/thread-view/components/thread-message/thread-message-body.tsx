@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { getRequestUrl, getApiOrigin } from "@/features/api/utils";
 import { getBlobDownloadRetrieveUrl } from "@/features/api/gen/blob/blob";
 import { UnquoteMessage } from '@/features/utils/unquote-message';
@@ -14,9 +13,10 @@ import { getMailboxesImageProxyListUrl } from "@/features/api/gen/mailboxes/mail
 import { getNativeServerUrl, toNativeMediaUrl } from "@/features/native/media-url";
 import { EXTERNAL_IMAGES_CONSENT_KEY } from "@/features/config/constants";
 import { handle } from "@/features/utils/errors";
-import { isWithheld, renderBodyParts } from "./renderers";
-import { htmlSourceText, linkifyHtml } from "./renderers/linkify";
+import { isWithheld, renderBodyPartsDocument } from "./renderers";
+import { htmlSourceText, linkifyNode } from "./renderers/linkify";
 import {
+    copyMessageInto,
     findAnchorTarget,
     findFollowedLink,
     mayHaveViewportHeightLengths,
@@ -144,16 +144,19 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
             : null,
     }), [canDisplayExternalImages, displayExternalImages, selectedMailbox]);
 
-    const sanitizedHtmlBody = useMemo(() => {
-        const renderedContent = renderBodyParts(
+    // The message, in the body of an inert document. Its nodes are copied into
+    // the iframe, never serialized and parsed again: the iframe shows the tree
+    // DOMPurify checked.
+    const messageDocument = useMemo(() => {
+        const doc = renderBodyPartsDocument(
             bodyParts,
             cidToBlobUrlMap,
             externalImageOptions,
             t("This part of the message is not displayed: it could not be read safely."),
         );
 
-        if (!renderedContent) {
-            return "";
+        if (!doc.body.hasChildNodes()) {
+            return null;
         }
 
         // Check content types to determine processing mode. The plain text
@@ -162,16 +165,13 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
         const hasHtmlPart = bodyParts.some(part => part.type === "text/html");
         const hasOnlyPlainText = bodyParts.every(part => part.type === "text/plain" && !isWithheld(part));
 
-        let htmlContent = renderedContent;
-
         if (hasHtmlPart) {
             // Process HTML content with UnquoteMessage for quote detection
-            const unquoteMessage = new UnquoteMessage(renderedContent, '', {
+            new UnquoteMessage('', '', {
                 mode: 'wrap',
                 ignoreFirstForward: true,
                 depth: 0,
-            });
-            htmlContent = unquoteMessage.getHtml().content;
+            }).unquoteDocument(doc);
         } else if (hasOnlyPlainText) {
             // Pure plain text - process original content through UnquoteMessage for quote detection
             const rawTextContent = bodyParts.map(part => part.content).join("\n");
@@ -180,9 +180,10 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
                 ignoreFirstForward: true,
                 depth: 0,
             });
-            const unquotedText = unquoteMessage.getText().content;
-
-            htmlContent = renderToStaticMarkup(<p className="text-plain-content">{unquotedText}</p>);
+            const paragraph = doc.createElement("p");
+            paragraph.className = "text-plain-content";
+            paragraph.textContent = unquoteMessage.getText().content;
+            doc.body.replaceChildren(paragraph);
         }
         // Otherwise, mixed content (plain text + images, etc.) - use rendered content directly
 
@@ -194,7 +195,8 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
                 .filter(part => part.type === "text/html" || part.type === "text/plain")
                 .map(part => part.type === "text/html" ? htmlSourceText(part.content) : part.content)
             : undefined;
-        return linkifyHtml(htmlContent, sources);
+        linkifyNode(doc.body, sources);
+        return doc;
     }, [bodyParts, cidToBlobUrlMap, externalImageOptions, t]);
 
     const wrappedHtml = useMemo(() => {
@@ -387,12 +389,10 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
                 }
                 </style>
             </head>
-            <body style="${ROOT_SIZING_GUARD}" data-theme-variant="${variant}">
-                ${sanitizedHtmlBody}
-            </body>
+            <body style="${ROOT_SIZING_GUARD}" data-theme-variant="${variant}"></body>
             </html>
       `;
-    }, [sanitizedHtmlBody, cunninghamTheme, variant, areLinksDisabled]);
+    }, [cunninghamTheme, variant, areLinksDisabled]);
 
     const resizeObserverRef = useRef<ResizeObserver | null>(null);
     const isIframeLoadedRef = useRef(false);
@@ -482,6 +482,36 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
         });
     }, [confirmLinkOpening, trustedLinkDomains, scrollToAnchor]);
 
+    // Not from the sources: an attribute may write "vh" as "&#118;h".
+    const mayHaveViewportHeights = useMemo(
+        () => messageDocument !== null && mayHaveViewportHeightLengths(messageDocument.body.innerHTML),
+        [messageDocument],
+    );
+
+    // Put the message in the loaded iframe document.
+    const fillMessage = useCallback((doc: Document) => {
+        copyMessageInto(doc.body, messageDocument);
+        try {
+            if (mayHaveViewportHeights) {
+                removeViewportHeightLengths(doc);
+            }
+        } catch (error) {
+            // Best effort: a message keeping its viewport sizes only
+            // overflows its iframe, it must still be sized and shown.
+            handle(new Error("Failed to drop the viewport sizes of a message."), { extra: { error } });
+        }
+    }, [messageDocument, mayHaveViewportHeights]);
+
+    // The message changed (external images allowed, for instance) while the
+    // iframe document, which does not hold it, stays loaded.
+    useEffect(() => {
+        const doc = iframeRef.current?.contentDocument;
+        if (isIframeLoadedRef.current && doc?.URL === 'about:srcdoc') {
+            fillMessage(doc);
+            resizeIframe();
+        }
+    }, [fillMessage, resizeIframe]);
+
     const handleIframeLoad = useCallback(() => {
         try {
             resizeObserverRef.current?.disconnect();
@@ -508,15 +538,7 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
             doc.addEventListener('click', handleLinkActivation);
             doc.addEventListener('auxclick', handleLinkActivation);
 
-            try {
-                if (mayHaveViewportHeightLengths(sanitizedHtmlBody)) {
-                    removeViewportHeightLengths(doc);
-                }
-            } catch (error) {
-                // Best effort: a message keeping its viewport sizes only
-                // overflows its iframe, it must still be sized and shown.
-                handle(new Error("Failed to drop the viewport sizes of a message."), { extra: { error } });
-            }
+            fillMessage(doc);
             // Sized synchronously so the height is right when onLoad fires.
             resizeIframe();
 
@@ -543,7 +565,7 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
             // fails above must not keep it hidden. The error still propagates.
             onLoad?.();
         }
-    }, [onLoad, resizeIframe, handleLinkActivation, sanitizedHtmlBody, wrappedHtml]);
+    }, [onLoad, resizeIframe, handleLinkActivation, fillMessage, wrappedHtml]);
 
     // A message rendered folded was measured with a 0px high iframe viewport: a
     // style depending on the viewport height (e.g. a `@media (orientation)`

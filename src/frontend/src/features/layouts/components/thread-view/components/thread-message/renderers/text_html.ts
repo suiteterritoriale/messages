@@ -23,17 +23,20 @@ export const MIN_IMAGE_SIZE = 4;
 
 
 /**
- * Render HTML content with sanitization and CID resolution.
- * Opens external links in new tabs and transforms cid: references to blob URLs.
- * Handles external images according to provided options.
+ * Sanitize HTML content, resolve its cid: images and handle external images
+ * according to the options. Links open in new tabs.
+ *
+ * Returns the nodes in the inert document DOMPurify parsed them in: nothing
+ * in it loads or runs. They are shown as they are, never serialized and
+ * parsed again, which could give another tree than the one checked.
  */
-export function renderTextHtml(
+export function sanitizeTextHtml(
     content: string,
     cidToBlobUrlMap: Map<string, string>,
     externalImageOptions?: ExternalImageOptions
-): string {
+): DocumentFragment | null {
     if (!content) {
-        return "";
+        return null;
     }
 
     const domPurify = DomPurify();
@@ -130,5 +133,6 @@ export function renderTextHtml(
         // <source> is forbidden so a <picture> always renders its <img> fallback,
         // whose src goes through the CID resolution and the image proxy.
         FORBID_TAGS: ["script", "object", "iframe", "embed", "audio", "video", "source"],
+        RETURN_DOM_FRAGMENT: true,
     });
 }
