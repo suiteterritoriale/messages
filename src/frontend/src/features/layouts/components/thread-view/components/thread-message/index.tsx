@@ -96,14 +96,16 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
             if (message.htmlBody.length === 0) {
                 return [[], []] as const;
             }
-            // Process each HTML body part for drive attachments
-            const allDriveAttachments: ReturnType<typeof MailHelper.extractDriveAttachmentsFromHtmlBody>[1] = [];
+            // The drive attachment list stays in the content: the body
+            // renderer removes its nodes.
+            const allDriveAttachments: DriveFile[] = [];
             const processedParts = message.htmlBody.map(part => {
-                const partContent = part?.content || "";
+                const content = part?.content || "";
                 const partType = part?.type || "text/html";
                 const partId = part?.partId || "";
-                const [content, attachments] = MailHelper.extractDriveAttachmentsFromHtmlBody(partContent);
-                allDriveAttachments.push(...attachments);
+                if (partType === "text/html") {
+                    allDriveAttachments.push(...MailHelper.getDriveAttachmentsFromHtmlBody(content));
+                }
                 return { partId, type: partType, content, isEncodingProblem: part?.isEncodingProblem };
             });
             return [processedParts, allDriveAttachments] as const;

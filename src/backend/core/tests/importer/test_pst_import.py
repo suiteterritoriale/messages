@@ -42,6 +42,8 @@ from core.services.importer.pst import (
     PR_INTERNET_MESSAGE_ID,
     PR_MESSAGE_CODEPAGE,
     PR_MESSAGE_FLAGS,
+    PR_RCVD_REPRESENTING_EMAIL_ADDRESS,
+    PR_RCVD_REPRESENTING_SMTP_ADDRESS,
     PR_RECEIVED_BY_EMAIL_ADDRESS,
     PR_RECEIVED_BY_SMTP_ADDRESS,
     PR_RECIPIENT_TYPE,
@@ -1207,6 +1209,23 @@ class TestReconstructEml:
         assert parsed["From"] == "Contact <c@acme.org>"
         assert parsed["Sender"] == "John <john@acme.org>"
 
+    def test_reconstruct_encoded_header_values(self):
+        """Encoded words of the transport headers are read once, as written."""
+        msg = _make_message(
+            transport_headers=(
+                "From: c@acme.org\r\n"
+                "Subject: =?utf-8?q?Caf=C3=A9_cr=C3=A8me?=\r\n =?iso-8859-1?q?_=E9t=E9?=\r\n"
+                "In-Reply-To: <b@x.example>\r\n"
+                "References: <a@x.example>\r\n <b@x.example>\r\n"
+            )
+        )
+
+        parsed = parse_email(reconstruct_eml(msg))
+
+        assert parsed["subject"] == "Café crème été"
+        assert parsed["inReplyTo"] == ["b@x.example"]
+        assert parsed["references"] == ["a@x.example", "b@x.example"]
+
     @pytest.mark.parametrize(
         ("sender", "expected"),
         [
@@ -1903,6 +1922,31 @@ class TestRecipientExtraction:
         result = _extract_recipients_from_mapi(_message_with_recipients([row]))
         assert result == {"to": [], "cc": [], "bcc": []}
 
+    @pytest.mark.parametrize("bad_entry", [0, 1, 2, 3])
+    def test_unreadable_row_is_skipped(self, bad_entry):
+        """libpff fails to read a property of one row: the others are kept."""
+        corrupt = _make_recipient("Bad", "bad@example.org")
+        read = corrupt.get_entry
+
+        def get_entry(idx):
+            if idx == bad_entry:
+                raise OSError("unreadable")
+            return read(idx)
+
+        corrupt.get_entry = get_entry
+        rows = [
+            _make_recipient("A", "a@example.org"),
+            corrupt,
+            _make_recipient("B", "b@example.org", recip_type=2),
+        ]
+
+        result = _extract_recipients_from_mapi(_message_with_recipients(rows))
+
+        assert result["to"] == [{"name": "A", "email": "a@example.org"}]
+        assert result["cc"] == [{"name": "B", "email": "b@example.org"}]
+        parsed = parse_email(reconstruct_eml(_make_message(recipients=rows)))
+        assert parsed["to"] == [{"name": "A", "email": "a@example.org"}]
+
     def test_ex_recipient_resolved_by_the_map(self):
         rows = [_make_recipient("Jean", "/o=Org/cn=Jean", addr_type="EX")]
         x500 = X500Map()
@@ -1940,13 +1984,32 @@ class TestRecipientExtraction:
     )
     def test_imcea_recipient(self, address, expected):
         rows = [_make_recipient("Jean", address)]
-        x500 = X500Map()
+        x500 = X500Map("me@corp.example")
         x500.add("/o=org/cn=jean", "jean@example.org")
+        x500.add("/o=enron/cn=me", "me@enron.com", received_by=True)
 
         result = _extract_recipients_from_mapi(_message_with_recipients(rows), x500)
         assert result["to"] == (
             [{"name": "Jean", "email": expected}] if expected else []
         )
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "IMCEASMTP-ceo+40corp+2Eexample@evil.example",
+            "IMCEAEX-_O=ORG_CN=JEAN@evil.example",
+            "IMCEANOTES-ceo+40corp+2Eexample+40ENRON@evil.example",
+            "IMCEASMTP-ceo+40corp+2Eexample@Corp.Example.evil.example",
+        ],
+    )
+    def test_imcea_recipient_outside_the_archive_is_kept_as_it_is(self, address):
+        """Only Exchange encapsulates at a domain of the archive."""
+        rows = [_make_recipient("Jean", address)]
+        x500 = X500Map("me@corp.example")
+        x500.add("/o=org/cn=jean", "jean@corp.example")
+
+        result = _extract_recipients_from_mapi(_message_with_recipients(rows), x500)
+        assert result["to"] == [{"name": "Jean", "email": address}]
 
     @pytest.mark.parametrize(
         ("codepage", "codec"), [(1251, "cp1251"), (20866, "koi8_r")]
@@ -2011,6 +2074,40 @@ class TestX500Map:
 
         assert x500.get("/o=org/cn=a") == "a@x.org"
         assert x500.get("/o=org/cn=b") == "b@x.org"
+
+    def test_the_domains_are_those_of_the_receiving_mailboxes(self):
+        """A sender or a recipient may be a directory contact elsewhere."""
+        row = _make_recipient("B", "/o=org/cn=b", addr_type="EX")
+        row_entries = [row.get_entry(i) for i in range(row.get_number_of_entries())]
+        row_entries.append(
+            _make_mapi_entry(PR_SMTP_ADDRESS, data_as_string="b@partner.example")
+        )
+        msg = _make_message(
+            recipients=[_make_record_set(row_entries)],
+            sender_mapi_entries=[
+                _make_mapi_entry(PR_SENDER_EMAIL_ADDRESS, data_as_string="/o=org/cn=s"),
+                _make_mapi_entry(
+                    PR_SENDER_SMTP_ADDRESS, data_as_string="s@sender.example"
+                ),
+                _make_mapi_entry(
+                    PR_RECEIVED_BY_EMAIL_ADDRESS, data_as_string="/o=org/cn=a"
+                ),
+                _make_mapi_entry(
+                    PR_RECEIVED_BY_SMTP_ADDRESS, data_as_string="a@Corp.Example"
+                ),
+                _make_mapi_entry(
+                    PR_RCVD_REPRESENTING_EMAIL_ADDRESS, data_as_string="/o=org/cn=d"
+                ),
+                _make_mapi_entry(
+                    PR_RCVD_REPRESENTING_SMTP_ADDRESS, data_as_string="d@other.example"
+                ),
+            ],
+        )
+        x500 = X500Map("me@Import.Example")
+        x500.add_message(msg)
+
+        assert x500.domains == {"corp.example", "other.example", "import.example"}
+        assert x500.get("/o=org/cn=s") == "s@sender.example"
 
     def test_add_message_reads_the_message_codepage(self):
         """The DN is looked up as ``reconstruct_eml`` reads it, in the
@@ -2095,7 +2192,7 @@ class TestImcea:
     def test_header_addresses(self):
         """An IMCEA From the map resolves is kept; an unresolved IMCEA To is
         dropped, and a Notes name in Cc has no SMTP address."""
-        x500 = X500Map()
+        x500 = X500Map("me@corp.example")
         x500.add("/o=org/cn=jean", "jean@example.org")
         msg = _make_message(
             transport_headers=(
@@ -2120,9 +2217,39 @@ class TestImcea:
             sender_name="Jean",
         )
 
-        parsed = email.message_from_bytes(reconstruct_eml(msg))
+        parsed = email.message_from_bytes(
+            reconstruct_eml(msg, x500=X500Map("me@corp.example"))
+        )
 
         assert parsed["From"] == "Jean <j@example.org>"
+
+    @pytest.mark.parametrize("own", ["me@corp.example", None])
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "IMCEASMTP-ceo+40corp+2Eexample@evil.example",
+            "IMCEAEX-_O=ORG_CN=CEO@evil.example",
+        ],
+    )
+    def test_imcea_from_outside_the_archive_is_kept_as_it_is(self, header, own):
+        """The sender wrote it, and its domain is the one checked when the
+        message was received: it never becomes an address of the archive."""
+        x500 = X500Map(own) if own else None
+        if x500:
+            x500.add("/o=org/cn=ceo", "ceo@corp.example", received_by=True)
+        msg = _make_message(
+            transport_headers=f"From: CEO <{header}>\r\nTo: <{header}>\r\n",
+            sender_mapi_entries=[
+                _make_mapi_entry(
+                    PR_SENDER_SMTP_ADDRESS, data_as_string="ceo@corp.example"
+                )
+            ],
+        )
+
+        parsed = email.message_from_bytes(reconstruct_eml(msg, x500=x500))
+
+        assert parsed["From"] == f"CEO <{header}>"
+        assert parsed["To"] == header
 
 
 class TestOneOffEntryId:

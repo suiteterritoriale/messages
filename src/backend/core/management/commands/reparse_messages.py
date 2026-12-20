@@ -432,7 +432,11 @@ class Command(BaseCommand):
                         **(current or {}),
                         "widget-referer": message.postmark["widget-referer"],
                     }
-                message.save(update_fields=fields)
+                # Not save(): it validates every field and may date the
+                # bin or the archive, which reparsing does not change.
+                models.Message.objects.filter(id=message.id).update(
+                    **{field: getattr(message, field) for field in fields}
+                )
             changed = cls._refresh(locked, *refresh)
             if changed:
                 locked.save(update_fields=changed)

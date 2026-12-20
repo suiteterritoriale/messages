@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `=?` outside words shows none of its words, as rspamd. Controls in
   decoded header values are `?`, as rspamd shows them; subjects and
   display names are on one line, without bidi controls.
-- A message id longer than 998 characters is dropped.
+- A message id longer than 998 octets in UTF-8 is dropped.
 - **Breaking:** the MIME tree is split and decoded here, no longer by the
   stdlib, and only where every reader does it alike. Where readers may
   differ, less is shown: an `application/octet-stream` attachment, a

@@ -246,7 +246,7 @@ export const AttachmentPreviewModal = () => {
 /**
  * Extracts the previewable attachments of a single message — both regular
  * blobs (via ``message.attachments``) and Drive files (extracted from the
- * HTML body via ``MailHelper.extractDriveAttachmentsFromHtmlBody``).
+ * HTML body via ``MailHelper.getDriveAttachmentsFromHtmlBody``).
  */
 function resolveMessageAttachments(message: Message, drivePreviewBaseUrl: string): ResolvedAttachment[] {
     const senderName = MailHelper.displayName(message.sender.name) || message.sender.email;
@@ -284,9 +284,9 @@ function collectDriveFiles(message: Message): DriveFile[] {
     if (message.htmlBody.length === 0) return [];
     const collected: DriveFile[] = [];
     for (const part of message.htmlBody) {
-        const partContent = part?.content || "";
-        const [, attachments] = MailHelper.extractDriveAttachmentsFromHtmlBody(partContent);
-        collected.push(...attachments);
+        if ((part?.type || "text/html") === "text/html") {
+            collected.push(...MailHelper.getDriveAttachmentsFromHtmlBody(part?.content || ""));
+        }
     }
     return collected;
 }

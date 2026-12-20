@@ -34,7 +34,12 @@ from jmap_email import (
 )
 from jmap_email.types import EmailAddress
 
-from core.mda.addresses import UNKNOWN_SENDER, address_domain, ascii_lower
+from core.mda.addresses import (
+    UNKNOWN_SENDER,
+    address_domain,
+    ascii_lower,
+    normalize_domain,
+)
 from core.mda.utils import ARCHIVE_COMPOSE_OPTIONS
 from core.services.s3_seekable import BUFFER_NONE, S3SeekableReader
 
@@ -756,12 +761,17 @@ def _decapsulate(address: str) -> tuple[str, str] | None:
 
 
 class X500Map:
-    """The SMTP address of each X.500 DN the PST pairs with exactly one.
+    """The SMTP address of each X.500 DN the PST pairs with exactly one, and
+    the domains of the archive.
 
     Exchange stores an internal mailbox by its DN (``/o=Org/ou=.../cn=...``),
     and the SMTP address only in some properties of some messages: on the
     received-by properties, on a recipient row, on the sender. A DN seen
     with two different SMTP addresses is not mapped.
+
+    The domains of the archive are those of the mailboxes it was received
+    by, and that of ``own_address``, the mailbox it is imported into. A
+    sender or recipient DN may be a directory contact outside the archive.
     """
 
     PAIRS = (
@@ -770,18 +780,25 @@ class X500Map:
         (PR_RECEIVED_BY_EMAIL_ADDRESS, PR_RECEIVED_BY_SMTP_ADDRESS),
         (PR_RCVD_REPRESENTING_EMAIL_ADDRESS, PR_RCVD_REPRESENTING_SMTP_ADDRESS),
     )
+    RECEIVED_BY = (PR_RECEIVED_BY_EMAIL_ADDRESS, PR_RCVD_REPRESENTING_EMAIL_ADDRESS)
 
-    def __init__(self):
+    def __init__(self, own_address: str | None = None):
         self._smtp: dict[str, str | None] = {}
+        self.domains: set[str] = set()
+        if own_address and is_valid_addr_spec(own_address):
+            self.domains.add(normalize_domain(address_domain(own_address)))
 
-    def add(self, dn: str | None, smtp: str | None) -> None:
-        """Record that ``dn`` has the address ``smtp``."""
+    def add(self, dn: str | None, smtp: str | None, received_by: bool = False) -> None:
+        """Record that ``dn`` has the address ``smtp``, and its domain when
+        the archive was ``received_by`` it."""
         if not dn or not smtp:
             return
         key = ascii_lower(dn.strip())
         smtp = smtp.strip()
         if not key.startswith("/") or not _is_plain_address(smtp):
             return
+        if received_by:
+            self.domains.add(normalize_domain(address_domain(smtp)))
         known = self._smtp.setdefault(key, smtp)
         if known is not None and ascii_lower(known) != ascii_lower(smtp):
             self._smtp[key] = None
@@ -798,6 +815,7 @@ class X500Map:
             self.add(
                 get_mapi_property_string(message, dn_tag, codepage),
                 get_mapi_property_string(message, smtp_tag, codepage),
+                received_by=dn_tag in self.RECEIVED_BY,
             )
         for row in _recipient_rows(message):
             self.add(
@@ -837,9 +855,17 @@ def _resolve_address(value: str, x500: X500Map | None = None) -> str | None:
     ``x500``. An encapsulated SMTP address (``IMCEASMTP-``) is unwrapped, and
     so is the internet address of a Lotus Notes one (``IMCEANOTES-``). Any
     other encapsulated type (fax, X.400) has no SMTP address.
+
+    Only at a domain of the archive (``X500Map.domains``): elsewhere the
+    sender wrote it, and the address is kept as it is.
+    ``IMCEASMTP-ceo+40corp+2Eexample@evil.example`` is no ``ceo@corp.example``.
     """
     value = _unquote_address(value) or value
     decapsulated = _decapsulate(value)
+    if decapsulated and (
+        x500 is None or normalize_domain(address_domain(value)) not in x500.domains
+    ):
+        return value if is_valid_addr_spec(value) else None
     if decapsulated:
         address_type, value = decapsulated
         if address_type == "notes":
@@ -996,22 +1022,28 @@ def _extract_recipients_from_mapi(
     JMAP ``EmailAddress`` entries.
     """
     result = {"to": [], "cc": [], "bcc": []}
-    for recipient in _recipient_rows(message):
-        recip_type = get_mapi_property_integer(recipient, PR_RECIPIENT_TYPE)
+    for index, recipient in enumerate(_recipient_rows(message)):
+        try:
+            recip_type = get_mapi_property_integer(recipient, PR_RECIPIENT_TYPE)
+            # Resolve email address (handles EX vs SMTP). A recipient without
+            # one is skipped: its display name is not an address.
+            found = _resolve_smtp_address(recipient, x500, codepage)
+            display_name = found and get_mapi_property_string(
+                recipient, PR_DISPLAY_NAME, codepage
+            )
+        except OSError:
+            # libpff could not read the row: the others are still read.
+            logger.warning("Failed to read PST recipient %d", index)
+            continue
         if recip_type is None:
             key = "to"
         else:
             key = _RECIPIENT_KEYS.get(recip_type & RECIPIENT_TYPE_MASK)
             if key is None:
                 continue
-
-        # Resolve email address (handles EX vs SMTP). A recipient without
-        # one is skipped: its display name is not an address.
-        found = _resolve_smtp_address(recipient, x500, codepage)
         if found is None:
             continue
         salvaged_name, email_addr = found
-        display_name = get_mapi_property_string(recipient, PR_DISPLAY_NAME, codepage)
         result[key].append(_mailbox(display_name or salvaged_name, email_addr))
     return result
 
@@ -1902,7 +1934,7 @@ def walk_pst_messages(
     """Walk all email messages in a PST, chronologically, yielding reconstructed
     EML one at a time. Thin composition of :func:`_collect_pst_plan` (metadata +
     sort) and :func:`_reconstruct_plan_item` (per-message reconstruction)."""
-    x500 = X500Map()
+    x500 = X500Map(recipient_email)
     for item in _collect_pst_plan(pst_file, special_folder_map, x500=x500):
         yield _reconstruct_plan_item(item, recipient_email, x500=x500)
 
@@ -1966,7 +1998,7 @@ def run_pst(channel, state) -> tuple[int, int, int]:
             # run keeps renewing its lock. len(plan) is the authoritative total,
             # so the progress bar reaches 100% (unlike a separate count that
             # over-counted unreadable messages).
-            x500 = X500Map()
+            x500 = X500Map(str(recipient))
             plan = _collect_pst_plan(
                 pst, special_folder_map, on_progress=lambda: beat(channel), x500=x500
             )

@@ -72,24 +72,47 @@ function message(next: () => number, depth = 0): string {
     return html;
 }
 
+/** The text of `root`, white space left out: removing an empty element may drop some. */
+const text = (root: Element) => (root.textContent ?? "").replace(/\s+/g, "");
+
 describe("unquoteDocument on random messages", () => {
     const seeds = Number(process.env.UNQUOTE_FUZZ_SEEDS ?? 150);
 
-    it("changes a document as getHtml changes its HTML", () => {
+    it("wraps what it would remove, and keeps every node it wraps", () => {
         for (let seed = 0; seed < seeds; seed += 1) {
             const html = message(random(seed));
-            for (const options of OPTIONS) {
+            for (const options of OPTIONS.filter((o) => o.mode === "wrap")) {
                 const context = `seed ${seed} ${JSON.stringify(options)}: ${JSON.stringify(html)}`;
-                const expected = new UnquoteMessage(html, "", options).getHtml();
-                const doc = new DOMParser().parseFromString(html, "text/html");
-                const nodes = Array.from(doc.body.querySelectorAll("*"));
-                const hadQuotes = new UnquoteMessage("", "", options).unquoteDocument(doc);
-                expect(hadQuotes, context).toBe(expected.hadQuotes);
-                expect(doc.body.innerHTML.trim(), context).toBe(expected.content);
-                if (options.mode === "wrap") {
-                    // Wrapped, never dropped nor copied: every node stays.
-                    expect(nodes.every((node) => doc.body.contains(node)), context).toBe(true);
-                }
+                const parse = () => new DOMParser().parseFromString(html, "text/html");
+
+                const wrapped = parse();
+                const nodes = Array.from(wrapped.body.querySelectorAll("*"));
+                const textBefore = text(wrapped.body);
+                const hadQuotes = new UnquoteMessage("", "", options).unquoteDocument(wrapped);
+                const details = wrapped.body.querySelectorAll("details.email-quoted-content");
+                // Wrapped, never dropped nor copied: every node and its text stay.
+                expect(nodes.every((node) => wrapped.body.contains(node)), context).toBe(true);
+                expect(text(wrapped.body).replace(/…/g, ""), context).toBe(textBefore);
+                expect(details.length > 0, context).toBe(hadQuotes);
+
+                const removed = parse();
+                expect(new UnquoteMessage("", "", { ...options, mode: "remove" }).unquoteDocument(removed), context)
+                    .toBe(hadQuotes);
+                details.forEach((element) => element.remove());
+                expect(text(removed.body), context).toBe(text(wrapped.body));
+            }
+        }
+    }, 300_000);
+
+    it("removes quotes with the default options", () => {
+        for (let seed = 0; seed < seeds; seed += 1) {
+            const html = message(random(seed));
+            const context = `seed ${seed}: ${JSON.stringify(html)}`;
+            const doc = new DOMParser().parseFromString(html, "text/html");
+            const hadQuotes = new UnquoteMessage("", "", OPTIONS[2]).unquoteDocument(doc);
+            expect(doc.querySelector("details"), context).toBeNull();
+            if (!hadQuotes) {
+                expect(doc.body.innerHTML, context).toBe(new DOMParser().parseFromString(html, "text/html").body.innerHTML);
             }
         }
     }, 300_000);

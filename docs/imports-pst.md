@@ -216,6 +216,13 @@ IMCEA address (`IMCEAEX-_o=Org_ou=..._cn=jdoe@domain`, MS-OXCMAIL 2.1.3.1.8):
   internet address Lotus Notes wrote with its own domain appended
   (`Jim <jim@example.com>@ENRON`); a Notes name (`Jim Smith/Corp/Enron@ENRON`)
   has none. Other IMCEA types (fax, X.400) have no SMTP address.
+- All of this only for an IMCEA address at a domain of the archive: that of
+  a `PR_RECEIVED_BY_*` or `PR_RCVD_REPRESENTING_*` SMTP address, or of the
+  mailbox imported into. Elsewhere the sender wrote it and it is kept as it
+  is: `IMCEASMTP-ceo+40corp+2Eexample@evil.example` would otherwise import as
+  `ceo@corp.example`, while `evil.example` is the domain checked on receipt.
+  Sender and recipient DNs are left out: one may be a directory contact of
+  another domain.
 - A header address without an SMTP address is dropped; a header From without
   one falls back to MAPI.
 

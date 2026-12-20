@@ -12,32 +12,38 @@ def remove_return_path(raw_email: bytes) -> bytes:
     included: only the delivering MTA writes one (RFC 5321 §4.4), and Postfix
     and Exim remove a sender's.
 
-    Only from a header section that ends at CRLF CRLF with no bare LF, up to
-    its first line that is no field, where the parser ends it. A field read
-    otherwise stays, and two Return-Path fields are refused
-    (``header_refusal``): no line of the body is ever removed.
+    The header section is read as ``jmap_email`` reads it: a lone CR is a
+    space, an mbox ``From `` line is skipped, and an empty line or any other
+    line that is no field ends it. Nothing is removed when a bare LF ends a
+    line of it: a field read otherwise stays, and two Return-Path fields are
+    refused (``header_refusal``). No line of the body is ever removed.
 
     Returns the input unchanged when nothing is removed.
     """
-    end = raw_email.find(b"\r\n\r\n")
-    head = raw_email[:end]
-    if end < 0 or b"\n" in head.replace(b"\r\n", b""):
-        return raw_email
-    lines = head.split(b"\r\n")
-    kept: list[bytes] = []
+    parts: list[bytes] = []
+    # Start of the bytes kept since the last removed line.
+    start = pos = 0
     dropping = False
-    for index, line in enumerate(lines):
-        if line[:1] in (b" ", b"\t"):
-            if not dropping:
-                kept.append(line)
-            continue
-        field = _FIELD.match(line)
-        if field is None:
-            kept.extend(lines[index:])
+    while pos < len(raw_email):
+        eol = raw_email.find(b"\r\n", pos)
+        end = len(raw_email) if eol < 0 else eol + 2
+        content = raw_email[pos:end].removesuffix(b"\r\n").replace(b"\r", b" ")
+        if b"\n" in content:
+            return raw_email
+        if content[:1] in (b" ", b"\t"):
+            drop = dropping
+        elif (field := _FIELD.match(content)) is not None:
+            drop = dropping = field[1].lower() == b"return-path"
+        elif content.startswith(b"From "):
+            # Folded lines after it still belong to the field before it.
+            drop = False
+        else:
             break
-        dropping = field[1].lower() == b"return-path"
-        if not dropping:
-            kept.append(line)
-    if len(kept) == len(lines):
+        if drop:
+            parts.append(raw_email[start:pos])
+            start = end
+        pos = end
+    if not parts:
         return raw_email
-    return b"".join(line + b"\r\n" for line in kept) + raw_email[end + 2 :]
+    parts.append(raw_email[start:])
+    return b"".join(parts)

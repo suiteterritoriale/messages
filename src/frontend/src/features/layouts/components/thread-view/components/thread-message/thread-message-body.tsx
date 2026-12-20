@@ -13,6 +13,7 @@ import { getMailboxesImageProxyListUrl } from "@/features/api/gen/mailboxes/mail
 import { getNativeServerUrl, toNativeMediaUrl } from "@/features/native/media-url";
 import { EXTERNAL_IMAGES_CONSENT_KEY } from "@/features/config/constants";
 import { handle } from "@/features/utils/errors";
+import MailHelper from "@/features/utils/mail-helper";
 import { isWithheld, renderBodyPartsDocument } from "./renderers";
 import { htmlSourceText, linkifyNode } from "./renderers/linkify";
 import {
@@ -166,6 +167,8 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
         const hasOnlyPlainText = bodyParts.every(part => part.type === "text/plain" && !isWithheld(part));
 
         if (hasHtmlPart) {
+            // Shown as attachments instead.
+            MailHelper.removeDriveAttachmentList(doc.body);
             // Process HTML content with UnquoteMessage for quote detection
             new UnquoteMessage('', '', {
                 mode: 'wrap',

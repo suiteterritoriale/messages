@@ -1032,6 +1032,29 @@ Body text."""
         ) == "reply123@example.com"
         assert parsed["references"] == ["ref1@example.com", "ref2@example.com"]
 
+    @pytest.mark.parametrize(
+        ("local", "kept"),
+        [
+            ("a" * 996, True),
+            ("a" * 997, False),
+            ("é" * 498, True),
+            ("é" * 498 + "a", False),
+            ("中" * 332, True),
+            ("中" * 332 + "a", False),
+        ],
+    )
+    def test_message_id_longer_than_998_octets_is_dropped(self, local, kept):
+        """The limit of a line is in octets (RFC 6532 §3.4)."""
+        msg_id = f"{local}@x"
+        raw = (
+            f"From: a@b.example\r\nMessage-ID: <{msg_id}>\r\n"
+            f"In-Reply-To: <{msg_id}>\r\nReferences: <r@x> <{msg_id}>\r\n\r\nb"
+        ).encode()
+        parsed = parse_email(raw)
+        assert parsed["messageId"] == ([msg_id] if kept else None)
+        assert parsed["inReplyTo"] == ([msg_id] if kept else None)
+        assert parsed["references"] == (["r@x", msg_id] if kept else ["r@x"])
+
     def test_message_id_without_angle_brackets(self):
         """Test Message-ID and In-Reply-To without angle brackets."""
         raw_email = b"""From: sender@example.com

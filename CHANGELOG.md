@@ -223,6 +223,12 @@ and this project adheres to
 - The PST import keeps a message whose `Date:` cannot be parsed, dated by the
   MAPI timestamps, then its topmost `Received:`, which also replace a `Date:`
   in the future
+- The PST import skips a recipient it cannot read instead of failing the
+  whole message
+- A plain text message keeps what follows its Drive attachment list (the
+  signature, the quote)
+- Collapsing the quotes of a message no longer moves the text between two
+  of them after both
 - Autoreply date ranges are compared as instants, which was wrong in the hour
   repeated when DST ends, and a naive bound no longer fails validation. A
   stored invalid `timezone` falls back to UTC. The auto-replies list shows
@@ -256,6 +262,9 @@ and this project adheres to
   `application/octet-stream`, and the app warns about it
 - The message frame and its print show the nodes DOMPurify checked, never
   their HTML parsed again
+- A link with no scheme (`//host`, a path) is shown as text: rspamd checks
+  none. A Drive attachment list is taken out of a message as whole
+  nodes, never joining the text or the link around it
 - `X-StMsg-*` headers in stored messages are no longer read, nor removed
   from received mail: verdicts come from `postmark` only, and the widget's
   Referer moves there. Stop the

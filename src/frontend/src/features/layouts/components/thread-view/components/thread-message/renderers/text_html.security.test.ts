@@ -9,6 +9,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { sanitizeTextHtml, ExternalImageOptions } from "./text_html";
+import { XLINK_NAMESPACE } from "./utils";
 
 /** The nodes shown, as HTML. */
 const renderTextHtml = (...args: Parameters<typeof sanitizeTextHtml>): string => {
@@ -82,6 +83,43 @@ describe("layer 1 — sanitiser blocks script execution", () => {
     const out = render(payload);
     expect(out).toMatch(/<math/);
     expect(out).not.toMatch(/href|evil\.example/);
+  });
+
+  it.each([
+    "//evil.example/",
+    "\\\\evil.example/",
+    "/\\evil.example/",
+    "\\/evil.example/",
+    " //evil.example/",
+    "\t//evil.example/",
+    "/\t/evil.example/",
+    "\u0001//evil.example/",
+    "/path",
+    "path/x",
+    "1http://evil.example/",
+    "",
+  ])("drops a link with no scheme, which rspamd never reads: %j", (href) => {
+    for (const payload of [
+      `<a href="${href}">x</a>`,
+      `<map name="m"><area href="${href}"></map>`,
+      `<svg><a href="${href}"><text>x</text></a></svg>`,
+      `<svg><a xlink:href="${href}"><text>x</text></a></svg>`,
+    ]) {
+      const fragment = sanitizeTextHtml(payload, new Map())!;
+      const elements = Array.from(fragment.querySelectorAll("*"));
+      expect(elements.some((e) => e.hasAttribute("href") || e.hasAttributeNS(XLINK_NAMESPACE, "href")), payload)
+        .toBe(false);
+    }
+  });
+
+  it.each([
+    "https://a.example/", " https://a.example/", "\nhttps://a.example/", "HTTPS://a.example/",
+    "mailto:a@b.example", "tel:+331", "#part", " #part",
+  ])("keeps a link with a scheme or a fragment: %j", (href) => {
+    const fragment = sanitizeTextHtml(`<a href="${href}">x</a><svg><a xlink:href="${href}"><text>x</text></a></svg>`, new Map())!;
+    // DOMPurify trims attribute values.
+    expect(fragment.querySelector("a")!.getAttribute("href")).toBe(href.trim());
+    expect(fragment.querySelector("svg a")!.getAttributeNS(XLINK_NAMESPACE, "href")).toBe(href.trim());
   });
 
   it("drops tracking pixels", () => {

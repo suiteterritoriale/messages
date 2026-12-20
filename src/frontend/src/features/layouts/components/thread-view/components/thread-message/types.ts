@@ -53,7 +53,7 @@ export type ThreadMessageBodyProps = {
 export type ThreadMessageFooterProps = {
     message: Message;
     regularAttachments: Attachment[];
-    driveAttachments: ReturnType<typeof import("@/features/utils/mail-helper").default.extractDriveAttachmentsFromHtmlBody>[1];
+    driveAttachments: ReturnType<typeof import("@/features/utils/mail-helper").default.getDriveAttachmentsFromHtmlBody>;
     spamReport?: SpamReport | null;
     showReplyButton: boolean;
     hasSeveralRecipients: boolean;

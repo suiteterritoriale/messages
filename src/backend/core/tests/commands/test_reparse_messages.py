@@ -107,6 +107,27 @@ def test_apply_writes_what_differs_and_only_once():
     assert "subject" not in output
 
 
+def test_apply_writes_only_the_fields_reparsed():
+    """Neither a bin or archive date written as a side effect, nor any other
+    field validated again."""
+    thread, message = _thread()
+    models.Message.objects.filter(id=message.id).update(
+        is_archived=True, archived_at=None, is_trashed=True, trashed_at=None
+    )
+
+    with patch.object(
+        models.Message, "full_clean", side_effect=AssertionError("validated")
+    ):
+        _run("--apply")
+
+    message.refresh_from_db()
+    thread.refresh_from_db()
+    assert message.subject == "invoicefdp.exe"
+    assert thread.subject == "invoicefdp.exe"
+    assert message.archived_at is None
+    assert message.trashed_at is None
+
+
 @pytest.mark.parametrize(
     ("args", "raw", "reindexed"),
     [

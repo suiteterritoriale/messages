@@ -836,6 +836,21 @@ Old content
       plain.body.innerHTML = "<p>No quote</p>";
       expect(new UnquoteMessage("", "", { mode: "wrap" }).unquoteDocument(plain)).toBe(false);
     });
+
+    it("should keep the order of the message when wrapping quotes apart", () => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML =
+        '<div class="protonmail_quote">One</div>Between<p>Text</p> <div class="yahoo_quoted">Two</div>' +
+        '\n<div class="fernand_quote">Three</div>';
+
+      new UnquoteMessage("", "", { mode: "wrap" }).unquoteDocument(doc);
+
+      // The last two follow each other: one group, the white space between
+      // them after it.
+      expect(doc.body.textContent!.replace(/…/g, "")).toBe("OneBetweenText TwoThree\n");
+      expect(Array.from(doc.querySelectorAll("details"), (d) => d.textContent!.replace(/…/g, "")))
+        .toEqual(["One", "TwoThree"]);
+    });
   });
 
   describe("Options - depth", () => {

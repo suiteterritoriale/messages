@@ -924,15 +924,33 @@ class TestMTAInboundEmail:
         mock_deliver.assert_not_called()
 
     @pytest.mark.parametrize(
-        "header",
-        [b"Return-Path: <evil@x.example>", b"return-path :<evil@x.example>"],
+        ("header", "raw"),
+        [
+            (header, b"From: a@x.example\r\n" + header + b"\r\n\r\nb\r\n")
+            for header in [
+                b"Return-Path: <evil@x.example>",
+                b"return-path :<evil@x.example>",
+            ]
+        ]
+        + [
+            # No body.
+            (
+                b"Return-Path: <e@x.example>",
+                b"Return-Path: <e@x.example>\r\nFrom: a@x.example\r\n",
+            ),
+            # After an mbox line.
+            (
+                b"Return-Path: <e@x.example>",
+                b"From e@x.example Mon Jan  1 00:00:00 2026\r\n"
+                b"Return-Path: <e@x.example>\r\nFrom: a@x.example\r\n\r\nb\r\n",
+            ),
+        ],
     )
     @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")
     def test_a_stripped_return_path_is_accepted(
-        self, mock_deliver, header, api_client, valid_jwt_token
+        self, mock_deliver, header, raw, api_client, valid_jwt_token
     ):
         mock_deliver.return_value = True
-        raw = b"From: a@x.example\r\n" + header + b"\r\n\r\nb\r\n"
         token = valid_jwt_token(raw, {"original_recipients": ["b@x.example"]})
 
         response = api_client.post(

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { UnquoteMessage } from "@/features/utils/unquote-message";
+import MailHelper from "@/features/utils/mail-helper";
 import { BodyPart, renderBodyPartsDocument } from ".";
 import { htmlSourceText, linkifyNode } from "./linkify";
 import { copyMessageInto } from "./utils";
@@ -23,13 +24,16 @@ const ATTRIBUTES = [
     'style="height:100vh"', 'title="</style><img src=x onerror=alert(1)>"', 'id="x"', 'name="x"',
     'class="gmail_quote"', 'type="cite"', 'action="javascript:alert(1)"', 'formaction="javascript:alert(1)"',
     'attributename="href"', 'to="javascript:alert(1)"', 'encoding="text/html"', 'is="x"', 'data-x="1"',
-    'width="1"', 'width="100"', 'shadowrootmode="open"',
+    'width="1"', 'width="100"', 'shadowrootmode="open"', 'href="//evil.example/"', 'href="\\\\evil.example/"',
+    'href=" /\\evil.example/"', 'xlink:href="/x"', 'href="x/y"',
 ];
 const TEXT = [
     "https://a.example/x", "www.b.example", "</p>", "</style><img src=x onerror=alert(1)>", "<!--", "-->",
     "--!>", "<![CDATA[", "]]>", "&lt;script&gt;", "&#x3C;img src=x onerror=alert(1)&#x3E;", "<", ">", "\n",
     "On Mon, x wrote:", "text", " ", "\u0000", "</select><img src=x onerror=alert(1)>", "</title>",
-    "</textarea><img src=x onerror=alert(1)>",
+    "</textarea><img src=x onerror=alert(1)>", "\n---------- Drive attachments ----------\n",
+    '<ul><li><a class="drive-attachment" href="https://d.example/f" data-id="1" data-name="f">f</a></li></ul>',
+    '\n---------- Drive attachments ----------\n<ul><li><a class="drive-attachment" href="https://d.example/f" data-id="1" data-name="f">f</a></li></ul>',
 ];
 
 const FORBIDDEN_TAGS = new Set([
@@ -92,13 +96,19 @@ function dangers(root: ParentNode): string[] {
     for (const element of elements(root)) {
         if (FORBIDDEN_TAGS.has(element.localName.toLowerCase())) found.push(`<${element.localName}>`);
         if (element.shadowRoot) found.push(`shadow root on <${element.localName}>`);
-        for (const { name, value } of Array.from(element.attributes)) {
+        for (const { name, value, namespaceURI, localName } of Array.from(element.attributes)) {
             const lower = name.toLowerCase();
             if (lower.startsWith("on")) found.push(`${lower} on <${element.localName}>`);
             // As URL parsers read it: tabs and newlines dropped, controls trimmed.
             const url = value.replace(/[\t\n\r]/g, "").replace(/^[\u0000- ]+/, "").toLowerCase();
             if (URL_ATTRIBUTES.has(lower) && /^(javascript|vbscript):|^data:(?!image\/)/.test(url)) {
                 found.push(`${lower}="${value}" on <${element.localName}>`);
+            }
+            // rspamd reads only a link with a scheme. An "xlink:href" of an
+            // HTML element is no link.
+            const isLink = localName === "href" && (namespaceURI === null || namespaceURI === "http://www.w3.org/1999/xlink");
+            if (isLink && !/^([a-z][a-z\d+.-]*:|#)/.test(url)) {
+                found.push(`${lower}="${value}" with no scheme on <${element.localName}>`);
             }
         }
         if (element.namespaceURI === "http://www.w3.org/1998/Math/MathML" && (element.hasAttribute("href") || element.hasAttribute("xlink:href"))) {
@@ -132,6 +142,13 @@ describe("the shown message on random messages", () => {
             const doc = renderBodyPartsDocument(bodyParts, new Map([["c1", "blob:x"]]), options, "withheld");
             expect(dangers(doc.body), context).toEqual([]);
 
+            if (bodyParts.some((part) => part.type === "text/html")) {
+                const before = elements(doc.body).length;
+                const list = MailHelper.findDriveAttachmentList(doc.body)?.list;
+                const removed = list ? elements(list).length + 1 : 0;
+                MailHelper.removeDriveAttachmentList(doc.body);
+                expect(elements(doc.body).length, context).toBe(before - removed);
+            }
             const checked = doc.body.cloneNode(true) as HTMLElement;
             new UnquoteMessage("", "", { mode: "wrap", ignoreFirstForward: true, depth: 0 }).unquoteDocument(doc);
             const sources = bodyParts

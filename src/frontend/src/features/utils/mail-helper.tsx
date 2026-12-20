@@ -8,17 +8,6 @@ import { getBlobDownloadRetrieveUrl } from "@/features/api/gen/blob/blob";
 import { EmailAddress, Message } from "@/features/api/gen/models";
 import { getApiOrigin } from "@/features/api/utils";
 
-/**
- * Decode HTML entities produced by renderToStaticMarkup in attribute values.
- * &amp; must be decoded last to avoid double-decoding (e.g. &amp;lt; → &lt; → <).
- */
-const decodeHtmlEntities = (str: string): string =>
-    str.replace(/&lt;/g, '<')
-       .replace(/&gt;/g, '>')
-       .replace(/&quot;/g, '"')
-       .replace(/&#x27;/g, "'")
-       .replace(/&amp;/g, '&');
-
 /** Mirrors the `max_length` of `Message.subject` and `Thread.subject` in the backend. */
 export const SUBJECT_MAX_LENGTH = 255;
 /** Marks a subject cut to fit `SUBJECT_MAX_LENGTH`. Mirrors `SUBJECT_ELLIPSIS` in the backend. */
@@ -617,17 +606,28 @@ class MailHelper {
      * Extract drive attachments from text body.
      */
     static extractDriveAttachmentsFromTextBody(text: string = ''): [string, Pick<DriveFile, 'name' | 'url'>[]] {
-        const regex = new RegExp(`\n(${ATTACHMENT_SEPARATORS.join('|')})[\n\r]*(.*)[\n\r]*`, 's');
-        const matches = text.match(regex);
-        if (!matches) return [text, []];
+        // The separator line, then one `- [name](url)` line per attachment up
+        // to a blank line: what follows (a signature, a quote) stays.
+        const lines = text.split('\n');
+        const item = (line: string) => line.replace(/\r$/, '').match(/^- \[(.*)\]\((.*)\)$/);
+        const blockEnd = (start: number) => {
+            const end = lines.findIndex((line, index) => index > start && !line.trim());
+            return end < 0 ? lines.length : end;
+        };
+        const start = lines.findIndex((line, index) =>
+            index > 0
+            && ATTACHMENT_SEPARATORS.includes(line.trimEnd())
+            && blockEnd(index) > index + 1
+            && lines.slice(index + 1, blockEnd(index)).every(item)
+        );
+        if (start < 0) return [text, []];
 
-        const rawDriveAttachments = matches[2];
-        const driveAttachments = rawDriveAttachments.split('\n').map(a => {
-            const match = a.match(/^- \[(.*)\]\((.*)\)$/);
-            if (!match) return undefined;
-            return { name: match[1], url: match[2] };
-        }).filter(a => a !== undefined);
-        return [text.replace(regex, '').trim(), driveAttachments];
+        const end = blockEnd(start);
+        const driveAttachments = lines.slice(start + 1, end).map(line => {
+            const [, name, url] = item(line)!;
+            return { name, url };
+        });
+        return [[...lines.slice(0, start), ...lines.slice(end)].join('\n').trim(), driveAttachments];
     }
 
     /**
@@ -652,55 +652,81 @@ class MailHelper {
     }
 
     /**
-     * Extract drive attachments from html body.
+     * The drive attachments of an html body, read from its list
+     * (`findDriveAttachmentList`). The body is parsed in an inert document.
      */
-    static extractDriveAttachmentsFromHtmlBody(html: string = ''): [string, DriveFile[]] {
-        const regex = new RegExp(`(${ATTACHMENT_SEPARATORS.join('|')})[\n\r]*<ul>\s*(.*?)\s*</ul>[\n\r]*`, 's');
-        const matches = html.match(regex);
-        if (!matches) return [html, []];
+    static getDriveAttachmentsFromHtmlBody(html: string = ''): DriveFile[] {
+        if (!ATTACHMENT_SEPARATORS.some(separator => html.includes(separator))) return [];
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const found = MailHelper.findDriveAttachmentList(doc.body);
+        if (!found) return [];
 
-        // Join the attachment parts and parse anchor elements
         const attachments: DriveFile[] = [];
-
-        // Parse anchor elements with drive-attachment class
-        const anchorRegex = /<a[^>]*class="drive-attachment"[^>]*>.*?<\/a>/g;
-        let anchorMatch;
-
-        while ((anchorMatch = anchorRegex.exec(matches[2])) !== null) {
-            const anchorElement = anchorMatch[0];
-
-            // Extract data attributes
-            const extractDataAttribute = (attr: string): string | null => {
-                const regex = new RegExp(`data-${attr}="([^"]*)"`, 'i');
-                const anchorMatch = anchorElement.match(regex);
-                return anchorMatch ? decodeHtmlEntities(anchorMatch[1]) : null;
-            };
-
-            const id = extractDataAttribute('id');
-            const name = extractDataAttribute('name');
-            const type = extractDataAttribute('type');
-            const sizeStr = extractDataAttribute('size');
-            const created_at = extractDataAttribute('created_at');
-
-            // Extract href attribute
-            const hrefMatch = anchorElement.match(/href="([^"]*)"/);
-            const url = hrefMatch ? decodeHtmlEntities(hrefMatch[1]) : '';
-
+        for (const anchor of Array.from(found.list.querySelectorAll('a'))) {
+            const id = anchor.getAttribute('data-id');
+            const name = anchor.getAttribute('data-name');
+            const url = anchor.getAttribute('href');
             if (id && name && url) {
                 attachments.push({
                     id,
                     name,
-                    type: type || 'application/octet-stream',
-                    size: parseInt(sizeStr || '0', 10),
-                    created_at: created_at || '',
+                    type: anchor.getAttribute('data-type') || 'application/octet-stream',
+                    size: parseInt(anchor.getAttribute('data-size') || '0', 10),
+                    created_at: anchor.getAttribute('data-created_at') || '',
                     url,
                 });
             } else {
-                handle(new Error('Cannot extract drive attachment from anchor element.'), { extra: { anchorElement } });
+                handle(new Error('Cannot extract drive attachment from anchor element.'), { extra: { anchorElement: anchor.outerHTML } });
             }
         }
+        return attachments;
+    }
 
-        return [html.replace(regex, '').trim(), attachments];
+    /**
+     * Remove the separator and the drive attachment list from an html body:
+     * whole nodes, so no text or attribute is joined to another.
+     */
+    static removeDriveAttachmentList(root: Element): void {
+        const found = MailHelper.findDriveAttachmentList(root);
+        if (!found) return;
+        found.separator.data = found.separator.data.slice(0, found.separatorStart);
+        found.list.remove();
+    }
+
+    /**
+     * The first list that `attachDriveAttachmentsToHtmlBody` writes under
+     * `root`: a text node ending, on its own line, with a separator, then a
+     * `ul` holding only `li` items of one `a.drive-attachment` each, with no
+     * other content to hide.
+     */
+    static findDriveAttachmentList(root: Element): { separator: Text, separatorStart: number, list: Element } | null {
+        const isBlank = (node: Node) => node.nodeType === Node.TEXT_NODE && !node.textContent?.trim();
+        const isDriveItem = (node: Node) => {
+            if (node.nodeType !== Node.ELEMENT_NODE) return isBlank(node);
+            const item = node as Element;
+            const anchor = item.firstElementChild;
+            return item.localName === 'li'
+                && item.children.length === 1
+                && anchor?.localName === 'a'
+                && anchor.classList.contains('drive-attachment')
+                && anchor.children.length === 0
+                && Array.from(item.childNodes).every(child => child === anchor || isBlank(child));
+        };
+        for (const list of Array.from(root.querySelectorAll('ul'))) {
+            const separator = list.previousSibling;
+            if (separator?.nodeType !== Node.TEXT_NODE) continue;
+            if (!Array.from(list.childNodes).every(isDriveItem)) continue;
+            const data = (separator as Text).data.trimEnd();
+            for (const candidate of ATTACHMENT_SEPARATORS) {
+                if (!data.endsWith(candidate)) continue;
+                const separatorStart = data.length - candidate.length;
+                const before = data.slice(0, separatorStart).replace(/[ \t]+$/, '');
+                if (before === '' || before.endsWith('\n')) {
+                    return { separator: separator as Text, separatorStart, list };
+                }
+            }
+        }
+        return null;
     }
 }
 

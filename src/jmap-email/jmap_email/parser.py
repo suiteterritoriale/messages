@@ -2402,9 +2402,11 @@ def _jmap_addresses(pairs: list[tuple[str, str]]) -> list[EmailAddress]:
     return [{"name": name or None, "email": addr} for name, addr in pairs]
 
 
-# RFC 5322 §2.1.1 caps a line at 998 characters and a msg-id cannot be
-# folded, so no conforming writer sends a longer one.
-_MAX_MSG_ID_CHARS = 998
+# RFC 5322 §2.1.1 caps a line at 998 octets (RFC 6532 §3.4) and a msg-id
+# cannot be folded, so no conforming writer sends a longer one. Counted in
+# characters, a stored id could exceed the 2704-byte btree index row of
+# PostgreSQL.
+_MAX_MSG_ID_OCTETS = 998
 
 
 def _jmap_message_ids(raw_header_value: str) -> list[str] | None:
@@ -2414,7 +2416,7 @@ def _jmap_message_ids(raw_header_value: str) -> list[str] | None:
     the msg-id with surrounding ``<>`` AND surrounding CFWS removed.
     Comments may appear between ids (``<id1@x> (forwarded) <id2@x>``),
     so we strip CFWS via :func:`_strip_cfws` before splitting on
-    whitespace. An id longer than ``_MAX_MSG_ID_CHARS`` is dropped.
+    whitespace. An id longer than ``_MAX_MSG_ID_OCTETS`` in UTF-8 is dropped.
 
     Returns ``None`` when the header value is empty / absent.
     """
@@ -2426,7 +2428,10 @@ def _jmap_message_ids(raw_header_value: str) -> list[str] | None:
         stripped = token.strip()
         if stripped.startswith("<") and stripped.endswith(">") and len(stripped) >= 2:
             stripped = stripped[1:-1]
-        if stripped and len(stripped) <= _MAX_MSG_ID_CHARS:
+        if (
+            stripped
+            and len(stripped.encode("utf-8", "surrogatepass")) <= _MAX_MSG_ID_OCTETS
+        ):
             ids.append(stripped)
     return ids or None
 

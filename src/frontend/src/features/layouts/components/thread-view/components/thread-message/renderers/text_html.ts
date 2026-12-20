@@ -21,6 +21,18 @@ export type ExternalImageOptions = {
 
 export const MIN_IMAGE_SIZE = 4;
 
+const SCHEME_OR_FRAGMENT = /^(?:[a-z][a-z\d+.-]*:|#)/i;
+
+/**
+ * Whether `url` starts with a scheme or is a fragment, as the URL parser
+ * reads it: leading C0 controls and spaces, tabs and newlines left out.
+ */
+export function hasSchemeOrFragment(url: string): boolean {
+    let start = 0;
+    while (start < url.length && url.charCodeAt(start) <= 0x20) start += 1;
+    return SCHEME_OR_FRAGMENT.test(url.slice(start).replace(/[\t\n\r]/g, ""));
+}
+
 
 /**
  * Sanitize HTML content, resolve its cid: images and handle external images
@@ -42,6 +54,16 @@ export function sanitizeTextHtml(
     const domPurify = DomPurify();
 
     domPurify.addHook("afterSanitizeAttributes", function (node) {
+        // rspamd reads a link only with its scheme: one with none
+        // ("//host", "\\host", "/path") would lead where it never looked, from
+        // the frame, whose base URL is the app's.
+        for (const namespace of [null, XLINK_NAMESPACE]) {
+            const href = node.getAttributeNS(namespace, "href");
+            if (href !== null && !hasSchemeOrFragment(href)) {
+                node.removeAttributeNS(namespace, "href");
+            }
+        }
+
         // Every link, an HTML or SVG anchor or an image map area, opens in a new
         // tab with safe rel attributes: the message cannot pick its target.
         if (node.localName === "a" || node.localName === "area") {

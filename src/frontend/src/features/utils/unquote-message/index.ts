@@ -323,21 +323,28 @@ export class UnquoteMessage {
   #wrapQuotedElements(document: Document, elements: HTMLElement[]): void {
     if (elements.length === 0) return;
 
-    // Group consecutive elements together
+    // Group the elements that follow each other, with only white space
+    // between them: moving one past other content would reorder the message.
     const groups: HTMLElement[][] = [];
     let currentGroup: HTMLElement[] = [];
+    const areAdjacent = (previous: Element, element: Element) => {
+      if (previous.parentNode !== element.parentNode) return false;
+      let node = previous.nextSibling;
+      while (node && node !== element) {
+        if (node.nodeType === Node.ELEMENT_NODE || node.textContent?.trim()) return false;
+        node = node.nextSibling;
+      }
+      return node === element;
+    };
+    elements.sort((a, b) =>
+      a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1
+    );
 
     elements.forEach((element, index) => {
       if (currentGroup.length === 0) {
         currentGroup.push(element);
       } else {
-        // Check if this element is adjacent to the previous one
-        const prevElement = currentGroup[currentGroup.length - 1];
-        const areAdjacent =
-          prevElement.nextElementSibling === element ||
-          prevElement.parentElement === element.parentElement;
-
-        if (areAdjacent) {
+        if (areAdjacent(currentGroup[currentGroup.length - 1], element)) {
           currentGroup.push(element);
         } else {
           // Start a new group
