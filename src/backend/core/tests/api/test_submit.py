@@ -673,7 +673,7 @@ class TestSubmitIntegration:
         assert list(message.thread.labels.values_list("id", flat=True)) == [label.id]
 
         # Recipient was created (from the parsed To: header)
-        assert message.recipients.filter(contact__email=rcpt_to).exists()
+        assert message.recipients.filter(correspondent__email=rcpt_to).exists()
 
         # Async delivery dispatched
         mock_task.delay.assert_called_once_with(str(message.id))
@@ -710,7 +710,7 @@ class TestSubmitIntegration:
 
         message = Message.objects.get(id=response.json()["message_id"])
         recipient_emails = set(
-            message.recipients.values_list("contact__email", flat=True)
+            message.recipients.values_list("correspondent__email", flat=True)
         )
         assert "a@example.com" in recipient_emails
         assert "b@example.com" in recipient_emails
@@ -751,13 +751,13 @@ class TestSubmitIntegration:
 
         # visible@example.com comes from MIME To: header
         assert message.recipients.filter(
-            contact__email="visible@example.com",
+            correspondent__email="visible@example.com",
             type=MessageRecipientTypeChoices.TO,
         ).exists()
 
         # hidden@example.com comes from X-Rcpt-To only — added as BCC
         assert message.recipients.filter(
-            contact__email="hidden@example.com",
+            correspondent__email="hidden@example.com",
             type=MessageRecipientTypeChoices.BCC,
         ).exists()
 
@@ -797,7 +797,7 @@ class TestSubmitIntegration:
         message = Message.objects.get(id=response.json()["message_id"])
         # The envelope-only recipient is stored as BCC, never in the MIME.
         assert message.recipients.filter(
-            contact__email="hidden@example.com",
+            correspondent__email="hidden@example.com",
             type=MessageRecipientTypeChoices.BCC,
         ).exists()
         content = message.blob.get_content()
@@ -836,11 +836,11 @@ class TestSubmitIntegration:
 
         message = Message.objects.get(id=response.json()["message_id"])
         assert message.recipients.filter(
-            contact__email="to@example.com",
+            correspondent__email="to@example.com",
             type=MessageRecipientTypeChoices.TO,
         ).exists()
         assert message.recipients.filter(
-            contact__email="cc@example.com",
+            correspondent__email="cc@example.com",
             type=MessageRecipientTypeChoices.CC,
         ).exists()
 

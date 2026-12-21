@@ -30,7 +30,7 @@ def fixture_mailbox():
 
 def _create_draft(mailbox):
     """Create a draft message owned by the given mailbox with thread editor access."""
-    sender_contact = factories.ContactFactory(
+    sender_correspondent = factories.CorrespondentFactory(
         name="Sender", email="sender@example.com", mailbox=mailbox
     )
     thread = factories.ThreadFactory()
@@ -39,7 +39,9 @@ def _create_draft(mailbox):
         mailbox=mailbox,
         role=enums.ThreadAccessRoleChoices.EDITOR,
     )
-    return factories.MessageFactory(sender=sender_contact, thread=thread, is_draft=True)
+    return factories.MessageFactory(
+        sender=sender_correspondent, thread=thread, is_draft=True
+    )
 
 
 def resolve_url(message_id):
@@ -106,14 +108,14 @@ class TestResolvePlaceholder:
         "django.conf.settings.SCHEMA_CUSTOM_ATTRIBUTES_USER",
         {"properties": {"job_title": {"type": "string"}}},
     )
-    def test_api_draft_placeholder_resolve_name_from_mailbox_contact(
+    def test_api_draft_placeholder_resolve_name_from_mailbox_correspondent(
         self, user, mailbox
     ):
-        """Test that name is resolved from mailbox contact when available."""
-        contact = factories.ContactFactory(
+        """Test that name is resolved from mailbox correspondent when available."""
+        correspondent = factories.CorrespondentFactory(
             name="Mairie de Brigny", email="mairie@brigny.fr", mailbox=mailbox
         )
-        mailbox.contact = contact
+        mailbox.own_correspondent = correspondent
         mailbox.save()
         draft = _create_draft(mailbox)
         factories.MailboxAccessFactory(
@@ -137,7 +139,7 @@ class TestResolvePlaceholder:
     def test_api_draft_placeholder_resolve_name_fallback_to_user_full_name(
         self, user, mailbox
     ):
-        """Test that name falls back to user full_name when mailbox has no contact."""
+        """Test that name falls back to user full_name when mailbox has no correspondent."""
         draft = _create_draft(mailbox)
         factories.MailboxAccessFactory(
             mailbox=mailbox, user=user, role=models.MailboxRoleChoices.EDITOR
@@ -163,29 +165,29 @@ class TestResolvePlaceholder:
             mailbox=mailbox, user=user, role=models.MailboxRoleChoices.EDITOR
         )
 
-        contact_jane = factories.ContactFactory(
+        correspondent_jane = factories.CorrespondentFactory(
             name="Jane Smith", email="jane@example.com", mailbox=mailbox
         )
-        contact_bob = factories.ContactFactory(
+        correspondent_bob = factories.CorrespondentFactory(
             name="Bob Martin", email="bob@example.com", mailbox=mailbox
         )
         factories.MessageRecipientFactory(
             message=draft,
-            contact=contact_jane,
+            correspondent=correspondent_jane,
             type=enums.MessageRecipientTypeChoices.TO,
         )
         factories.MessageRecipientFactory(
             message=draft,
-            contact=contact_bob,
+            correspondent=correspondent_bob,
             type=enums.MessageRecipientTypeChoices.TO,
         )
         # CC recipient should NOT appear in recipient_name
-        contact_cc = factories.ContactFactory(
+        correspondent_cc = factories.CorrespondentFactory(
             name="CC Person", email="cc@example.com", mailbox=mailbox
         )
         factories.MessageRecipientFactory(
             message=draft,
-            contact=contact_cc,
+            correspondent=correspondent_cc,
             type=enums.MessageRecipientTypeChoices.CC,
         )
 
@@ -209,7 +211,7 @@ class TestResolvePlaceholder:
         self, user, mailbox
     ):
         """Test that a non-draft (sent) message returns 404."""
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             name="Sender", email="sender@test.com", mailbox=mailbox
         )
         thread = factories.ThreadFactory()
@@ -219,7 +221,7 @@ class TestResolvePlaceholder:
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
         sent_message = factories.MessageFactory(
-            sender=sender_contact, thread=thread, is_draft=False
+            sender=sender_correspondent, thread=thread, is_draft=False
         )
         factories.MailboxAccessFactory(
             mailbox=mailbox, user=user, role=models.MailboxRoleChoices.EDITOR
@@ -234,7 +236,7 @@ class TestResolvePlaceholder:
         self, user, mailbox
     ):
         """Test that thread VIEWER access (not EDITOR) is denied."""
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             name="Sender", email="sender@viewer.com", mailbox=mailbox
         )
         thread = factories.ThreadFactory()
@@ -245,7 +247,7 @@ class TestResolvePlaceholder:
             role=enums.ThreadAccessRoleChoices.VIEWER,
         )
         draft = factories.MessageFactory(
-            sender=sender_contact, thread=thread, is_draft=True
+            sender=sender_correspondent, thread=thread, is_draft=True
         )
         factories.MailboxAccessFactory(
             mailbox=mailbox, user=user, role=models.MailboxRoleChoices.EDITOR

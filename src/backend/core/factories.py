@@ -213,11 +213,11 @@ class UserEventFactory(factory.django.DjangoModelFactory):
     type = UserEventTypeChoices.MENTION
 
 
-class ContactFactory(factory.django.DjangoModelFactory):
-    """A factory to random contacts for testing purposes."""
+class CorrespondentFactory(factory.django.DjangoModelFactory):
+    """A factory to random correspondents for testing purposes."""
 
     class Meta:
-        model = models.Contact
+        model = models.Correspondent
         django_get_or_create = ("email", "mailbox")
 
     name = factory.Faker("name")
@@ -233,7 +233,7 @@ class MessageFactory(factory.django.DjangoModelFactory):
 
     thread = factory.SubFactory(ThreadFactory)
     subject = factory.Faker("sentence")
-    sender = factory.SubFactory(ContactFactory)
+    sender = factory.SubFactory(CorrespondentFactory)
     created_at = factory.LazyAttribute(lambda o: timezone.now())
     mime_id = factory.LazyFunction(lambda: generate_mime_id("test.example.com"))
 
@@ -260,7 +260,7 @@ class MessageRecipientFactory(factory.django.DjangoModelFactory):
         model = models.MessageRecipient
 
     message = factory.SubFactory(MessageFactory)
-    contact = factory.SubFactory(ContactFactory)
+    correspondent = factory.SubFactory(CorrespondentFactory)
     type = factory.fuzzy.FuzzyChoice(
         [type[0] for type in models.MessageRecipientTypeChoices.choices]
     )
@@ -315,7 +315,7 @@ class AttachmentFactory(factory.django.DjangoModelFactory):
         explicitly: ``AttachmentFactory(message=draft, ...)``.
         """
         sender_email = f"{self.mailbox.local_part}@{self.mailbox.domain.name}"
-        sender, _ = models.Contact.objects.get_or_create(
+        sender, _ = models.Correspondent.objects.get_or_create(
             email=sender_email,
             mailbox=self.mailbox,
             defaults={"name": self.mailbox.local_part, "email": sender_email},

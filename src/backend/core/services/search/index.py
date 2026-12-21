@@ -202,7 +202,7 @@ def _build_message_doc(message, mailbox_ids, recipients=None):
     Args:
         message: Message instance (with sender already loaded).
         mailbox_ids: list of string mailbox IDs.
-        recipients: pre-fetched recipients with contact loaded.
+        recipients: pre-fetched recipients with correspondent loaded.
             If None, they will be fetched from the database.
 
     Returns:
@@ -224,7 +224,7 @@ def _build_message_doc(message, mailbox_ids, recipients=None):
                 return None
 
     if recipients is None:
-        recipients = list(message.recipients.select_related("contact").all())
+        recipients = list(message.recipients.select_related("correspondent").all())
 
     text_body = body_text_joined(parsed_data, "textBody")
     html_body = body_text_joined(parsed_data, "htmlBody")
@@ -241,32 +241,32 @@ def _build_message_doc(message, mailbox_ids, recipients=None):
         "sender_name": message.sender.name,
         "sender_email": message.sender.email,
         "to_name": [
-            r.contact.name
+            r.correspondent.name
             for r in recipients
             if r.type == enums.MessageRecipientTypeChoices.TO
         ],
         "to_email": [
-            r.contact.email
+            r.correspondent.email
             for r in recipients
             if r.type == enums.MessageRecipientTypeChoices.TO
         ],
         "cc_name": [
-            r.contact.name
+            r.correspondent.name
             for r in recipients
             if r.type == enums.MessageRecipientTypeChoices.CC
         ],
         "cc_email": [
-            r.contact.email
+            r.correspondent.email
             for r in recipients
             if r.type == enums.MessageRecipientTypeChoices.CC
         ],
         "bcc_name": [
-            r.contact.name
+            r.correspondent.name
             for r in recipients
             if r.type == enums.MessageRecipientTypeChoices.BCC
         ],
         "bcc_email": [
-            r.contact.email
+            r.correspondent.email
             for r in recipients
             if r.type == enums.MessageRecipientTypeChoices.BCC
         ],
@@ -444,7 +444,7 @@ def reindex_bulk_threads(threads_qs, progress_callback=None):
     # Prefetch the full tree needed to build index documents without N+1:
     # - accesses: to compute mailbox_ids, unread and starred flags
     # - messages → sender: for sender name/email
-    # - messages → recipients → contact: for to/cc/bcc name/email
+    # - messages → recipients → correspondent: for to/cc/bcc name/email
     threads_qs = threads_qs.prefetch_related(
         "accesses",
         Prefetch(
@@ -452,7 +452,9 @@ def reindex_bulk_threads(threads_qs, progress_callback=None):
             queryset=models.Message.objects.select_related("sender").prefetch_related(
                 Prefetch(
                     "recipients",
-                    queryset=models.MessageRecipient.objects.select_related("contact"),
+                    queryset=models.MessageRecipient.objects.select_related(
+                        "correspondent"
+                    ),
                 )
             ),
         ),

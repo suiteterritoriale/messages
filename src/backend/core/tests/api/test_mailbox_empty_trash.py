@@ -32,7 +32,7 @@ def _member(mailbox, role):
     return user
 
 
-def _message(mailbox, contact, thread_role=None, **flags):
+def _message(mailbox, correspondent, thread_role=None, **flags):
     """Create a thread accessible to the mailbox with one flagged message.
 
     Defaults to EDITOR thread-access so ``editable_by`` (which empty_trashbin
@@ -45,7 +45,7 @@ def _message(mailbox, contact, thread_role=None, **flags):
     thread = factories.ThreadFactory()
     factories.ThreadAccessFactory(mailbox=mailbox, thread=thread, role=thread_role)
     message = factories.MessageFactory(
-        thread=thread, sender=contact, raw_mime=b"x" * 200, **flags
+        thread=thread, sender=correspondent, raw_mime=b"x" * 200, **flags
     )
     thread.update_stats()
     return message
@@ -114,11 +114,11 @@ def test_empty_trashed_deletes_only_trashed(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
-    trashed = _message(mailbox, contact, is_trashed=True)
-    spam = _message(mailbox, contact, is_spam=True)
-    live = _message(mailbox, contact)
+    trashed = _message(mailbox, correspondent, is_trashed=True)
+    spam = _message(mailbox, correspondent, is_spam=True)
+    live = _message(mailbox, correspondent)
 
     client = APIClient()
     client.force_login(user)
@@ -136,10 +136,10 @@ def test_empty_spam_deletes_only_spam(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
-    trashed = _message(mailbox, contact, is_trashed=True)
-    spam = _message(mailbox, contact, is_spam=True)
+    trashed = _message(mailbox, correspondent, is_trashed=True)
+    spam = _message(mailbox, correspondent, is_spam=True)
 
     client = APIClient()
     client.force_login(user)
@@ -157,11 +157,13 @@ def test_empty_spam_keeps_the_unflagged_messages_of_a_conversation(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
-    spam = _message(mailbox, contact, is_spam=True)
-    reply = factories.MessageFactory(thread=spam.thread, sender=contact, is_sender=True)
-    live = _message(mailbox, contact)
+    spam = _message(mailbox, correspondent, is_spam=True)
+    reply = factories.MessageFactory(
+        thread=spam.thread, sender=correspondent, is_sender=True
+    )
+    live = _message(mailbox, correspondent)
 
     client = APIClient()
     client.force_login(user)
@@ -181,9 +183,9 @@ def test_empty_spam_deletes_a_thread_left_without_messages(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    spam = _message(mailbox, contact, is_spam=True)
-    factories.MessageFactory(thread=spam.thread, sender=contact, is_spam=True)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    spam = _message(mailbox, correspondent, is_spam=True)
+    factories.MessageFactory(thread=spam.thread, sender=correspondent, is_spam=True)
 
     assert trashbin.empty_trashbin(mailbox, "spam", user) == 2
     assert not models.Thread.objects.filter(pk=spam.thread_id).exists()
@@ -194,9 +196,9 @@ def test_targeted_spam_delete_keeps_the_unflagged_messages(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    spam = _message(mailbox, contact, is_spam=True)
-    clean = factories.MessageFactory(thread=spam.thread, sender=contact)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    spam = _message(mailbox, correspondent, is_spam=True)
+    clean = factories.MessageFactory(thread=spam.thread, sender=correspondent)
 
     assert trashbin.empty_trashbin(mailbox, "spam", user, message_ids=[clean.pk]) == 0
     assert (
@@ -215,8 +217,8 @@ def test_empty_spam_skips_a_thread_not_in_the_spam_folder(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    spam = _message(mailbox, contact, is_spam=True)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    spam = _message(mailbox, correspondent, is_spam=True)
     models.Thread.objects.filter(pk=spam.thread_id).update(is_spam=False)
 
     assert trashbin.empty_trashbin(mailbox, "spam", user) == 0
@@ -229,8 +231,8 @@ def test_empty_spam_keeps_a_fully_trashed_thread_for_the_trash_folder(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    spam = _message(mailbox, contact, is_spam=True, is_trashed=True)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    spam = _message(mailbox, correspondent, is_spam=True, is_trashed=True)
 
     assert trashbin.empty_trashbin(mailbox, "spam", user) == 0
     assert (
@@ -248,10 +250,10 @@ def test_empty_spam_leaves_trashed_unflagged_messages_to_the_trash(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    spam = _message(mailbox, contact, is_spam=True)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    spam = _message(mailbox, correspondent, is_spam=True)
     trashed = factories.MessageFactory(
-        thread=spam.thread, sender=contact, is_trashed=True
+        thread=spam.thread, sender=correspondent, is_trashed=True
     )
     spam.thread.update_stats()
 
@@ -266,9 +268,9 @@ def test_empty_spam_leaves_a_spam_message_trashed_on_its_own(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    spam = _message(mailbox, contact, is_spam=True, is_trashed=True)
-    clean = factories.MessageFactory(thread=spam.thread, sender=contact)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    spam = _message(mailbox, correspondent, is_spam=True, is_trashed=True)
+    clean = factories.MessageFactory(thread=spam.thread, sender=correspondent)
     spam.thread.update_stats()
     assert spam.thread.is_spam is False
 
@@ -286,10 +288,10 @@ def test_empty_spam_leaves_a_trashed_spam_message_of_a_spam_thread(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    spam = _message(mailbox, contact, is_spam=True)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    spam = _message(mailbox, correspondent, is_spam=True)
     trashed_spam = factories.MessageFactory(
-        thread=spam.thread, sender=contact, is_spam=True, is_trashed=True
+        thread=spam.thread, sender=correspondent, is_spam=True, is_trashed=True
     )
     spam.thread.update_stats()
     assert spam.thread.is_spam is True
@@ -307,10 +309,10 @@ def test_message_ids_deletes_only_those_messages(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
-    target = _message(mailbox, contact, is_trashed=True)
-    other = _message(mailbox, contact, is_trashed=True)
+    target = _message(mailbox, correspondent, is_trashed=True)
+    other = _message(mailbox, correspondent, is_trashed=True)
 
     client = APIClient()
     client.force_login(user)
@@ -331,10 +333,10 @@ def test_thread_ids_deletes_only_that_thread(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
-    target = _message(mailbox, contact, is_trashed=True)
-    other = _message(mailbox, contact, is_trashed=True)
+    target = _message(mailbox, correspondent, is_trashed=True)
+    other = _message(mailbox, correspondent, is_trashed=True)
 
     client = APIClient()
     client.force_login(user)
@@ -359,9 +361,9 @@ def test_targeting_still_respects_scope(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
-    live = _message(mailbox, contact)
+    live = _message(mailbox, correspondent)
 
     client = APIClient()
     client.force_login(user)
@@ -385,10 +387,10 @@ def test_empty_target_lists_still_empty_the_whole_folder(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
-    _message(mailbox, contact, is_trashed=True)
-    _message(mailbox, contact, is_trashed=True)
+    _message(mailbox, correspondent, is_trashed=True)
+    _message(mailbox, correspondent, is_trashed=True)
 
     client = APIClient()
     client.force_login(user)
@@ -421,8 +423,8 @@ def test_single_message_needs_the_same_permission_as_the_folder(settings, payloa
     settings.TRASHBIN_ALLOW_EMPTY = "never"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    target = _message(mailbox, contact, is_trashed=True)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    target = _message(mailbox, correspondent, is_trashed=True)
 
     if payload.get("message_ids") == "__target__":
         payload = {**payload, "message_ids": [str(target.id)]}
@@ -445,8 +447,8 @@ def test_targeted_delete_cannot_reach_another_mailbox(settings):
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
 
     other_mailbox = factories.MailboxFactory()
-    other_contact = factories.ContactFactory(mailbox=other_mailbox)
-    victim = _message(other_mailbox, other_contact, is_trashed=True)
+    other_correspondent = factories.CorrespondentFactory(mailbox=other_mailbox)
+    victim = _message(other_mailbox, other_correspondent, is_trashed=True)
 
     client = APIClient()
     client.force_login(user)
@@ -482,11 +484,11 @@ def test_viewer_on_thread_cannot_hard_delete(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
 
     viewer_msg = _message(
         mailbox,
-        contact,
+        correspondent,
         thread_role=models.ThreadAccessRoleChoices.VIEWER,
         is_trashed=True,
     )
@@ -507,8 +509,8 @@ def test_only_targets_own_mailbox(settings):
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
 
     other_mailbox = factories.MailboxFactory()
-    other_contact = factories.ContactFactory(mailbox=other_mailbox)
-    other_trashed = _message(other_mailbox, other_contact, is_trashed=True)
+    other_correspondent = factories.CorrespondentFactory(mailbox=other_mailbox)
+    other_trashed = _message(other_mailbox, other_correspondent, is_trashed=True)
 
     client = APIClient()
     client.force_login(user)
@@ -527,9 +529,9 @@ def test_empty_trashbin_deletes_across_batches(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    trashed = [_message(mailbox, contact, is_trashed=True) for _ in range(3)]
-    live = _message(mailbox, contact)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    trashed = [_message(mailbox, correspondent, is_trashed=True) for _ in range(3)]
+    live = _message(mailbox, correspondent)
 
     deleted = trashbin.empty_trashbin(mailbox, "trashed", user, batch_size=1)
 
@@ -544,14 +546,14 @@ def test_empty_spam_batches_reach_every_spam_of_a_conversation(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    spams = [_message(mailbox, contact, is_spam=True) for _ in range(2)]
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    spams = [_message(mailbox, correspondent, is_spam=True) for _ in range(2)]
     spams += [
-        factories.MessageFactory(thread=spam.thread, sender=contact, is_spam=True)
+        factories.MessageFactory(thread=spam.thread, sender=correspondent, is_spam=True)
         for spam in spams
     ]
     follow_ups = [
-        factories.MessageFactory(thread=spam.thread, sender=contact)
+        factories.MessageFactory(thread=spam.thread, sender=correspondent)
         for spam in spams[:2]
     ]
 
@@ -567,8 +569,8 @@ def test_small_folder_is_emptied_within_the_request(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    _message(mailbox, contact, is_trashed=True)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    _message(mailbox, correspondent, is_trashed=True)
 
     client = APIClient()
     client.force_login(user)
@@ -586,8 +588,8 @@ def test_large_folder_is_emptied_in_a_background_task(settings, monkeypatch):
     monkeypatch.setattr(mailbox_viewset, "EMPTY_TRASHBIN_SYNC_LIMIT", 1)
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    trashed = [_message(mailbox, contact, is_trashed=True) for _ in range(2)]
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    trashed = [_message(mailbox, correspondent, is_trashed=True) for _ in range(2)]
 
     client = APIClient()
     client.force_login(user)
@@ -605,8 +607,8 @@ def test_background_task_reports_the_deleted_count(settings):
     settings.TRASHBIN_ALLOW_EMPTY = "admin"
     mailbox = factories.MailboxFactory()
     user = _member(mailbox, models.MailboxRoleChoices.ADMIN)
-    contact = factories.ContactFactory(mailbox=mailbox)
-    _message(mailbox, contact, is_spam=True)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
+    _message(mailbox, correspondent, is_spam=True)
 
     result = trashbin.empty_trashbin_task(str(mailbox.id), "spam", str(user.id))
 

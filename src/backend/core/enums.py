@@ -403,7 +403,6 @@ class ChannelApiKeyScope(models.TextChoices):
     # Reads:
     #   USERS_READ         = "users:read",             "Read users"
     #   LABELS_READ        = "labels:read",            "Read labels"
-    #   CONTACTS_READ      = "contacts:read",          "Read contacts"
     #   THREADS_READ       = "threads:read",           "Read thread metadata"
     #   MESSAGES_READ      = "messages:read",          "Read message metadata"
     #   MESSAGES_READ_BODY = "messages:read.body",     "Read message bodies"
@@ -414,7 +413,6 @@ class ChannelApiKeyScope(models.TextChoices):
     #   MESSAGES_WRITE     = "messages:write",         "Create/modify drafts"
     #   THREADS_WRITE      = "threads:write",          "Archive/star/label"
     #   LABELS_WRITE       = "labels:write",           "Create/modify labels"
-    #   CONTACTS_WRITE     = "contacts:write",         "Create/modify contacts"
     #   MAILBOXES_WRITE    = "mailboxes:write",        "Update existing mailboxes"
     #   MAILDOMAINS_WRITE  = "maildomains:write",      "Update existing maildomains"
     #
@@ -572,3 +570,11 @@ class TrashbinAllowEmpty(StrEnum):
     ADMIN = "admin"
     #: Mailbox role EDITOR and above.
     EDITOR = "editor"
+
+
+class AddressBookEntryKindChoices(models.TextChoices):
+    """Kinds of the entries of an address book, as JSContact names them."""
+
+    INDIVIDUAL = "individual", "individual"
+    ORG = "org", "org"
+    GROUP = "group", "group"

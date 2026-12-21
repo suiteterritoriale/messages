@@ -207,12 +207,16 @@ def _create_reply_record_from_template(
     responsible for attaching the body blob (sent message → ``blob``,
     draft → ``draft_blob``) inside the same transaction.
     """
-    # 1. Get or create a Contact for the mailbox's own email
+    # 1. Get or create a Correspondent for the mailbox's own email
     mailbox_email = str(mailbox)
-    mailbox_contact, _ = models.Contact.objects.get_or_create(
+    mailbox_correspondent, _ = models.Correspondent.objects.get_or_create(
         email=mailbox_email,
         mailbox=mailbox,
-        defaults={"name": mailbox.contact.name if mailbox.contact else mailbox_email},
+        defaults={
+            "name": mailbox.own_correspondent.name
+            if mailbox.own_correspondent
+            else None
+        },
     )
 
     # 2. Build subject with Re: prefix
@@ -230,7 +234,7 @@ def _create_reply_record_from_template(
     # 4. Create Message record
     message = models.Message.objects.create(
         thread=inbound_message.thread,
-        sender=mailbox_contact,
+        sender=mailbox_correspondent,
         subject=subject,
         parent=inbound_message,
         sent_at=None if is_draft else timezone.now(),
@@ -245,7 +249,7 @@ def _create_reply_record_from_template(
     # 5. Create MessageRecipient (must exist before compose_and_sign_mime)
     models.MessageRecipient.objects.create(
         message=message,
-        contact=inbound_message.sender,
+        correspondent=inbound_message.sender,
         type=MessageRecipientTypeChoices.TO,
     )
 

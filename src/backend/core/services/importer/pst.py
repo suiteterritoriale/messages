@@ -76,7 +76,7 @@ PR_SENT_REPRESENTING_SMTP_ADDRESS = 0x5D02
 # PR_SENT_REPRESENTING_* slot only holds an X.500 DN. For sent items
 # composed by a delegate of a shared mailbox, these typically carry the
 # delegate's real SMTP — semantically imperfect (the human-facing sender
-# is the shared mailbox) but at least a resolvable contact.
+# is the shared mailbox) but at least a resolvable correspondent.
 PR_CREATOR_SMTP_ADDRESS = 0x5D0A
 PR_LAST_MODIFIER_SMTP_ADDRESS = 0x5D0B
 
@@ -869,7 +869,7 @@ def _parse_display_recipients(
 
     Returns a list of JMAP ``EmailAddress`` entries for tokens that
     contain a usable email address. Name-only entries (no ``@``) are
-    dropped on purpose — a Contact without an email cannot be created
+    dropped on purpose — a Correspondent without an email cannot be created
     downstream, and silently inventing one would corrupt the address
     book.
     """

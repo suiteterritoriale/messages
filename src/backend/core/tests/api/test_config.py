@@ -35,9 +35,11 @@ pytestmark = pytest.mark.django_db
     FEATURE_THREAD_SNIPPET=True,
     FEATURE_MAILDOMAIN_MANAGE_TOTP=False,
     DRIVE_CONFIG={"base_url": None, "app_name": "Drive"},
+    CONTACTS_BASE_URL=None,
     MAX_OUTGOING_ATTACHMENT_SIZE=20971520,  # 20MB
     MAX_OUTGOING_BODY_SIZE=5242880,  # 5MB
     MAX_RECIPIENTS_PER_MESSAGE=42,
+    VISIBLE_RECIPIENTS_WARNING_THRESHOLD=12,
     MAX_TEMPLATE_IMAGE_SIZE=2097152,  # 2MB
     IMAGE_PROXY_ENABLED=False,
     MESSAGE_TRUSTED_LINK_DOMAINS=[],
@@ -76,10 +78,12 @@ def test_api_config(is_authenticated):
         "FEATURE_THREAD_SNIPPET": True,
         "FEATURE_MAILDOMAIN_MANAGE_TOTP": False,
         "FEATURE_MAILDOMAIN_REFUSED_RECIPIENTS": False,
+        "CONTACTS_ENABLED": False,
         "SCHEMA_CUSTOM_ATTRIBUTES_USER": {},
         "SCHEMA_CUSTOM_ATTRIBUTES_MAILDOMAIN": {},
         "MAX_OUTGOING_ATTACHMENT_SIZE": 20971520,
         "MAX_RECIPIENTS_PER_MESSAGE": 42,
+        "VISIBLE_RECIPIENTS_WARNING_THRESHOLD": 12,
         "MAX_TEMPLATE_IMAGE_SIZE": 2097152,
         "IMAGE_PROXY_ENABLED": False,
         "MESSAGE_TRUSTED_LINK_DOMAINS": [],
@@ -171,6 +175,26 @@ def test_api_config_frontend_settings():
     assert config["MOBILE_OTA_MANIFEST_URL"] == (
         "https://static.example.com/ota/channels/prod/manifest.json"
     )
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("http://contacts.test", "http://localhost:8970"),
+        # Contacts off: no link to it.
+        (None, None),
+    ],
+)
+def test_api_config_contacts_frontend_url(base_url, expected):
+    """The Contacts app is linked to only when Messages calls Contacts."""
+    with override_settings(
+        CONTACTS_BASE_URL=base_url,
+        OIDC_STORE_ACCESS_TOKEN=True,
+        CONTACTS_FRONTEND_URL="http://localhost:8970",
+    ):
+        response = APIClient().get("/api/v1.0/config/")
+
+    assert response.json().get("CONTACTS_FRONTEND_URL") == expected
 
 
 @override_settings(MESSAGE_TRUSTED_LINK_DOMAINS=["gouv.fr", "*.example.com"])

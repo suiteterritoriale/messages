@@ -73,10 +73,10 @@ def fixture_thread(mailbox):
 @pytest.fixture(name="draft_message")
 def fixture_draft_message(thread, mailbox):
     """Create a draft message for testing."""
-    sender_contact = factories.ContactFactory(mailbox=mailbox)
+    sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox)
     return factories.MessageFactory(
         thread=thread,
-        sender=sender_contact,
+        sender=sender_correspondent,
         is_draft=True,
         subject="Test Draft Message",
     )

@@ -111,11 +111,11 @@ def test_list_threads(mailbox_role, thread_role):
     factories.MessageFactory(thread=other_thread)
     other_thread.update_stats()
 
-    # Need sender and recipient contacts for the thread serializer
-    recipient_contact = factories.ContactFactory()
+    # Need sender and recipient correspondents for the thread serializer
+    recipient_correspondent = factories.CorrespondentFactory()
     factories.MessageRecipientFactory(
         message=new_message2,
-        contact=recipient_contact,
+        correspondent=recipient_correspondent,
         type=enums.MessageRecipientTypeChoices.TO,
     )
 
@@ -284,28 +284,34 @@ class TestApiMessages:
         )
 
         # Contacts
-        sender_contact1 = factories.ContactFactory(
+        sender_correspondent1 = factories.CorrespondentFactory(
             email="sender1@example.com", mailbox=mailbox
         )
-        to_contact1 = factories.ContactFactory(email="to1@example.com", mailbox=mailbox)
-        cc_contact1 = factories.ContactFactory(email="cc1@example.com", mailbox=mailbox)
-        sender_contact2 = factories.ContactFactory(
+        to_correspondent1 = factories.CorrespondentFactory(
+            email="to1@example.com", mailbox=mailbox
+        )
+        cc_correspondent1 = factories.CorrespondentFactory(
+            email="cc1@example.com", mailbox=mailbox
+        )
+        sender_correspondent2 = factories.CorrespondentFactory(
             email="sender2@example.com", mailbox=mailbox
         )
-        to_contact2 = factories.ContactFactory(email="to2@example.com", mailbox=mailbox)
+        to_correspondent2 = factories.CorrespondentFactory(
+            email="to2@example.com", mailbox=mailbox
+        )
 
         # Message 1 Raw Mime with Headers
-        raw_mime_1 = f"""From: {sender_contact1.email}
-To: {to_contact1.email}
-Cc: {cc_contact1.email}
+        raw_mime_1 = f"""From: {sender_correspondent1.email}
+To: {to_correspondent1.email}
+Cc: {cc_correspondent1.email}
 Subject: Test Subject 1
 Content-Type: text/plain
 
 Body 1""".encode("utf-8")
 
         # Message 2 Raw Mime with Headers
-        raw_mime_2 = f"""From: {sender_contact2.email}
-To: {to_contact2.email}
+        raw_mime_2 = f"""From: {sender_correspondent2.email}
+To: {to_correspondent2.email}
 Subject: Test Subject 2
 Content-Type: text/html
 
@@ -314,7 +320,7 @@ Content-Type: text/html
         # Create message 1 using raw_mime_1
         message1 = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact1,
+            sender=sender_correspondent1,
             subject="Test Subject 1",  # Subject is also in raw_mime, ensure consistency
             raw_mime=raw_mime_1,
         )
@@ -322,25 +328,25 @@ Content-Type: text/html
         # the serializer now parses from raw_mime. Keep them if other logic depends on them.
         factories.MessageRecipientFactory(
             message=message1,
-            contact=to_contact1,
+            correspondent=to_correspondent1,
             type=enums.MessageRecipientTypeChoices.TO,
         )
         factories.MessageRecipientFactory(
             message=message1,
-            contact=cc_contact1,
+            correspondent=cc_correspondent1,
             type=enums.MessageRecipientTypeChoices.CC,
         )
 
         # Create message 2 using raw_mime_2
         message2 = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact2,
+            sender=sender_correspondent2,
             subject="Test Subject 2",
             raw_mime=raw_mime_2,
         )
         factories.MessageRecipientFactory(
             message=message2,
-            contact=to_contact2,
+            correspondent=to_correspondent2,
             type=enums.MessageRecipientTypeChoices.TO,
         )
 
@@ -369,7 +375,7 @@ Content-Type: text/html
         assert msg2_data["id"] == str(message2.id)
         # Subject assertion remains, assuming it's correct in both model and raw_mime
         assert msg2_data["subject"] == message2.subject
-        assert msg2_data["sender"]["id"] == str(sender_contact2.id)
+        assert msg2_data["sender"]["id"] == str(sender_correspondent2.id)
 
         # Check JMAP bodies (parsed from raw_mime)
 
@@ -381,8 +387,8 @@ Content-Type: text/html
 
         # Check JMAP recipients (parsed from raw_mime)
         assert len(msg2_data["to"]) == 1
-        # We check the *email* parsed from the header now, not the contact ID directly
-        assert msg2_data["to"][0]["contact"]["email"] == to_contact2.email
+        # We check the *email* parsed from the header now, not the correspondent ID directly
+        assert msg2_data["to"][0]["contact"]["email"] == to_correspondent2.email
         assert msg2_data["cc"] == []
         assert msg2_data["bcc"] == []
 
@@ -390,7 +396,7 @@ Content-Type: text/html
         msg1_data = response.data[0]
         assert msg1_data["id"] == str(message1.id)
         assert msg1_data["subject"] == message1.subject
-        assert msg1_data["sender"]["id"] == str(sender_contact1.id)
+        assert msg1_data["sender"]["id"] == str(sender_correspondent1.id)
 
         # Check JMAP bodies (parsed from raw_mime)
         assert len(msg1_data["textBody"]) == 1
@@ -401,9 +407,9 @@ Content-Type: text/html
 
         # Check JMAP recipients (parsed from raw_mime)
         assert len(msg1_data["to"]) == 1
-        assert msg1_data["to"][0]["contact"]["email"] == to_contact1.email
+        assert msg1_data["to"][0]["contact"]["email"] == to_correspondent1.email
         assert len(msg1_data["cc"]) == 1
-        assert msg1_data["cc"][0]["contact"]["email"] == cc_contact1.email
+        assert msg1_data["cc"][0]["contact"]["email"] == cc_correspondent1.email
         assert msg1_data["bcc"] == []
 
     def test_list_messages_unauthorized(self):

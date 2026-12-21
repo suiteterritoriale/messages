@@ -12,8 +12,8 @@ User
 │       ├── ThreadAccess (role: VIEWER|EDITOR)
 │       │   └── Thread
 │       │       ├── Message
-│       │       │   ├── sender → Contact
-│       │       │   ├── recipients → MessageRecipient → Contact
+│       │       │   ├── sender → Correspondent
+│       │       │   ├── recipients → MessageRecipient → Correspondent
 │       │       │   ├── parent → Message (reply chain)
 │       │       │   ├── blob → Blob (raw MIME)
 │       │       │   ├── draft_blob → Blob (JSON draft content)
@@ -22,7 +22,7 @@ User
 │       │       │   └── user_events → UserEvent (mention / assign)
 │       │       ├── accesses → ThreadAccess (multiple mailboxes)
 │       │       └── labels → Label (M2M)
-│       ├── contacts → Contact
+│       ├── correspondents → Correspondent
 │       ├── labels → Label
 │       └── blobs → Blob
 ├── user_events → UserEvent (per-user notifications, thread-scoped)
@@ -43,7 +43,7 @@ User
 | **Message** | Email message | `thread`, `sender`, `parent`, flags (`is_draft`, `is_trashed`, etc.) |
 | **ThreadEvent** | Timeline entry on a thread (comment, assign, unassign) | `thread`, `type`, `author`, `data` (JSON, schema-validated per type) |
 | **UserEvent** | Per-user notification derived from a ThreadEvent | `user`, `thread`, `thread_event`, `type`, `read_at` |
-| **Contact** | Email address entity | `email`, `mailbox`, `name` |
+| **Correspondent** | An address the mailbox exchanged mail with (table `messages_contact`) | `email`, `mailbox`, `name` |
 | **Label** | Folder/tag (hierarchical) | `name`, `slug`, `mailbox`, `threads` (M2M) |
 
 ## Role Hierarchies

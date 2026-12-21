@@ -217,26 +217,34 @@ class TestMailboxViewSet:
 
         # Create mailboxes in the same domain
         domain = factories.MailDomainFactory(name="mydomain.com")
-        context_contact = factories.ContactFactory(name="Context User")
+        context_correspondent = factories.CorrespondentFactory(name="Context User")
         context_mailbox = factories.MailboxFactory(
-            domain=domain, contact=context_contact, local_part="context"
+            domain=domain, own_correspondent=context_correspondent, local_part="context"
         )
 
-        # Create mailboxes with contacts
-        john_doe_contact = factories.ContactFactory(name="John Doe")
+        # Create mailboxes with correspondents
+        john_doe_correspondent = factories.CorrespondentFactory(name="John Doe")
         john_doe_mailbox = factories.MailboxFactory(
-            domain=domain, contact=john_doe_contact, local_part="john.doe"
+            domain=domain,
+            own_correspondent=john_doe_correspondent,
+            local_part="john.doe",
         )
-        jane_doe_contact = factories.ContactFactory(name="Jane Doe")
+        jane_doe_correspondent = factories.CorrespondentFactory(name="Jane Doe")
         jane_doe_mailbox = factories.MailboxFactory(
-            domain=domain, contact=jane_doe_contact, local_part="jane.doe"
+            domain=domain,
+            own_correspondent=jane_doe_correspondent,
+            local_part="jane.doe",
         )
-        john_smith_contact = factories.ContactFactory(name="John Smith")
+        john_smith_correspondent = factories.CorrespondentFactory(name="John Smith")
         john_smith_mailbox = factories.MailboxFactory(
-            domain=domain, contact=john_smith_contact, local_part="john.smith"
+            domain=domain,
+            own_correspondent=john_smith_correspondent,
+            local_part="john.smith",
         )
-        other_contact = factories.ContactFactory(name="Other User")
-        factories.MailboxFactory(contact=other_contact, local_part="other")
+        other_correspondent = factories.CorrespondentFactory(name="Other User")
+        factories.MailboxFactory(
+            own_correspondent=other_correspondent, local_part="other"
+        )
 
         # Give user access to source mailbox
         factories.MailboxAccessFactory(
@@ -272,7 +280,7 @@ class TestMailboxViewSet:
             str(john_smith_mailbox.id),
         }
 
-        # Test search by contact name
+        # Test search by correspondent name
         response = client.get(
             reverse("mailboxes-search", kwargs={"pk": str(context_mailbox.id)}),
             {"q": "doe"},
@@ -285,7 +293,7 @@ class TestMailboxViewSet:
             str(jane_doe_mailbox.id),
         }
 
-        # Test search by both local part and contact name
+        # Test search by both local part and correspondent name
         response = client.get(
             reverse("mailboxes-search", kwargs={"pk": str(context_mailbox.id)}),
             {"q": "jane doe"},
@@ -623,13 +631,19 @@ class TestMailboxViewSet:
         # Create mailboxes with mixed case
         domain = factories.MailDomainFactory(name="example.com")
         context_mailbox = factories.MailboxFactory(domain=domain)
-        pierre_bidule_contact = factories.ContactFactory(name="Pierre Bidule")
-        factories.MailboxFactory(
-            local_part="pierre.bidule", domain=domain, contact=pierre_bidule_contact
+        pierre_bidule_correspondent = factories.CorrespondentFactory(
+            name="Pierre Bidule"
         )
-        jane_bidule_contact = factories.ContactFactory(name="JANE BIDULE")
         factories.MailboxFactory(
-            local_part="jane.bidule", domain=domain, contact=jane_bidule_contact
+            local_part="pierre.bidule",
+            domain=domain,
+            own_correspondent=pierre_bidule_correspondent,
+        )
+        jane_bidule_correspondent = factories.CorrespondentFactory(name="JANE BIDULE")
+        factories.MailboxFactory(
+            local_part="jane.bidule",
+            domain=domain,
+            own_correspondent=jane_bidule_correspondent,
         )
 
         # Give user access to source mailbox
@@ -647,7 +661,7 @@ class TestMailboxViewSet:
         assert response.status_code == status.HTTP_200_OK
         assert len(response.data) == 1
 
-        # Test case insensitive search for contact name
+        # Test case insensitive search for correspondent name
         response = client.get(
             reverse("mailboxes-search", kwargs={"pk": str(context_mailbox.id)}),
             {"q": "jane bidule"},
@@ -796,12 +810,12 @@ class TestMailboxPartialUpdate:
     def _grant(self, mailbox, user, role):
         return factories.MailboxAccessFactory(mailbox=mailbox, user=user, role=role)
 
-    def test_admin_can_rename_and_creates_missing_contact(
+    def test_admin_can_rename_and_creates_missing_correspondent(
         self, api_client, user, mailbox
     ):
-        """A mailbox admin can rename a mailbox; a missing contact is created."""
+        """A mailbox admin can rename a mailbox; a missing correspondent is created."""
         self._grant(mailbox, user, models.MailboxRoleChoices.ADMIN)
-        assert mailbox.contact_id is None
+        assert mailbox.own_correspondent_id is None
         api_client.force_authenticate(user=user)
 
         url = reverse("mailboxes-detail", args=[mailbox.id])
@@ -810,17 +824,17 @@ class TestMailboxPartialUpdate:
         assert response.status_code == status.HTTP_200_OK
         assert response.data["name"] == "Helpdesk"
         mailbox.refresh_from_db()
-        assert mailbox.contact is not None
-        assert mailbox.contact.name == "Helpdesk"
-        assert mailbox.contact.email == str(mailbox)
+        assert mailbox.own_correspondent is not None
+        assert mailbox.own_correspondent.name == "Helpdesk"
+        assert mailbox.own_correspondent.email == str(mailbox)
 
-    def test_admin_can_rename_existing_contact(self, api_client, user):
-        """Renaming a mailbox that already has a contact updates its name."""
-        contact = factories.ContactFactory(name="Old")
-        mailbox = factories.MailboxFactory(contact=contact)
-        contact.mailbox = mailbox
-        contact.email = str(mailbox)
-        contact.save()
+    def test_admin_can_rename_existing_correspondent(self, api_client, user):
+        """Renaming a mailbox that already has a correspondent updates its name."""
+        correspondent = factories.CorrespondentFactory(name="Old")
+        mailbox = factories.MailboxFactory(own_correspondent=correspondent)
+        correspondent.mailbox = mailbox
+        correspondent.email = str(mailbox)
+        correspondent.save()
         self._grant(mailbox, user, models.MailboxRoleChoices.ADMIN)
         api_client.force_authenticate(user=user)
 
@@ -829,7 +843,7 @@ class TestMailboxPartialUpdate:
 
         assert response.status_code == status.HTTP_200_OK
         mailbox.refresh_from_db()
-        assert mailbox.contact.name == "New"
+        assert mailbox.own_correspondent.name == "New"
 
     @pytest.mark.parametrize(
         "role",
@@ -890,18 +904,18 @@ class TestMailboxPartialUpdate:
         assert response.status_code == status.HTTP_200_OK
         assert response.data["name"] == "Renamed"
         mailbox.refresh_from_db()
-        assert mailbox.contact.name == "Renamed"
+        assert mailbox.own_correspondent.name == "Renamed"
         # Fields outside the dedicated serializer stay untouched.
         assert mailbox.local_part == "support"
         assert mailbox.is_identity is False
 
     def test_missing_name_is_noop(self, api_client, user):
         """An empty body leaves the name untouched (partial PATCH no-op)."""
-        contact = factories.ContactFactory(name="Old")
-        mailbox = factories.MailboxFactory(contact=contact)
-        contact.mailbox = mailbox
-        contact.email = str(mailbox)
-        contact.save()
+        correspondent = factories.CorrespondentFactory(name="Old")
+        mailbox = factories.MailboxFactory(own_correspondent=correspondent)
+        correspondent.mailbox = mailbox
+        correspondent.email = str(mailbox)
+        correspondent.save()
         self._grant(mailbox, user, models.MailboxRoleChoices.ADMIN)
         api_client.force_authenticate(user=user)
 
@@ -911,4 +925,4 @@ class TestMailboxPartialUpdate:
         assert response.status_code == status.HTTP_200_OK
         assert response.data["name"] == "Old"
         mailbox.refresh_from_db()
-        assert mailbox.contact.name == "Old"
+        assert mailbox.own_correspondent.name == "Old"

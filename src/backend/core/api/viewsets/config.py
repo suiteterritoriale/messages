@@ -13,6 +13,7 @@ from core.ai.utils import is_ai_enabled, is_ai_summary_enabled, is_auto_labels_e
 from core.enums import ServiceMessageVariantChoices
 from core.models import SiteConfiguration
 from core.services import refused_recipients
+from core.services.contacts import is_contacts_enabled
 from core.services.identity.keycloak import is_mandatory_totp_enabled
 
 
@@ -105,6 +106,26 @@ CONFIG_ENTRIES = (
         getter=_get_drive_config,
         required=False,
     ),
+    ConfigEntry(
+        "CONTACTS_ENABLED",
+        {
+            "type": "boolean",
+            "description": "Whether recipients are also searched in Contacts",
+        },
+        getter=is_contacts_enabled,
+    ),
+    ConfigEntry(
+        "CONTACTS_FRONTEND_URL",
+        {
+            "type": "string",
+            "description": "The Contacts app, where a contact opens at "
+            "<url>/contacts/<id>",
+        },
+        getter=lambda: (
+            settings.CONTACTS_FRONTEND_URL or None if is_contacts_enabled() else None
+        ),
+        required=False,
+    ),
     ConfigEntry("SCHEMA_CUSTOM_ATTRIBUTES_USER", {"type": "object"}),
     ConfigEntry("SCHEMA_CUSTOM_ATTRIBUTES_MAILDOMAIN", {"type": "object"}),
     ConfigEntry(
@@ -119,6 +140,16 @@ CONFIG_ENTRIES = (
         {
             "type": "integer",
             "description": "Maximum number of recipients per message (to + cc + bcc)",
+        },
+    ),
+    ConfigEntry(
+        "VISIBLE_RECIPIENTS_WARNING_THRESHOLD",
+        {
+            "type": "integer",
+            "description": (
+                "Number of addresses in to + cc past which the composer "
+                "suggests bcc (0: never)"
+            ),
         },
     ),
     ConfigEntry(

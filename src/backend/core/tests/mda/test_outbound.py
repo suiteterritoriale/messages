@@ -95,11 +95,11 @@ def fixture_message(mailbox_sender, signature_template=None):
         thread=thread,
         role=enums.ThreadAccessRoleChoices.EDITOR,
     )
-    sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+    sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
 
     return factories.MessageFactory(
         thread=thread,
-        sender=sender_contact,
+        sender=sender_correspondent,
         is_draft=True,
         subject="Test Message",
         signature=signature_template,
@@ -113,8 +113,10 @@ class TestSendOutboundMessage:
     @pytest.fixture
     def draft_message(self):
         """Create a valid (not actually draft) message with sender and recipients."""
-        sender_contact = factories.ContactFactory(email="sender@sendtest.com")
-        mailbox = sender_contact.mailbox
+        sender_correspondent = factories.CorrespondentFactory(
+            email="sender@sendtest.com"
+        )
+        mailbox = sender_correspondent.mailbox
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(
             mailbox=mailbox,
@@ -123,7 +125,7 @@ class TestSendOutboundMessage:
         )
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="Test Outbound",
@@ -137,30 +139,36 @@ class TestSendOutboundMessage:
         message.blob = blob
         message.save()
         # Add recipients
-        to_contact = factories.ContactFactory(mailbox=mailbox, email="to@example.com")
-        cc_contact = factories.ContactFactory(mailbox=mailbox, email="cc@example.com")
-        cc_contact2 = factories.ContactFactory(mailbox=mailbox, email="cc2@example.com")
-        bcc_contact = factories.ContactFactory(
+        to_correspondent = factories.CorrespondentFactory(
+            mailbox=mailbox, email="to@example.com"
+        )
+        cc_correspondent = factories.CorrespondentFactory(
+            mailbox=mailbox, email="cc@example.com"
+        )
+        cc_correspondent2 = factories.CorrespondentFactory(
+            mailbox=mailbox, email="cc2@example.com"
+        )
+        bcc_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox, email="bcc@example2.com"
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=to_contact,
+            correspondent=to_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=cc_contact,
+            correspondent=cc_correspondent,
             type=models.MessageRecipientTypeChoices.CC,
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=cc_contact2,
+            correspondent=cc_correspondent2,
             type=models.MessageRecipientTypeChoices.CC,
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=bcc_contact,
+            correspondent=bcc_correspondent,
             type=models.MessageRecipientTypeChoices.BCC,
         )
         return message
@@ -231,14 +239,14 @@ class TestSendOutboundMessage:
         )
         assert (
             draft_message.recipients.filter(
-                contact__email="cc@example.com",
+                correspondent__email="cc@example.com",
                 delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
             ).count()
             == 1
         )
         assert (
             draft_message.recipients.filter(
-                contact__email="cc2@example.com",
+                correspondent__email="cc2@example.com",
                 delivery_status=enums.MessageDeliveryStatusChoices.FAILED,
             ).count()
             == 1
@@ -336,14 +344,14 @@ class TestSendOutboundMessage:
         )
         assert (
             draft_message.recipients.filter(
-                contact__email="to@example.com",
+                correspondent__email="to@example.com",
                 delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
             ).count()
             == 1
         )
         assert (
             draft_message.recipients.filter(
-                contact__email="cc2@example.com",
+                correspondent__email="cc2@example.com",
                 delivery_status=enums.MessageDeliveryStatusChoices.FAILED,
             ).count()
             == 1
@@ -457,7 +465,7 @@ class TestSendOutboundMessage:
         )
         assert (
             draft_message.recipients.filter(
-                contact__email="bcc@example2.com",
+                correspondent__email="bcc@example2.com",
                 delivery_status=enums.MessageDeliveryStatusChoices.SENT_EXTERNAL,
             ).count()
             == 1
@@ -478,8 +486,10 @@ class TestSendMessageRedisLock(TransactionTestCase):
     def setUp(self):
         """Set up test data."""
         super().setUp()
-        self.sender_contact = factories.ContactFactory(email="sender@sendtest.com")
-        self.mailbox = self.sender_contact.mailbox
+        self.sender_correspondent = factories.CorrespondentFactory(
+            email="sender@sendtest.com"
+        )
+        self.mailbox = self.sender_correspondent.mailbox
         self.thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(
             mailbox=self.mailbox,
@@ -488,7 +498,7 @@ class TestSendMessageRedisLock(TransactionTestCase):
         )
         self.message = factories.MessageFactory(
             thread=self.thread,
-            sender=self.sender_contact,
+            sender=self.sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="Test Lock",
@@ -502,12 +512,12 @@ class TestSendMessageRedisLock(TransactionTestCase):
         self.message.blob = blob
         self.message.save()
         # Add recipients
-        to_contact = factories.ContactFactory(
+        to_correspondent = factories.CorrespondentFactory(
             mailbox=self.mailbox, email="to@example.external"
         )
         factories.MessageRecipientFactory(
             message=self.message,
-            contact=to_contact,
+            correspondent=to_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
 
@@ -628,16 +638,20 @@ class TestSendMessageRedisLock(TransactionTestCase):
 
 
 @pytest.mark.django_db
-class TestPrepareOutboundMessageHiddenContacts:
-    """Test what sending a message does to the contacts hidden from suggestions."""
+class TestPrepareOutboundMessageHiddenCorrespondents:
+    """Test what sending a message does to the correspondents hidden from suggestions."""
 
-    def test_sending_to_a_hidden_contact_suggests_it_again(
+    def test_sending_to_a_hidden_correspondent_suggests_it_again(
         self, user, message, mailbox_sender
     ):
         """Writing to an address shows it is wanted again."""
-        recipient = factories.ContactFactory(mailbox=mailbox_sender, is_suggested=False)
-        other = factories.ContactFactory(mailbox=mailbox_sender, is_suggested=False)
-        factories.MessageRecipientFactory(message=message, contact=recipient)
+        recipient = factories.CorrespondentFactory(
+            mailbox=mailbox_sender, is_suggested=False
+        )
+        other = factories.CorrespondentFactory(
+            mailbox=mailbox_sender, is_suggested=False
+        )
+        factories.MessageRecipientFactory(message=message, correspondent=recipient)
         hidden_at = recipient.updated_at
 
         outbound.prepare_outbound_message(
@@ -664,7 +678,7 @@ class TestPrepareOutboundMessageSignature:
         text_body = "Hello world!"
         message = factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             is_draft=True,
             subject="Test Message",
             signature=signature_template,
@@ -693,7 +707,7 @@ class TestPrepareOutboundMessageSignature:
         text_body = "Hello world!"
         message = factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             is_draft=True,
             subject="Test Message",
             signature=signature_template,
@@ -717,7 +731,7 @@ class TestPrepareOutboundMessageSignature:
         text_body = "Hello world!"
         message = factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             is_draft=True,
             subject="Test Message",
             signature=None,
@@ -741,7 +755,7 @@ class TestPrepareOutboundMessageSignature:
         # Create a parent message for reply
         parent_message = factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             subject="Original Subject",
         )
         message = factories.MessageFactory(
@@ -783,7 +797,7 @@ class TestPrepareOutboundMessageSignature:
         text_body = "Hello world!"
         message = factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             is_draft=True,
             subject="Test Message",
             signature=inactive_signature,
@@ -818,7 +832,7 @@ class TestPrepareOutboundMessageSignature:
         text_body = "Hello world!"
         message = factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             is_draft=True,
             subject="Test Message",
             signature=unauthorized_signature,
@@ -843,7 +857,7 @@ class TestPrepareOutboundMessageSignature:
         text_body = None
         message = factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             is_draft=True,
             subject="Test Message",
             signature=signature_template,
@@ -896,7 +910,7 @@ class TestPrepareOutboundMessageSenderUser:
         """prepare_outbound_message should assign the user as sender_user."""
         message = factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             is_draft=True,
             subject="Test sender_user",
         )
@@ -922,10 +936,10 @@ class TestPrepareOutboundMessageReadAt:
             thread=thread,
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
             subject="Test read_at",
         )
@@ -951,7 +965,7 @@ class TestUndisclosedRecipientsHeader:
     def _make_draft(self, mailbox_sender):
         return factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             is_draft=True,
             subject="Test Message",
             signature=None,
@@ -960,7 +974,9 @@ class TestUndisclosedRecipientsHeader:
     def _add_recipient(self, message, mailbox_sender, email, kind):
         factories.MessageRecipientFactory(
             message=message,
-            contact=factories.ContactFactory(mailbox=mailbox_sender, email=email),
+            correspondent=factories.CorrespondentFactory(
+                mailbox=mailbox_sender, email=email
+            ),
             type=kind,
         )
 
@@ -1129,14 +1145,14 @@ class TestXMailerHeader:
     def _make_draft(self, mailbox_sender):
         message = factories.MessageFactory(
             thread=factories.ThreadFactory(),
-            sender=factories.ContactFactory(mailbox=mailbox_sender),
+            sender=factories.CorrespondentFactory(mailbox=mailbox_sender),
             is_draft=True,
             subject="Test Message",
             signature=None,
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=factories.ContactFactory(
+            correspondent=factories.CorrespondentFactory(
                 mailbox=mailbox_sender, email="to@example.com"
             ),
             type=models.MessageRecipientTypeChoices.TO,
@@ -1247,10 +1263,10 @@ class TestSendMessageDKIMVerification:
             thread=thread,
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="Test DKIM",
@@ -1267,7 +1283,7 @@ class TestSendMessageDKIMVerification:
         )
 
         # Prepare and sign the message
-        raw_mime = f"From: {sender_contact.email}\r\nTo: external@other.com\r\nSubject: Test\r\n\r\nBody\r\n".encode()
+        raw_mime = f"From: {sender_correspondent.email}\r\nTo: external@other.com\r\nSubject: Test\r\n\r\nBody\r\n".encode()
         signature_header = sign_message_dkim(raw_mime, mailbox_sender.domain)
         signed_mime = signature_header + b"\r\n" + raw_mime
 
@@ -1279,12 +1295,12 @@ class TestSendMessageDKIMVerification:
         message.save()
 
         # Add external recipient
-        external_contact = factories.ContactFactory(
+        external_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="external@other.com"
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=external_contact,
+            correspondent=external_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
 
@@ -1333,10 +1349,10 @@ class TestSendMessageDKIMVerification:
             thread=thread,
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="Test DKIM",
@@ -1353,7 +1369,7 @@ class TestSendMessageDKIMVerification:
         )
 
         # Prepare and sign the message
-        raw_mime = f"From: {sender_contact.email}\r\nTo: external@other.com\r\nSubject: Test\r\n\r\nBody\r\n".encode()
+        raw_mime = f"From: {sender_correspondent.email}\r\nTo: external@other.com\r\nSubject: Test\r\n\r\nBody\r\n".encode()
         signature_header = sign_message_dkim(raw_mime, mailbox_sender.domain)
         signed_mime = signature_header + b"\r\n" + raw_mime
 
@@ -1365,12 +1381,12 @@ class TestSendMessageDKIMVerification:
         message.save()
 
         # Add external recipient
-        external_contact = factories.ContactFactory(
+        external_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="external@other.com"
         )
         recipient = factories.MessageRecipientFactory(
             message=message,
-            contact=external_contact,
+            correspondent=external_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
 
@@ -1406,10 +1422,10 @@ class TestSendMessageDKIMVerification:
             thread=thread,
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="Test DKIM",
@@ -1417,7 +1433,7 @@ class TestSendMessageDKIMVerification:
 
         # Create blob with message
         raw_mime = (
-            f"From: {sender_contact.email}\r\n"
+            f"From: {sender_correspondent.email}\r\n"
             + f"To: internal@{mailbox_sender.domain.name}\r\n"
             + "Subject: Test\r\n\r\nBody\r\n"
         ).encode()
@@ -1432,12 +1448,12 @@ class TestSendMessageDKIMVerification:
         internal_mailbox = factories.MailboxFactory(
             domain=mailbox_sender.domain, local_part="internal"
         )
-        internal_contact = factories.ContactFactory(
+        internal_correspondent = factories.CorrespondentFactory(
             mailbox=internal_mailbox, email=f"internal@{mailbox_sender.domain.name}"
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=internal_contact,
+            correspondent=internal_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
 
@@ -1468,17 +1484,17 @@ class TestSendMessageDKIMVerification:
             thread=thread,
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="No internal fast path",
         )
         recipient_email = f"internal@{mailbox_sender.domain.name}"
         raw_mime = (
-            f"From: {sender_contact.email}\r\n"
+            f"From: {sender_correspondent.email}\r\n"
             + f"To: {recipient_email}\r\n"
             + "Subject: Test\r\n\r\nBody\r\n"
         ).encode()
@@ -1490,12 +1506,12 @@ class TestSendMessageDKIMVerification:
         internal_mailbox = factories.MailboxFactory(
             domain=mailbox_sender.domain, local_part="internal"
         )
-        internal_contact = factories.ContactFactory(
+        internal_correspondent = factories.CorrespondentFactory(
             mailbox=internal_mailbox, email=recipient_email
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=internal_contact,
+            correspondent=internal_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
         mock_send_outbound.return_value = {recipient_email: {"delivered": True}}
@@ -1511,7 +1527,7 @@ class TestSendMessageDKIMVerification:
 def _create_spf_test_message(mailbox_sender):
     """Create the common objects needed by SPF check tests.
 
-    Returns (message, sender_contact, external_contact, recipient, thread).
+    Returns (message, sender_correspondent, external_correspondent, recipient, thread).
     """
     thread = factories.ThreadFactory()
     factories.ThreadAccessFactory(
@@ -1519,17 +1535,17 @@ def _create_spf_test_message(mailbox_sender):
         thread=thread,
         role=enums.ThreadAccessRoleChoices.EDITOR,
     )
-    sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+    sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
     message = factories.MessageFactory(
         thread=thread,
-        sender=sender_contact,
+        sender=sender_correspondent,
         is_draft=False,
         is_sender=True,
         subject="Test SPF",
     )
 
     raw_mime = (
-        f"From: {sender_contact.email}\r\n"
+        f"From: {sender_correspondent.email}\r\n"
         "To: external@other.com\r\n"
         "Subject: Test\r\n\r\nBody\r\n"
     ).encode()
@@ -1539,16 +1555,16 @@ def _create_spf_test_message(mailbox_sender):
     message.blob = blob
     message.save()
 
-    external_contact = factories.ContactFactory(
+    external_correspondent = factories.CorrespondentFactory(
         mailbox=mailbox_sender, email="external@other.com"
     )
     recipient = factories.MessageRecipientFactory(
         message=message,
-        contact=external_contact,
+        correspondent=external_correspondent,
         type=models.MessageRecipientTypeChoices.TO,
     )
 
-    return message, sender_contact, external_contact, recipient, thread
+    return message, sender_correspondent, external_correspondent, recipient, thread
 
 
 @pytest.mark.django_db
@@ -1706,21 +1722,21 @@ class TestPrepareOutboundMessageBase64Images:
             thread=thread,
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,
             subject="Test Base64 Images",
             signature=signature,
         )
         # Add a recipient so compose_email succeeds
-        to_contact = factories.ContactFactory(
+        to_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="to@example.com"
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=to_contact,
+            correspondent=to_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
         return message
@@ -1917,7 +1933,7 @@ class TestOutboundDirectSSRF:
 
 
 class TestOutboundDirectAddressLiteral:
-    """``user@[192.0.2.1]`` is a valid addr-spec, so it can be a contact. It
+    """``user@[192.0.2.1]`` is a valid addr-spec, so it can be a correspondent. It
     has no MX and is not somewhere this path connects: a permanent failure,
     not a lookup retried for the whole backoff window."""
 

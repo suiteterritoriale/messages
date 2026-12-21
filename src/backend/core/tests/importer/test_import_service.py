@@ -186,7 +186,7 @@ def test_import_file_mbox_by_superuser_db_creation(admin_user, mailbox, mbox_key
     assert message.subject == "Mon mail avec joli pj"
     assert message.has_attachments is True
     assert message.sender.email == "julie.sender@example.com"
-    assert message.recipients.get().contact.email == "jean.recipient@example.com"
+    assert message.recipients.get().correspondent.email == "jean.recipient@example.com"
     assert message.sent_at == message.thread.messaged_at
     assert message.sent_at == datetime.datetime(
         2025, 5, 26, 20, 13, 44, tzinfo=datetime.timezone.utc

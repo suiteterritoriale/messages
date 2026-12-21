@@ -45,7 +45,7 @@ def test_openapi_client_schema():
 @pytest.mark.parametrize(
     "schema_name,field",
     [
-        # Mailbox.contact is a SET_NULL FK (an alias mailbox has none).
+        # Mailbox.own_correspondent is a SET_NULL FK (an alias mailbox has none).
         ("MailboxAdmin", "contact"),
         # get_expected_dns_records returns None outside the retrieve action.
         ("MailDomainAdmin", "expected_dns_records"),

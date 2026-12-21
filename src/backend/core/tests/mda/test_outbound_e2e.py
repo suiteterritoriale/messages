@@ -51,11 +51,11 @@ def fixture_mailbox(authenticated_user):
     )
 
 
-@pytest.fixture(name="sender_contact")
-def fixture_sender_contact(mailbox, authenticated_user):
-    """Ensure a Contact exists representing the Mailbox owner."""
+@pytest.fixture(name="sender_correspondent")
+def fixture_sender_correspondent(mailbox, authenticated_user):
+    """Ensure a Correspondent exists representing the Mailbox owner."""
     mailbox_email = f"{mailbox.local_part}@{mailbox.domain.name}"
-    contact, _ = models.Contact.objects.get_or_create(
+    correspondent, _ = models.Correspondent.objects.get_or_create(
         mailbox=mailbox,
         email=mailbox_email,
         defaults={
@@ -64,7 +64,7 @@ def fixture_sender_contact(mailbox, authenticated_user):
             or authenticated_user.email.split("@")[0],  # Use full_name or fallback
         },
     )
-    return contact
+    return correspondent
 
 
 # Test private key for DKIM - using centralized generation
@@ -88,7 +88,7 @@ class TestE2EMessageOutboundFlow:
         mock_resolve,
         _mock_assert_public_ip,
         mailbox,
-        sender_contact,
+        sender_correspondent,
         authenticated_user,
         django_capture_on_commit_callbacks,
     ):
@@ -109,7 +109,7 @@ class TestE2EMessageOutboundFlow:
 
         self._test(
             mailbox,
-            sender_contact,
+            sender_correspondent,
             authenticated_user,
             django_capture_on_commit_callbacks,
         )
@@ -121,14 +121,14 @@ class TestE2EMessageOutboundFlow:
     def test_draft_send_receive_verify_relay(
         self,
         mailbox,
-        sender_contact,
+        sender_correspondent,
         authenticated_user,
         django_capture_on_commit_callbacks,
     ):
         """Test sending with mailcatcher as an SMTP relay"""
         self._test(
             mailbox,
-            sender_contact,
+            sender_correspondent,
             authenticated_user,
             django_capture_on_commit_callbacks,
         )
@@ -136,7 +136,7 @@ class TestE2EMessageOutboundFlow:
     def _test(
         self,
         mailbox,
-        sender_contact,
+        sender_correspondent,
         authenticated_user,
         django_capture_on_commit_callbacks,
     ):
@@ -164,8 +164,8 @@ class TestE2EMessageOutboundFlow:
             domain=mailbox.domain,
         )
 
-        # Ensure sender contact exists (handled by fixture)
-        assert sender_contact is not None
+        # Ensure sender correspondent exists (handled by fixture)
+        assert sender_correspondent is not None
 
         client = APIClient()
         client.force_authenticate(user=authenticated_user)
@@ -272,7 +272,7 @@ class TestE2EMessageOutboundFlow:
         email_source: bytes = email_source_resp.content
 
         # Check basic content (adapt based on compose_email output format)
-        assert f"<{sender_contact.email}>".encode() in email_source
+        assert f"<{sender_correspondent.email}>".encode() in email_source
         assert to_email.encode() in email_source
         assert cc_email.encode() in email_source
 
@@ -285,7 +285,7 @@ class TestE2EMessageOutboundFlow:
 
         # Check envelope recipients reported by mailcatcher
         envelope_from = received_email.get("envelope", {}).get("from", {})
-        assert sender_contact.email == envelope_from["address"]
+        assert sender_correspondent.email == envelope_from["address"]
         envelope_to = [
             x["address"] for x in received_email.get("envelope", {}).get("to", [])
         ]
@@ -320,7 +320,7 @@ class TestE2EMessageOutboundFlow:
         local_message = local_mailbox_messages.first()
         assert local_message.subject == subject
         assert local_message.blob.get_content() == sent_message.blob.get_content()
-        assert local_message.sender.email == sender_contact.email
+        assert local_message.sender.email == sender_correspondent.email
         assert local_message.parent is None
         assert local_message.is_draft is False
 

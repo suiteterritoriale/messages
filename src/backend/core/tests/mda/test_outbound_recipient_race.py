@@ -69,11 +69,11 @@ def test_recipient_recreated_during_smtp_does_not_crash(
     original_recipient = message.recipients.get()
 
     def rewrite_lands_mid_smtp(*args, **kwargs):
-        contact = original_recipient.contact
+        correspondent = original_recipient.correspondent
         models.MessageRecipient.objects.filter(pk=original_recipient.pk).delete()
         models.MessageRecipient.objects.create(
             message=message,
-            contact=contact,
+            correspondent=correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
         return {"to@example.com": {"delivered": True, "error": None}}
@@ -135,10 +135,12 @@ def test_malformed_status_entry_does_not_flip_delivered_recipients(
     """
     message = sendable_message
     mailbox = message.sender.mailbox
-    cc_contact = factories.ContactFactory(mailbox=mailbox, email="cc@example.com")
+    cc_correspondent = factories.CorrespondentFactory(
+        mailbox=mailbox, email="cc@example.com"
+    )
     factories.MessageRecipientFactory(
         message=message,
-        contact=cc_contact,
+        correspondent=cc_correspondent,
         type=models.MessageRecipientTypeChoices.CC,
     )
 
@@ -149,12 +151,12 @@ def test_malformed_status_entry_does_not_flip_delivered_recipients(
 
     outbound.send_message(message)
 
-    delivered = message.recipients.get(contact__email="to@example.com")
+    delivered = message.recipients.get(correspondent__email="to@example.com")
     assert delivered.delivery_status == enums.MessageDeliveryStatusChoices.SENT_EXTERNAL
     # The malformed entry's recipient keeps its unset status: the retry
     # task will pick it up, which is the correct outcome for an unknown
     # delivery result.
-    pending = message.recipients.get(contact__email="cc@example.com")
+    pending = message.recipients.get(correspondent__email="cc@example.com")
     assert pending.delivery_status is None
 
 

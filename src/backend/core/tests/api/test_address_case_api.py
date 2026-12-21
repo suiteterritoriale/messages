@@ -225,7 +225,9 @@ class TestInboundMTADeliver:
         ).exists()
 
     @override_settings(MESSAGES_ACCEPT_ALL_EMAILS=False)
-    def test_sender_contact_keeps_the_case_it_was_received_in(self, api_client, domain):
+    def test_sender_correspondent_keeps_the_case_it_was_received_in(
+        self, api_client, domain
+    ):
         """Addresses we merely carry are not folded."""
         factories.MailboxFactory(local_part="john.doe", domain=domain)
         raw = (
@@ -255,7 +257,9 @@ class TestInboundMTADeliver:
         )
 
         assert response.status_code == status.HTTP_200_OK
-        assert models.Contact.objects.filter(email="Sender.Name@Other.Example").exists()
+        assert models.Correspondent.objects.filter(
+            email="Sender.Name@Other.Example"
+        ).exists()
 
 
 class TestAdminMailboxCreation:
@@ -295,7 +299,7 @@ class TestAdminMailboxCreation:
         mailbox = models.Mailbox.objects.get(domain=domain)
         assert mailbox.local_part == "john.doe"
         # The identity records we mint alongside carry the same folded address
-        assert mailbox.contact.email == "john.doe@example.com"
+        assert mailbox.own_correspondent.email == "john.doe@example.com"
         assert models.User.objects.filter(email="john.doe@example.com").exists()
 
     def test_case_variant_of_an_existing_mailbox_is_rejected(

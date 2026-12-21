@@ -193,9 +193,9 @@ class InboundWidgetViewSet(viewsets.GenericViewSet):
                 {"detail": "No mailbox configured for this channel"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-        if mailbox.contact:
-            target_email = mailbox.contact.email
-            target_name = mailbox.contact.name
+        if mailbox.own_correspondent:
+            target_email = mailbox.own_correspondent.email
+            target_name = mailbox.own_correspondent.name
         else:
             target_email = str(mailbox)
             target_name = str(mailbox)

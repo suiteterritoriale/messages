@@ -96,7 +96,7 @@ class TestThreadAccessList:
         factories.ThreadAccessFactory.create_batch(5, thread=other_thread)
 
         # Query count is bounded (no N+1): prefetch chain covers mailbox,
-        # domain, contact, mailbox accesses and their users in a fixed
+        # domain, correspondent, mailbox accesses and their users in a fixed
         # number of queries regardless of the number of thread accesses.
         with django_assert_num_queries(5):
             response = api_client.get(get_thread_access_url(thread.id))

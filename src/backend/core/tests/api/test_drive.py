@@ -4,6 +4,7 @@ Test Drive API endpoints in the messages core app.
 # pylint: disable=redefined-outer-name
 
 import json
+import time
 import uuid
 from unittest.mock import patch
 
@@ -11,6 +12,8 @@ from django.urls import reverse
 
 import pytest
 import responses
+from cryptography.fernet import Fernet
+from lasuite.oidc_login.backends import get_cipher_suite, store_oidc_refresh_token
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -18,6 +21,23 @@ from core import factories
 from core.enums import MailboxRoleChoices, ThreadAccessRoleChoices
 
 pytestmark = pytest.mark.django_db
+
+TOKEN_ENDPOINT = "https://oidc.test/token"
+
+
+@pytest.fixture
+def refreshable_tokens(settings):
+    """Tokens kept in the session, refreshed at the token endpoint."""
+    settings.OIDC_OP_TOKEN_ENDPOINT = TOKEN_ENDPOINT
+    settings.OIDC_RP_CLIENT_ID = "messages"
+    settings.OIDC_RP_CLIENT_SECRET = "secret"
+    settings.OIDC_STORE_ACCESS_TOKEN = True
+    settings.OIDC_STORE_ID_TOKEN = True
+    settings.OIDC_STORE_REFRESH_TOKEN = True
+    settings.OIDC_STORE_REFRESH_TOKEN_KEY = Fernet.generate_key()
+    get_cipher_suite.cache_clear()
+    yield
+    get_cipher_suite.cache_clear()
 
 
 @pytest.fixture
@@ -179,6 +199,41 @@ class TestDriveAPIView:
         )
         client.get(reverse("drive") + "?title=test_document")
         assert mock.call_count == 1
+
+    @responses.activate
+    @pytest.mark.usefixtures("refreshable_tokens")
+    def test_api_third_party_drive_refresh_keeps_the_id_token(
+        self, api_client_with_user
+    ):
+        """Refreshing the token for Drive keeps the ID token the logout needs
+        to end the session at the identity provider."""
+        client, _ = api_client_with_user
+        session = client.session
+        session["oidc_id_token"] = "id-token"
+        session["oidc_id_token_expiration"] = time.time() - 100
+        store_oidc_refresh_token(session, "refresh-token")
+        session.save()
+        responses.post(
+            TOKEN_ENDPOINT,
+            json={
+                "access_token": "new-access-token",
+                "refresh_token": "new-refresh-token",
+                "expires_in": 300,
+            },
+        )
+        responses.get(
+            "http://drive.test/external_api/v1.0/items/",
+            json={"count": 0, "next": None, "previous": None, "results": []},
+        )
+
+        response = client.get(reverse("drive") + "?title=test_document")
+
+        assert response.status_code == status.HTTP_200_OK
+        assert (
+            responses.calls[1].request.headers["Authorization"]
+            == "Bearer new-access-token"
+        )
+        assert client.session["oidc_id_token"] == "id-token"
 
     @responses.activate
     @patch(

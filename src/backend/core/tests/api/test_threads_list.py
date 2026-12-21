@@ -16,7 +16,7 @@ from core import enums
 from core.api import serializers
 from core.api.viewsets.thread import ThreadViewSet
 from core.factories import (
-    ContactFactory,
+    CorrespondentFactory,
     LabelFactory,
     MailboxAccessFactory,
     MailboxFactory,
@@ -1706,7 +1706,7 @@ class TestThreadListAPI:
         cantine_mailbox = MailboxFactory(
             users_read=[authenticated_user], local_part="cantine", domain=domain
         )
-        cantine_mailbox.contact = ContactFactory(
+        cantine_mailbox.own_correspondent = CorrespondentFactory(
             email=str(cantine_mailbox), mailbox=cantine_mailbox
         )
         cantine_mailbox.save()
@@ -1725,7 +1725,7 @@ class TestThreadListAPI:
         tresorie_mailbox = MailboxFactory(
             users_read=[authenticated_user], local_part="tresorie", domain=domain
         )
-        tresorie_mailbox.contact = ContactFactory(
+        tresorie_mailbox.own_correspondent = CorrespondentFactory(
             email=str(tresorie_mailbox), mailbox=tresorie_mailbox
         )
         tresorie_mailbox.save()
@@ -1790,11 +1790,11 @@ class TestThreadListAPI:
         assert access["id"] == str(access2.id)
         assert access["mailbox"]["id"] == str(access2.mailbox.id)
         assert access["mailbox"]["email"] == str(access2.mailbox)
-        assert access["mailbox"]["name"] == access2.mailbox.contact.name
+        assert access["mailbox"]["name"] == access2.mailbox.own_correspondent.name
         assert access["role"] == enums.ThreadAccessRoleChoices(access2.role).label
         assert access["mailbox"]["id"] == str(access2.mailbox.id)
         assert access["mailbox"]["email"] == str(access2.mailbox)
-        assert access["mailbox"]["name"] == access2.mailbox.contact.name
+        assert access["mailbox"]["name"] == access2.mailbox.own_correspondent.name
         assert access["role"] == enums.ThreadAccessRoleChoices(access2.role).label
 
     def test_list_threads_unauthorized(self, api_client, url):

@@ -2,7 +2,7 @@
 
 Covers the split policy stated in :mod:`core.mda.addresses`: addresses we
 *own* are folded (mailboxes, login, inbound recipients), addresses we merely
-*carry* keep their case (contacts, MIME headers), and nothing outside ASCII
+*carry* keep their case (correspondents, MIME headers), and nothing outside ASCII
 may ever fold onto an address we own.
 """
 # pylint: disable=redefined-outer-name,unused-argument
@@ -360,14 +360,14 @@ class TestComposedHeadersKeepTheirCase:
             )
 
         # Untouched: still the original recipient, not zero and not a partial set.
-        assert [r.contact.email for r in message.recipients.all()] == [
+        assert [r.correspondent.email for r in message.recipients.all()] == [
             "first@other.example"
         ]
 
     def test_malformed_recipient_is_a_bad_request_not_a_500(self, mailbox):
         """A value that is not one addr-spec is the client's error.
 
-        Left uncaught, the Django ValidationError from Contact.email escapes
+        Left uncaught, the Django ValidationError from Correspondent.email escapes
         DRF's handler as a 500 while the user is simply typing a recipient.
         """
         with pytest.raises(drf.exceptions.ValidationError):
@@ -381,7 +381,7 @@ class TestComposedHeadersKeepTheirCase:
 class TestDeliveryFailureReachesTheUser:
     """The SMTPUTF8 refusal has to survive all the way to the recipient row.
 
-    ``MessageRecipient.delivery_message`` is what the contact popover shows
+    ``MessageRecipient.delivery_message`` is what the correspondent popover shows
     under its "Show logs" toggle (``En savoir plus`` in French), so this is
     the string the user actually reads when an accented address bounces.
     """
@@ -549,7 +549,7 @@ class TestMxGrouping:
     """Every recipient handed to MX grouping must come back out."""
 
     def test_quoted_local_part_is_not_dropped(self):
-        """A quoted local part may contain @, and Contact.email now allows it.
+        """A quoted local part may contain @, and Correspondent.email now allows it.
 
         Dropping it here yields no delivery status, which ``send_message``
         reads as "outcome unknown" and retries for the whole backoff window.
@@ -600,6 +600,6 @@ class TestDraftApiAcceptsEai:
 
         assert response.status_code == 201, response.content
         message = models.Message.objects.get(id=response.json()["id"])
-        assert [r.contact.email for r in message.recipients.all()] == [
+        assert [r.correspondent.email for r in message.recipients.all()] == [
             "josé@other.example"
         ]

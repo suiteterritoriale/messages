@@ -888,7 +888,7 @@ class TestReconstructEml:
         but PR_SENT_REPRESENTING_SMTP_ADDRESS holds the real SMTP.
 
         Regression: previously the X.500 DN flowed straight into the EML
-        From header, producing an invalid contact downstream.
+        From header, producing an invalid correspondent downstream.
         """
         transport = (
             "From: Contact </O=EXCHANGELABS/OU=GRP/CN=RECIPIENTS/CN=ABC123>\r\n"
@@ -1306,7 +1306,7 @@ class TestDisplayRecipients:
 
     def test_parse_drops_name_only_entries(self):
         """Name-only tokens (no '@') are intentionally dropped — creating a
-        Contact without an email would fail downstream validation."""
+        Correspondent without an email would fail downstream validation."""
         result = _parse_display_recipients("John Doe; jane@example.com")
         assert len(result) == 1
         assert result[0]["email"] == "jane@example.com"

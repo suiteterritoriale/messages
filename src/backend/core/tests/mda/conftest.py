@@ -18,8 +18,8 @@ def fixture_relay_settings(settings):
 @pytest.fixture(name="sendable_message")
 def fixture_sendable_message():
     """A finalized outbound message with one external TO recipient."""
-    sender_contact = factories.ContactFactory(email="sender@sendtest.com")
-    mailbox = sender_contact.mailbox
+    sender_correspondent = factories.CorrespondentFactory(email="sender@sendtest.com")
+    mailbox = sender_correspondent.mailbox
     thread = factories.ThreadFactory()
     factories.ThreadAccessFactory(
         mailbox=mailbox,
@@ -28,7 +28,7 @@ def fixture_sendable_message():
     )
     message = factories.MessageFactory(
         thread=thread,
-        sender=sender_contact,
+        sender=sender_correspondent,
         is_draft=False,
         is_sender=True,
         subject="Race repro",
@@ -43,10 +43,12 @@ def fixture_sendable_message():
         content_type="message/rfc822",
     )
     message.save()
-    to_contact = factories.ContactFactory(mailbox=mailbox, email="to@example.com")
+    to_correspondent = factories.CorrespondentFactory(
+        mailbox=mailbox, email="to@example.com"
+    )
     factories.MessageRecipientFactory(
         message=message,
-        contact=to_contact,
+        correspondent=to_correspondent,
         type=models.MessageRecipientTypeChoices.TO,
     )
     return message
