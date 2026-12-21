@@ -33,7 +33,7 @@ from core import factories, models
 from core.enums import ChannelTypes, InboundOrigin, MailboxRoleChoices
 from core.mda.inbound import deliver_inbound_message
 from core.mda.inbound_tasks import _enqueue_itip_reply
-from core.services.calendar.answer import AnswerRefusal, merge_answer
+from core.services.calendar.answer import AnswerRefusal, merge_answer, set_answer
 from core.services.calendar.ics_rebuild import rebuild_for_storage
 from core.services.calendar.reply import parse_reply
 from core.services.calendar.service import (
@@ -833,15 +833,10 @@ class TestCalendarRsvpView:
         radicale_with_calendar,
         mailbox,
     ):
-        """RSVP must refuse when the mailbox is not on the ATTENDEE list.
+        """Reject the RSVP before the write if the invitation omits the mailbox.
 
-        Without that, ``_update_partstat`` would silently no-op (PUT
-        happens, but no PARTSTAT changes for the mailbox), the iTIP
-        REPLY never reaches the organizer, and the user sees a
-        misleading "Response saved — the organizer will be notified"
-        toast. Exercised at the service level because eager Celery
-        does not persist task results to the result backend, so the
-        task-polling endpoint cannot observe the FAILURE here.
+        Test the service directly. In eager mode, Celery does not store
+        the failure for the task status endpoint.
         """
         service = CalDAVService.from_channel(caldav_channel)
         ics_no_user = (
@@ -879,15 +874,9 @@ class TestCalendarRsvpView:
         ],
     )
     def test_partstat_matches_an_equivalent_spelling_of_the_attendee(
-        self, caldav_channel, attendee_in_ics, responding_as
+        self, attendee_in_ics, responding_as
     ):
-        """An RSVP has to find the attendee however either side spelled it.
-
-        A miss is silent by design: ``_update_partstat`` returns False, the
-        PUT still happens, and the organizer never receives the iTIP REPLY —
-        so the user is told their response was saved when it was not.
-        """
-        service = CalDAVService.from_channel(caldav_channel)
+        """Accept equivalent spellings of the attendee address."""
         ics = (
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//Test//EN\r\n"
             "BEGIN:VEVENT\r\nUID:idn@example.com\r\n"
@@ -899,14 +888,13 @@ class TestCalendarRsvpView:
         )
         cal = ICalendar.from_ical(ics)
 
-        assert service._update_partstat(cal, responding_as, "ACCEPTED") is True
+        assert set_answer(cal.walk("VEVENT"), responding_as, "ACCEPTED") is True
 
         attendee = cal.walk("VEVENT")[0].get("ATTENDEE")
         assert attendee.params.get("PARTSTAT") == "ACCEPTED"
 
-    def test_partstat_still_refuses_a_different_address(self, caldav_channel):
-        """The widened match must not make every attendee equivalent."""
-        service = CalDAVService.from_channel(caldav_channel)
+    def test_partstat_still_refuses_a_different_address(self):
+        """Reject an address that belongs to a different attendee."""
         ics = (
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//Test//EN\r\n"
             "BEGIN:VEVENT\r\nUID:other@example.com\r\n"
@@ -919,7 +907,7 @@ class TestCalendarRsvpView:
         cal = ICalendar.from_ical(ics)
 
         assert (
-            service._update_partstat(cal, "user@exemple.example", "ACCEPTED") is False
+            set_answer(cal.walk("VEVENT"), "user@exemple.example", "ACCEPTED") is False
         )
 
     def test_rsvp_no_channel(self, api_client, mailbox, user_with_mailbox):
@@ -1189,7 +1177,7 @@ class TestCalendarRsvpRules:
     @staticmethod
     def _merge(stored, email_ics, response="ACCEPTED"):
         invitation = ICalendar.from_ical(email_ics)
-        assert CalDAVService._update_partstat(invitation, _GUEST, response)
+        assert set_answer(invitation.walk("VEVENT"), _GUEST, response)
         return merge_answer(stored, invitation, _GUEST, response)
 
     def _assert_refused(self, stored_ics, email_ics, reason):
@@ -1554,15 +1542,12 @@ class TestCalendarAddEventView:
         assert stored.status_code == 200, stored.text
         stored_cal = ICalendar.from_ical(stored.text)
         vevent = stored_cal.walk("VEVENT")[0]
-        # VALARM stripped on RSVP too.
         assert not any(s.name == "VALARM" for s in vevent.subcomponents)
-        # PARTSTAT was updated to ACCEPTED before rebuild — the updated
-        # value survives the rebuild via the ATTENDEE param allowlist.
+        # The rebuilt event must keep the answer and omit the RSVP flag.
         attendees = vevent.get("ATTENDEE")
         if not isinstance(attendees, list):
             attendees = [attendees]
         assert attendees[0].params.get("PARTSTAT") == "ACCEPTED"
-        # RSVP=TRUE was popped by _update_partstat and not re-added.
         assert "RSVP" not in attendees[0].params
         # The final RSVP must allow the server to send a reply.
         organizer = vevent.get("ORGANIZER")
@@ -1802,13 +1787,8 @@ class TestCalendarInstanceConfig:
         )
 
 
-# ---------------------------------------------------------------------------
-# Unit tests for CalDAVService helpers (no network)
-# ---------------------------------------------------------------------------
-
-
-class TestUpdatePartstat:
-    """Direct tests for PARTSTAT rewriting, independent of any CalDAV server."""
+class TestSetAnswer:
+    """Check how the answer changes the attendee properties."""
 
     def _build(
         self,
@@ -1839,20 +1819,20 @@ class TestUpdatePartstat:
 
     def test_updates_existing_partstat_and_drops_rsvp(self):
         cal = self._build()
-        CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "ACCEPTED")
         att = self._attendee(cal)
         assert att.params["PARTSTAT"] == "ACCEPTED"
         assert "RSVP" not in att.params
 
     def test_adds_partstat_when_missing(self):
         cal = self._build("ATTENDEE:mailto:me@example.com")
-        CalDAVService._update_partstat(cal, "me@example.com", "DECLINED")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "DECLINED")
         att = self._attendee(cal)
         assert att.params["PARTSTAT"] == "DECLINED"
 
     def test_case_insensitive_email_match(self):
         cal = self._build("ATTENDEE:mailto:ME@Example.COM")
-        CalDAVService._update_partstat(cal, "me@example.com", "TENTATIVE")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "TENTATIVE")
         att = self._attendee(cal)
         assert att.params["PARTSTAT"] == "TENTATIVE"
 
@@ -1872,7 +1852,7 @@ class TestUpdatePartstat:
             "END:VCALENDAR\r\n"
         )
         cal = ICalendar.from_ical(ics)
-        CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "ACCEPTED")
 
         attendees = cal.walk("VEVENT")[0].get("ATTENDEE")
         by_email = {str(a).lower(): a for a in attendees}
@@ -1880,21 +1860,18 @@ class TestUpdatePartstat:
         assert by_email["mailto:other@example.com"].params["PARTSTAT"] == "NEEDS-ACTION"
 
     def test_returns_true_on_match(self):
-        """The boolean return value lets callers distinguish "RSVP recorded"
-        from "no-op write" — for ``respond_to_event`` the latter would
-        silently ship an RSVP that never reaches the organizer."""
+        """Return True even if the attendee gives the same answer again."""
         cal = self._build()
-        assert CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED") is True
+        events = cal.walk("VEVENT")
+        assert set_answer(events, "me@example.com", "ACCEPTED") is True
+        assert set_answer(events, "me@example.com", "ACCEPTED") is True
 
     def test_returns_false_when_no_attendee_matches(self):
         cal = self._build("ATTENDEE:mailto:other@example.com")
-        assert (
-            CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED") is False
-        )
+        assert set_answer(cal.walk("VEVENT"), "me@example.com", "ACCEPTED") is False
 
     def test_substring_email_does_not_match(self):
-        """An attendee whose address contains the target as a substring must
-        not be updated; only an exact email match is."""
+        """Match the complete attendee address."""
         ics = (
             "BEGIN:VCALENDAR\r\n"
             "VERSION:2.0\r\n"
@@ -1910,7 +1887,7 @@ class TestUpdatePartstat:
             "END:VCALENDAR\r\n"
         )
         cal = ICalendar.from_ical(ics)
-        CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "ACCEPTED")
 
         attendees = cal.walk("VEVENT")[0].get("ATTENDEE")
         by_email = {str(a).lower(): a for a in attendees}

@@ -779,18 +779,13 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         return True
 
     def respond_to_event(self, ics_data, response, attendee_email, calendar_id=None):
-        """Messages records the RSVP in the selected calendar.
+        """Save the RSVP in the selected calendar, even for a decline.
 
-        For a shared mailbox, the user can give an answer for the owner
-        of the calendar. Messages first checks the address of the owner.
-        If the address is not in the list of attendees, Messages checks
-        ``attendee_email``. The list for the series or the selected date
-        must contain one of these addresses.
+        Try the calendar owner's address first, then the mailbox address.
+        Raise CalDAVError before the write if neither address matches.
 
-        Messages updates the calendar copy or makes a new copy. This
-        also applies to a decline. The result is True if the server
-        accepts the write. The server controls the delivery of the
-        iTIP REPLY to the organizer.
+        Return True when the server accepts the write. The server controls
+        delivery of the iTIP REPLY to the organizer.
         """
         cal = ICalendar.from_ical(ics_data)
         reason = check_invitation(cal)
@@ -798,17 +793,11 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             raise CalDAVError(f"{reason} The answer was not saved.")
         calendar = self._pick_calendar(calendar_id)
 
-        candidates = []
-        owner = calendar.get("owner_email")
-        if owner:
-            candidates.append(owner)
-        if attendee_email and attendee_email not in candidates:
-            candidates.append(attendee_email)
-
-        identity = next(
-            (c for c in candidates if self._update_partstat(cal, c, response)), None
-        )
-        if identity is None:
+        events = cal.walk("VEVENT")
+        for identity in (calendar.get("owner_email"), attendee_email):
+            if identity and set_answer(events, identity, response):
+                break
+        else:
             raise CalDAVError(
                 "Mailbox is not an attendee of this event; "
                 "RSVP would not notify the organizer."
@@ -820,7 +809,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         return True
 
     def _write_answer(self, calendar_url, cal, identity, response):
-        """Messages updates the first copy with the requested UID or creates one.
+        """Update the first copy with the requested UID or create one.
 
         The server can choose its own filename for the invitation.
         Each update uses If-Match with the ETag of the copy.
@@ -1112,11 +1101,6 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             organizer = comp.get("ORGANIZER")
             if organizer is not None:
                 organizer.params["SCHEDULE-AGENT"] = "CLIENT"
-
-    @staticmethod
-    def _update_partstat(cal, attendee_email, new_partstat):
-        """The result is True if Messages records the answer in the invitation."""
-        return set_answer(cal.walk("VEVENT"), attendee_email, new_partstat)
 
     def _pick_calendar(self, calendar_id):
         """Resolve ``calendar_id`` to the matching calendar dict.
