@@ -94,6 +94,18 @@ def _is_cancelled(vevent):
     return str(vevent.get("STATUS") or "").upper() == "CANCELLED"
 
 
+def set_schedule_agent_client(cal):
+    """Set SCHEDULE-AGENT=CLIENT on each organizer to suppress replies.
+
+    Use this setting for personal imports and the first of two PUTs.
+    Remove it before the final PUT so the server can send the RSVP.
+    """
+    for event in cal.walk("VEVENT"):
+        organizer = event.get("ORGANIZER")
+        if organizer is not None:
+            organizer.params["SCHEDULE-AGENT"] = "CLIENT"
+
+
 def follows_series(event, identity, previous):
     """Return True if the series answer applies to this date.
 
@@ -379,3 +391,128 @@ def merge_answer(stored, invitation, identity, partstat):
             if prop is not None:
                 prop.params.pop("SCHEDULE-FORCE-SEND", None)
     return None
+
+
+def prepare_reply(merged, old, identity):
+    """Return the copy for the first of two PUTs, or None for one PUT.
+
+    Use one PUT if there are no new dates or higher SEQUENCE values.
+    An update to a single event without EXDATE also takes one PUT.
+    For that update, set SCHEDULE-FORCE-SEND if the answer stays the same.
+
+    Use two PUTs for a series update with exceptions or EXDATE.
+    SabreDAV can omit a forced reply or repeat answers for other dates.
+    It can also send a decline for a new EXDATE.
+
+    Save the schedule first and suppress the reply. For a new master,
+    set the series and all dates that follow it to NEEDS-ACTION.
+    This lets the attendee change the answer on a retry. If only some
+    dates change, keep the old answers for the series and other dates.
+    The second PUT lets SabreDAV send one reply for the changes.
+    """
+    old_by_date = _events_by_date(_components(old, "VEVENT"))
+    events = _events_by_date(_components(merged, "VEVENT"))
+    updates = _updates(events, old_by_date)
+    if not updates:
+        return None
+    date, event = next(iter(updates.items()))
+    if len(events) == 1 and "EXDATE" not in event:
+        if partstat_of(event, identity) == partstat_of(old_by_date[date], identity):
+            event["ORGANIZER"].params["SCHEDULE-FORCE-SEND"] = "REPLY"
+        return None
+
+    master = events.get(None)
+    if master is None:
+        return None
+    before = partstat_of(old_by_date[None], identity)
+    answer = partstat_of(master, identity)
+    held = deepcopy(merged)
+    for event in _components(held, "VEVENT"):
+        date = _date_of(event)
+        previous = old_by_date.get(date)
+        if None not in updates and date not in updates:
+            _keep_answer(event, previous, identity)
+            continue
+        if _is_cancelled(event) or partstat_of(event, identity) != answer:
+            continue
+        # An answer for one date can be the same as the new series answer.
+        if (
+            previous is not None
+            and before != answer
+            and partstat_of(previous, identity) == answer
+        ):
+            continue
+        for attendee in attendees_of(event, identity):
+            attendee.params["PARTSTAT"] = "NEEDS-ACTION"
+    set_schedule_agent_client(held)
+    return held
+
+
+def _participation(event, identity):
+    """Return the attendee's distinct answers and scheduling parameters.
+
+    Use a set because Calendars can combine duplicate attendee entries.
+    """
+    return {
+        (
+            str(a.params.get("PARTSTAT", "NEEDS-ACTION")).upper(),
+            str(a.params.get("RSVP", "FALSE")).upper(),
+            a.params.get("SCHEDULE-AGENT"),
+            a.params.get("SCHEDULE-FORCE-SEND"),
+        )
+        for a in attendees_of(event, identity)
+    }
+
+
+def _can_finish_reply(current, expected, identity):
+    """Check that the event still permits the planned reply."""
+    organizer = current.get("ORGANIZER")
+    if (
+        current.get("UID") != expected.get("UID")
+        or attendee_key(organizer) != attendee_key(expected["ORGANIZER"])
+        or organizer.params.get("SCHEDULE-AGENT") != "CLIENT"
+        or "SCHEDULE-FORCE-SEND" in organizer.params
+        or _participation(current, identity) != _participation(expected, identity)
+    ):
+        return False
+    return (
+        _sequence(current) == _sequence(expected)
+        and _is_cancelled(current) == _is_cancelled(expected)
+        and _range_of(current) == _range_of(expected)
+        and _same_schedule(current, expected)
+    )
+
+
+def finish_reply(current, held, answer, identity):
+    """Apply the final RSVP to the server copy in place and return True.
+
+    Keep unrelated changes, including reminders and locations.
+    Check all dates for duplicates and changes to the event identity,
+    schedule, revision, cancellation status or participation.
+    If a check fails, return False without changing the server copy.
+    """
+    _keep_recurrence_limit(held, current)
+    expected = _events_by_date(_components(held, "VEVENT"))
+    entries = _components(current, "VEVENT")
+    events = _events_by_date(entries)
+    if len(events) != len(entries):
+        return False
+    if events.keys() != expected.keys():
+        return False
+    if not all(
+        _can_finish_reply(event, expected[date], identity)
+        for date, event in events.items()
+    ):
+        return False
+
+    replies = _events_by_date(_components(answer, "VEVENT"))
+    for date, event in events.items():
+        reply = replies[date]
+        if _participation(reply, identity) != _participation(expected[date], identity):
+            _keep_answer(event, reply, identity)
+        agent = reply["ORGANIZER"].params.get("SCHEDULE-AGENT")
+        if agent is None:
+            event["ORGANIZER"].params.pop("SCHEDULE-AGENT")
+        else:
+            event["ORGANIZER"].params["SCHEDULE-AGENT"] = agent
+    return True

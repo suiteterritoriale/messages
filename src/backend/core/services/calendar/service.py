@@ -11,6 +11,7 @@ library's dependency surface.
 import logging
 import re
 import uuid
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -29,8 +30,11 @@ from icalendar.parser import Contentlines
 from core.mda.addresses import ascii_lower
 from core.services.calendar.answer import (
     check_invitation,
+    finish_reply,
     merge_answer,
+    prepare_reply,
     set_answer,
+    set_schedule_agent_client,
 )
 from core.services.calendar.attendees import attendee_key
 from core.services.calendar.ics_rebuild import rebuild_for_storage
@@ -679,11 +683,11 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         return out
 
     def _put_resource(self, resource_url, ics_data, etag=None):
-        """PUT to an existing resource URL, optionally If-Match ``etag``.
+        """This method returns the ETag from the PUT response or an empty string.
 
-        Raises ``CalDAVError(status_code=412)`` when the precondition fails.
-        Also raises CalDAVError for an answer that is not 2xx: redirects are
-        not followed, so a 3xx answer does not prove the write.
+        If the caller supplies an ETag, the request includes If-Match.
+        The method raises CalDAVError for a non-2xx response. This includes
+        redirects and failed preconditions (412).
         """
         data = ics_data.encode("utf-8") if isinstance(ics_data, str) else ics_data
         headers = {"Content-Type": "text/calendar; charset=utf-8"}
@@ -695,6 +699,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                 f"PUT {resource_url} failed: HTTP {resp.status_code}",
                 status_code=resp.status_code,
             )
+        return (resp.headers.get("ETag") or "").strip()
 
     def _get_resource(self, resource_url):
         """Return ``(ics_text, etag)`` for a resource, or ``(None, None)`` if gone.
@@ -762,16 +767,9 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                 "An answer to an invitation cannot be added to a calendar."
             )
         cal = rebuild_for_storage(cal)
-        # Suppress server-side iTIP REQUEST fan-out. sabre/dav's Schedule
-        # plugin (used by suitenumerique/calendars) auto-dispatches one
-        # iTIP REQUEST per ATTENDEE on any PUT where the calendar owner is
-        # the ORGANIZER — turning a single /add/ call into a mass-mailer.
-        # RFC 6638 §7.1 SCHEDULE-AGENT=CLIENT on ORGANIZER tells the server
-        # the client owns scheduling, so the server takes no action.
-        # /add/ is a personal-calendar copy, not an invitation send, so
-        # this is always the right value here. The RSVP path keeps
-        # SCHEDULE-AGENT=SERVER so the REPLY reaches the organizer.
-        self._set_schedule_agent_client(cal)
+        # A personal import must not send invitations to every attendee
+        # when the calendar owner is the organizer.
+        set_schedule_agent_client(cal)
         self._put_event(
             self._pick_calendar_url(calendar_id),
             cal.to_ical().decode("utf-8"),
@@ -814,7 +812,9 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         The server can choose its own filename for the invitation.
         Each update uses If-Match with the ETag of the copy.
 
-        If the merge fails, Messages writes nothing.
+        If the merge fails, Messages writes nothing. If the operation stops
+        between PUTs, the calendar can contain the new schedule without
+        the answer.
         """
         uid = next((str(c.get("UID") or "") for c in cal.walk("VEVENT")), "")
         copies = self._find_by_uid(calendar_url, uid) if uid else ()
@@ -836,12 +836,42 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                     "The calendar gives no version of the event. "
                     "The answer was not saved."
                 )
+            old = deepcopy(copy)
             reason = merge_answer(copy, cal, identity, response)
             if reason:
                 raise CalDAVError(f"{reason} The answer was not saved.")
+            held = prepare_reply(copy, old, identity)
+            if held is not None:
+                copy, version = self._write_held_update(
+                    resource_url, held, version, copy, identity
+                )
             self._put_resource(resource_url, copy.to_ical().decode("utf-8"), version)
             return
         self._create_event(calendar_url, uid, cal.to_ical().decode("utf-8"))
+
+    def _write_held_update(self, resource_url, held, version, answer, identity):
+        """Save the schedule and return the copy and ETag for the final PUT.
+
+        If the first PUT gives no strong ETag, read the event again.
+        Apply the answer to that copy only if all entries still match
+        the schedule and participation state from the first PUT.
+        """
+        body = held.to_ical().decode("utf-8")
+        written = self._put_resource(resource_url, body, version)
+        if written and not written.startswith("W/"):
+            return answer, written
+        data, version = self._get_resource(resource_url)
+        if not data or not version or version.startswith("W/"):
+            raise CalDAVError(
+                "The calendar gives no version of the event. The answer was not saved."
+            )
+        current = ICalendar.from_ical(data)
+
+        if not finish_reply(current, held, answer, identity):
+            raise CalDAVError(
+                "The event changed in the calendar. The answer was not saved."
+            )
+        return current, version
 
     def _create_event(self, calendar_url, uid, ics_data):
         """The request uses If-None-Match: * to protect existing events.
@@ -1076,31 +1106,6 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             if str(comp.get("UID") or "") == uid:
                 return True
         return False
-
-    @staticmethod
-    def _set_schedule_agent_client(cal):
-        """Stamp ``SCHEDULE-AGENT=CLIENT`` on every ORGANIZER (RFC 6638 §7.1).
-
-        Tells the CalDAV server's scheduling extension that the client is
-        handling iTIP delivery itself, so the server MUST NOT auto-dispatch
-        REQUEST/REPLY/CANCEL messages on this PUT. Used by ``add_event``
-        to keep "save a personal copy of this invite" from turning into a
-        mass-mailer via the server's scheduling plugin.
-
-        **Call only from import paths.** The RSVP path
-        (``respond_to_event``) *wants* the server to dispatch the iTIP
-        REPLY back to the organizer, so it must NOT call this helper —
-        flipping SCHEDULE-AGENT to CLIENT there would silently suppress
-        decline/accept notifications while leaving the PUT itself
-        successful (and the user's success toast unchanged). The
-        ``test_rsvp_stores_sanitized_copy`` regression test pins the
-        invariant; do not relax it without replacing the notification
-        channel.
-        """
-        for comp in cal.walk("VEVENT"):
-            organizer = comp.get("ORGANIZER")
-            if organizer is not None:
-                organizer.params["SCHEDULE-AGENT"] = "CLIENT"
 
     def _pick_calendar(self, calendar_id):
         """Resolve ``calendar_id`` to the matching calendar dict.
