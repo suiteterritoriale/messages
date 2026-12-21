@@ -27,7 +27,12 @@ from icalendar import Calendar as ICalendar
 from icalendar.parser import Contentlines
 
 from core.mda.addresses import ascii_lower
-from core.services.calendar.attendees import attendee_key
+from core.services.calendar.answer import (
+    check_invitation,
+    is_cancelled,
+    merge_answer,
+)
+from core.services.calendar.attendees import attendee_key, attendees_of
 from core.services.calendar.ics_rebuild import rebuild_for_storage
 from core.services.calendar.reply import ReplyOutcome, answers_by_key, parse_reply
 from core.services.calendar.reply_order import (
@@ -774,39 +779,23 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         return True
 
     def respond_to_event(self, ics_data, response, attendee_email, calendar_id=None):
-        """Store an RSVP'd copy of the event on the user's calendar.
+        """Messages saves the RSVP on the selected calendar, including a decline.
 
-        Relies on the CalDAV server's scheduling extension (RFC 6638) to
-        dispatch the iTIP REPLY back to the organizer — ORGANIZER keeps
-        its default SCHEDULE-AGENT=SERVER, so the broker emits the REPLY
-        on PUT. This includes ``DECLINED``: until the organizer removes
-        the user from ATTENDEEs, they remain invited, so the canonical
-        place to record the decline is a stored copy with
-        ``PARTSTAT=DECLINED``. The user can re-accept later by changing
-        PARTSTAT on the same event.
+        Messages first tries the address of the calendar owner. This lets
+        a user answer for a shared mailbox. If the owner has no match,
+        Messages tries ``attendee_email``. At least one address must match
+        an attendee on an active event.
 
-        When ``calendar_id`` points to a calendar whose owner principal is
-        itself an ATTENDEE on the event, the PARTSTAT update targets that
-        owner address rather than ``attendee_email``. This is how a user
-        viewing an invite from their *personal* mailbox can RSVP on behalf
-        of a *shared mailbox* by picking the mailbox calendar: the iTIP
-        REPLY is then sent from the right identity (the mailbox, not the
-        personal address). Falls back to ``attendee_email`` when the
-        calendar's owner is not on the invite or the CalDAV server doesn't
-        expose owner info.
-
-        Raises ``CalDAVError`` if neither candidate is on the ATTENDEE
-        list — without that, the iTIP REPLY would never reach the
-        organizer (the broker uses ATTENDEE matching to decide who to
-        notify) and the user would see a "Response saved" toast for a
-        no-op write.
+        Messages updates the existing copy or creates one. Success means
+        that the server accepted the write. The server controls delivery
+        of the iTIP REPLY to the organizer.
         """
         cal = ICalendar.from_ical(ics_data)
+        reason = check_invitation(cal)
+        if reason:
+            raise CalDAVError(f"{reason} The answer was not saved.")
         calendar = self._pick_calendar(calendar_id)
 
-        # Prefer the selected calendar's owner address — that's the identity
-        # this RSVP speaks for. Fall back to the mailbox address passed in
-        # by the viewset for backends that don't expose owner info.
         candidates = []
         owner = calendar.get("owner_email")
         if owner:
@@ -814,12 +803,10 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         if attendee_email and attendee_email not in candidates:
             candidates.append(attendee_email)
 
-        # Update PARTSTAT on the input first, then rebuild — the rebuild
-        # preserves ATTENDEE entries (with our updated PARTSTAT) and
-        # drops everything else.
-        if not any(
-            self._update_partstat(cal, candidate, response) for candidate in candidates
-        ):
+        identity = next(
+            (c for c in candidates if self._update_partstat(cal, c, response)), None
+        )
+        if identity is None:
             raise CalDAVError(
                 "Mailbox is not an attendee of this event; "
                 "RSVP would not notify the organizer."
@@ -827,11 +814,76 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
 
         cal = rebuild_for_storage(cal)
 
-        self._put_event(
-            calendar["id"],
-            cal.to_ical().decode("utf-8"),
-        )
+        self._write_answer(calendar["id"], cal, identity, response)
         return True
+
+    def _write_answer(self, calendar_url, cal, identity, response):
+        """Messages updates the first copy with the requested UID or creates one.
+
+        The server can choose its own filename for the invitation.
+        Each update uses If-Match with the ETag of the copy.
+
+        If the merge fails, Messages writes nothing.
+        """
+        uid = next((str(c.get("UID") or "") for c in cal.walk("VEVENT")), "")
+        copies = self._find_by_uid(calendar_url, uid) if uid else ()
+        for resource_url, etag, stored in copies:
+            # The filename alone cannot identify the event. An unrelated
+            # resource needs no ETag or second read.
+            copy = ICalendar.from_ical(stored) if stored else None
+            if copy is not None and not self._event_has_uid(copy, uid):
+                continue
+            # A second read must supply both the event and its ETag.
+            version = etag
+            if not version:
+                data, version = self._get_resource(resource_url)
+                copy = ICalendar.from_ical(data) if data else None
+                if copy is not None and not self._event_has_uid(copy, uid):
+                    continue
+            if copy is None or not version:
+                raise CalDAVError(
+                    "The calendar gives no version of the event. "
+                    "The answer was not saved."
+                )
+            reason = merge_answer(copy, cal, identity, response)
+            if reason:
+                raise CalDAVError(f"{reason} The answer was not saved.")
+            self._put_resource(resource_url, copy.to_ical().decode("utf-8"), version)
+            return
+        self._create_event(calendar_url, uid, cal.to_ical().decode("utf-8"))
+
+    def _create_event(self, calendar_url, uid, ics_data):
+        """The request uses If-None-Match: * to protect existing events.
+
+        Messages uses a random filename if the UID is unsafe in a URL path.
+        """
+        url = self._event_url(calendar_url, uid) or self._event_url(
+            calendar_url, str(uuid.uuid4())
+        )
+        try:
+            resp = self._request(
+                "PUT",
+                url,
+                data=ics_data.encode("utf-8"),
+                headers={
+                    "Content-Type": "text/calendar; charset=utf-8",
+                    "If-None-Match": "*",
+                },
+            )
+        except CalDAVError as exc:
+            if exc.status_code not in (409, 412):
+                raise
+            raise CalDAVError(
+                "The calendar already has another event with this name or "
+                "UID. The answer was not saved.",
+                status_code=exc.status_code,
+            ) from exc
+        # Messages does not follow redirects. A 3xx response cannot confirm the write.
+        if not 200 <= resp.status_code < 300:
+            raise CalDAVError(
+                f"PUT {url} failed: HTTP {resp.status_code}",
+                status_code=resp.status_code,
+            )
 
     def apply_reply(
         self, ics_data, attendee_email, organizer_email=None, received_at=None
@@ -1061,24 +1113,16 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
 
     @staticmethod
     def _update_partstat(cal, attendee_email, new_partstat):
-        """Update PARTSTAT (and drop RSVP=TRUE) for the given attendee, in-place.
+        """This method sets PARTSTAT and removes RSVP for each matching attendee.
 
-        Returns True if at least one matching ATTENDEE was updated, False
-        otherwise. The boolean lets callers distinguish "RSVP recorded"
-        from "no-op write" — for ``respond_to_event``, a False result
-        means the iTIP REPLY would never reach the organizer.
+        It skips cancelled events. It returns True if it finds a match,
+        even if the attendee already has the requested PARTSTAT.
         """
-        target = attendee_key(attendee_email)
         updated = False
         for comp in cal.walk("VEVENT"):
-            attendees = comp.get("ATTENDEE")
-            if attendees is None:
+            if is_cancelled(comp):
                 continue
-            if not isinstance(attendees, list):
-                attendees = [attendees]
-            for att in attendees:
-                if attendee_key(att) != target:
-                    continue
+            for att in attendees_of(comp, attendee_email):
                 att.params["PARTSTAT"] = new_partstat
                 att.params.pop("RSVP", None)
                 updated = True
