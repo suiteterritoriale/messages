@@ -241,14 +241,14 @@ def _add_exception(stored, events, attendee_email, answer):
 
 
 def _apply_series_answer(events, skipped, attendee_email, answer):
-    """This function records the series answer in the calendar.
+    """Apply the series answer to the master and the applicable dates.
 
-    Some clients, for example Outlook, send only the VEVENT for the series.
-    Messages uses ``follows_series`` to select the dates for that answer.
-    The set ``skipped`` identifies dates with their own answer in the reply.
+    Some clients send only the master. Include active dates with no
+    answer or with the previous series answer. Keep different answers.
+    Skip dates that have their own answer in this reply.
 
-    If a VEVENT changes, the result is ``applied``. If no VEVENT changes,
-    the result gives the cause.
+    Return ReplyOutcome.APPLIED if any entry changes. Otherwise, return
+    the outcome for the master.
     """
     series = events[None]
     before = partstat_of(series, attendee_email)

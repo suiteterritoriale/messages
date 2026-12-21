@@ -1,4 +1,4 @@
-"""Messages records the answer of an attendee in a calendar event."""
+"""Record an attendee's answer in a calendar event."""
 
 from enum import StrEnum
 
@@ -35,7 +35,7 @@ def _components(cal, name):
 
 
 def _master(events):
-    """The master has no RECURRENCE-ID. Some invitations contain only exceptions."""
+    """Return the event without a RECURRENCE-ID, or None for exceptions only."""
     return next((e for e in events if "RECURRENCE-ID" not in e), None)
 
 
@@ -49,12 +49,10 @@ _CALENDARS_LIMITS = {
 }
 
 
-def keep_recurrence_limit(cal, stored):
-    """Calendars can add COUNT to a series without an end date.
+def _keep_recurrence_limit(cal, stored):
+    """Copy the default COUNT from Calendars to a series with no end date.
 
-    Messages uses this COUNT only if the value is the limit for the
-    recurrence frequency. A different value can show that the organizer
-    changed the schedule.
+    A different COUNT can indicate a change to the schedule.
     """
     master = _master(_components(cal, "VEVENT"))
     current = _master(_components(stored, "VEVENT"))
@@ -78,39 +76,39 @@ def _same_schedule(incoming, stored):
     )
 
 
-def is_cancelled(vevent):
-    """The result is True if the event has STATUS=CANCELLED."""
+def _is_cancelled(vevent):
+    """Return True if the event has STATUS=CANCELLED."""
     return str(vevent.get("STATUS") or "").upper() == "CANCELLED"
 
 
 def follows_series(event, identity, previous):
-    """The result is True if the new series answer applies to this date.
+    """Return True if the series answer applies to this date.
 
-    If the organizer changes the time for one date, the calendar has
-    an entry for that date. The entry does not show if the attendee
-    gave an answer for this date only.
-
-    Messages uses the new series answer for active dates with
-    NEEDS-ACTION or with the previous series answer. If a date has
-    a different answer, Messages keeps that answer.
+    A change of time can create an exception. The calendar cannot show
+    if the attendee gave the same answer for that date separately.
+    Treat only a different answer as a decision for that date.
     """
-    return not is_cancelled(event) and partstat_of(event, identity) in (
+    return not _is_cancelled(event) and partstat_of(event, identity) in (
         "NEEDS-ACTION",
         previous,
     )
 
 
 def set_answer(events, identity, partstat):
-    """This function sets PARTSTAT for one event, one series or one date.
+    """Set PARTSTAT in place and remove the attendee's RSVP flag.
 
-    The result is False if the attendee cannot give an answer.
+    Apply a series answer to active dates with no answer or with the
+    previous series answer. Keep different answers for individual dates.
+
+    Return False if the target is missing, cancelled or does not invite
+    the attendee. Return True even if the answer stays the same.
     """
     if not events:
         return False
     master = _master(events)
     target = master if master is not None else events[0]
     previous = partstat_of(target, identity)
-    if previous is None or is_cancelled(target):
+    if previous is None or _is_cancelled(target):
         return False
     for event in events:
         if event is not target and not follows_series(event, identity, previous):
@@ -121,85 +119,64 @@ def set_answer(events, identity, partstat):
     return True
 
 
-def _written(vevent):
-    recurrence_id = vevent["RECURRENCE-ID"]
-    params = recurrence_id.params
-    return recurrence_id.to_ical(), params.get("TZID"), params.get("RANGE")
+def _date_of(event):
+    """Return the original date and TZID, or None for the master.
 
-
-def _date_of(vevent):
-    """The RECURRENCE-ID value and TZID identify an occurrence.
-
-    The master has no RECURRENCE-ID. RANGE specifies which later dates
-    the exception affects. It does not change the original date.
+    Keep the exact RECURRENCE-ID. Different time zone rules can make
+    two dates appear to start at the same instant.
     """
-    return _written(vevent)[:2] if "RECURRENCE-ID" in vevent else None
+    if "RECURRENCE-ID" not in event:
+        return None
+    recurrence_id = event["RECURRENCE-ID"]
+    return recurrence_id.to_ical(), recurrence_id.params.get("TZID")
 
 
-def _find_date(events, date):
-    """One stored exception must match the RECURRENCE-ID, TZID and RANGE.
+def _range_of(event):
+    """Return the RANGE that specifies which later dates the exception affects."""
+    if "RECURRENCE-ID" not in event:
+        return None
+    return event["RECURRENCE-ID"].params.get("RANGE")
 
-    Different time zone rules can make two occurrences appear to start
-    at the same instant. A different RANGE can extend the answer to
-    later occurrences.
-    """
-    written = _written(date)
-    matches = [
-        e
-        for e in events
-        if e.get("RECURRENCE-ID") is not None and _written(e) == written
-    ]
-    if len(matches) > 1:
-        return None, AnswerRefusal.AMBIGUOUS_DATE
-    if not matches:
-        return None, AnswerRefusal.NO_DATE
-    return matches[0], None
+
+def _events_by_date(events):
+    return {_date_of(event): event for event in events}
 
 
 def check_invitation(invitation):
-    """The invitation must identify one active event for the RSVP.
+    """Return an AnswerRefusal if the invitation has no clear target.
 
-    All events must have the same UID, and each date only one event. The
-    answer applies to the master if the invitation has one. Otherwise, the
-    invitation must contain exactly one exception. A cancelled exception
-    does not prevent an answer to an active series.
+    Reject different UIDs and duplicate dates. Treat a missing UID as
+    an empty value. Use the master if present. Otherwise, require one
+    exception. Reject a cancelled target. Return None on success.
     """
     vevents = _components(invitation, "VEVENT")
     if len({str(v.get("UID") or "") for v in vevents}) > 1:
         return AnswerRefusal.SEVERAL_EVENTS
-    dates = [_date_of(v) for v in vevents]
-    if len(set(dates)) != len(dates):
+    by_date = _events_by_date(vevents)
+    if len(by_date) != len(vevents):
         return AnswerRefusal.DUPLICATE_DATE
-    master = _master(vevents)
+    master = by_date.get(None)
     if master is None and len(vevents) != 1:
         return AnswerRefusal.SEVERAL_DATES
-    if is_cancelled(master if master is not None else vevents[0]):
+    if _is_cancelled(master if master is not None else vevents[0]):
         return AnswerRefusal.CANCELLED
     return None
 
 
 def merge_answer(stored, invitation, identity, partstat):
-    """Messages records the answer in ``stored``.
+    """Apply the answer to the stored event or return an AnswerRefusal.
 
-    The function can change ``invitation``. If Messages records the
-    answer, the result is None. If Messages cannot record the answer,
-    the result is an ``AnswerRefusal`` and ``stored`` does not change.
+    Require the same organizer for all entries. For a series answer,
+    compare only the schedules of the two masters. For an answer to
+    one date, check and answer only the matching exception.
 
-    The email contains the UID. All events must have the same organizer.
-    The schedule for the selected event must be the same in the email
-    and in the calendar.
-
-    For a series, ``follows_series`` selects the dates for the new answer.
-    An answer for one date has no effect on other answers.
-
-    Messages removes SCHEDULE-AGENT=CLIENT from each ORGANIZER.
-    Messages removes SCHEDULE-FORCE-SEND from each ORGANIZER and
-    from the ATTENDEE for this address.
+    Clear scheduling parameters that can suppress or force a reply.
+    Return None on success. A refusal leaves the stored copy unchanged.
+    The invitation can change during the schedule check.
     """
     vevents = _components(invitation, "VEVENT")
     events = _components(stored, "VEVENT")
     master = _master(vevents)
-    stored_master = _master(events)
 
     reason = check_invitation(invitation)
     if reason:
@@ -207,30 +184,30 @@ def merge_answer(stored, invitation, identity, partstat):
     organizers = {attendee_key(e.get("ORGANIZER")) for e in vevents + events}
     if len(organizers) != 1 or "" in organizers:
         return AnswerRefusal.OTHER_ORGANIZER
-    stored_dates = [_date_of(e) for e in events]
-    if len(set(stored_dates)) != len(stored_dates):
+    stored_by_date = _events_by_date(events)
+    if len(stored_by_date) != len(events):
         return AnswerRefusal.AMBIGUOUS_DATE
-    if stored_master is not None and is_cancelled(stored_master):
+    target = stored_by_date.get(None)
+    if target is not None and _is_cancelled(target):
         return AnswerRefusal.CANCELLED
 
     incoming = master if master is not None else vevents[0]
-    target = stored_master
     if master is None:
-        target, reason = _find_date(events, incoming)
-        if reason:
-            return reason
-        if is_cancelled(target):
+        target = stored_by_date.get(_date_of(incoming))
+        if target is None or _range_of(target) != _range_of(incoming):
+            return AnswerRefusal.NO_DATE
+        if _is_cancelled(target):
             return AnswerRefusal.CANCELLED
     elif target is None:
         return AnswerRefusal.NO_SERIES
 
-    keep_recurrence_limit(invitation, stored)
+    _keep_recurrence_limit(invitation, stored)
     if not _same_schedule(incoming, target):
         return AnswerRefusal.SCHEDULE_CONFLICT
     if master is None:
         events = [target]
     else:
-        cancelled = {_date_of(e) for e in vevents if is_cancelled(e)}
+        cancelled = {_date_of(e) for e in vevents if _is_cancelled(e)}
         events = [e for e in events if _date_of(e) not in cancelled]
     if not set_answer(events, identity, partstat):
         return AnswerRefusal.NOT_INVITED
