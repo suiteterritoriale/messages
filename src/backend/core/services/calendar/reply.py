@@ -7,6 +7,7 @@ from enum import StrEnum
 
 from icalendar.error import BrokenCalendarProperty
 
+from core.services.calendar.answer import follows_series
 from core.services.calendar.attendees import attendee_key, attendees_of, partstat_of
 from core.services.calendar.recurrence import (
     has_rdate_period,
@@ -244,10 +245,8 @@ def _apply_series_answer(events, skipped, attendee_email, answer):
 
     The answer also goes to each exception that is not in ``skipped``, the
     occurrences that the reply names. Some clients, such as Outlook, send
-    only the series VEVENT to answer for all the occurrences. An exception
-    takes the answer when the attendee has no answer there, or has the
-    answer that the series had. A different answer for one occurrence
-    stays.
+    only the series VEVENT to answer for all the occurrences. Skip
+    cancelled dates and keep separate answers for individual dates.
 
     Returns ``applied`` when a VEVENT changes, else the reason why the
     series does not change.
@@ -260,8 +259,7 @@ def _apply_series_answer(events, skipped, attendee_email, answer):
     for key, exception in events.items():
         if key in skipped:
             continue
-        current = partstat_of(exception, attendee_email)
-        if current not in ("NEEDS-ACTION", before):
+        if not follows_series(exception, attendee_email, before):
             continue
         changed = set_partstat(exception, attendee_email, answer.partstat)
         if changed == ReplyOutcome.APPLIED:

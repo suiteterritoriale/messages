@@ -1010,14 +1010,16 @@ class TestCalendarRsvpIntoCopy:
                 ics_data=ics, response="ACCEPTED", attendee_email=str(mailbox)
             )
 
-    def _copy(self, calendar_url):
+    def _copy(self, calendar_url, *, delivered=True):
         """Check for a duplicate and return the stored events by RECURRENCE-ID."""
-        assert self._get(calendar_url, _RSVP_UID).status_code == 404
-        delivered = self._get(calendar_url, "sabredav-delivered")
-        assert delivered.status_code == 200, delivered.text
+        if delivered:
+            assert self._get(calendar_url, _RSVP_UID).status_code == 404
+        name = "sabredav-delivered" if delivered else _RSVP_UID
+        saved = self._get(calendar_url, name)
+        assert saved.status_code == 200, saved.text
         return {
             (e["RECURRENCE-ID"].to_ical() if "RECURRENCE-ID" in e else None): e
-            for e in ICalendar.from_ical(delivered.text).walk("VEVENT")
+            for e in ICalendar.from_ical(saved.text).walk("VEVENT")
         }
 
     def test_answer_goes_into_the_copy(self, mailbox, answer, radicale_with_calendar):
@@ -1059,32 +1061,36 @@ class TestCalendarRsvpIntoCopy:
         moved_date = copy[b"20260603T100000Z"]
         assert moved_date["ATTENDEE"].params["PARTSTAT"] == "DECLINED"
 
-    def test_series_answer_changes_the_master_and_clears_client_scheduling(
-        self, mailbox, answer, radicale_with_calendar
+    @pytest.mark.parametrize("delivered", [False, True])
+    def test_moved_date_follows_the_series_unless_answered_separately(
+        self, mailbox, answer, radicale_with_calendar, delivered
     ):
-        """The RSVP changes only the master's answer.
-
-        It clears client scheduling across the series. Radicale stores
-        the parameters but sends no iTIP replies.
-        """
+        """Delivery before the first RSVP must not change any answer."""
         calendar_url, put_event = radicale_with_calendar
         series = _vevent(mailbox, "20260601T100000Z", _SERIES)
         moved = _vevent(mailbox, "20260603T150000Z", _JUNE_3)
-        added = (
-            _rsvp_ics(series, moved)
-            .replace("ORGANIZER:", "ORGANIZER;SCHEDULE-AGENT=CLIENT:")
-            .replace("=CLIENT:", "=client:", 1)
+        fourth = _vevent(mailbox, "20260604T150000Z", _JUNE_4).replace(
+            "PARTSTAT=NEEDS-ACTION;RSVP=TRUE", "PARTSTAT=TENTATIVE"
         )
-        put_event("sabredav-delivered", added)
+        email = _rsvp_ics(series, moved, fourth)
+        if delivered:
+            added = email.replace("ORGANIZER:", "ORGANIZER;SCHEDULE-AGENT=CLIENT:")
+            put_event("sabredav-delivered", added.replace("=CLIENT:", "=client:", 1))
 
-        answer(_rsvp_ics(series, moved))
-
-        copy = self._copy(calendar_url)
-        assert set(copy) == {None, b"20260603T100000Z"}
-        assert copy[None]["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
-        moved_date = copy[b"20260603T100000Z"]
-        assert moved_date["ATTENDEE"].params["PARTSTAT"] == "NEEDS-ACTION"
-        assert all("SCHEDULE-AGENT" not in e["ORGANIZER"].params for e in copy.values())
+        for response in ("ACCEPTED", "DECLINED", "TENTATIVE"):
+            answer(email, response)
+            copy = self._copy(calendar_url, delivered=delivered)
+            assert {
+                date: e["ATTENDEE"].params["PARTSTAT"] for date, e in copy.items()
+            } == {
+                None: response,
+                b"20260603T100000Z": response,
+                b"20260604T100000Z": "TENTATIVE",
+            }
+            assert all("RSVP" not in e["ATTENDEE"].params for e in copy.values())
+            assert all(
+                "SCHEDULE-AGENT" not in e["ORGANIZER"].params for e in copy.values()
+            )
 
     @pytest.mark.parametrize("sequence", ["SEQUENCE:0", "SEQUENCE:1"])
     def test_copy_from_another_organizer_is_refused(
@@ -1103,14 +1109,22 @@ class TestCalendarRsvpIntoCopy:
 
         assert self._get(calendar_url, "sabredav-delivered").text == before
 
-    @pytest.mark.parametrize("update", [False, True])
+    @pytest.mark.parametrize(
+        ("stored_cancelled", "update", "prior"),
+        [
+            (True, False, "NEEDS-ACTION"),
+            (False, False, "NEEDS-ACTION"),
+            (True, True, "NEEDS-ACTION"),
+            (True, True, "DECLINED"),
+        ],
+    )
     def test_series_with_a_cancelled_date_is_answered(
-        self, mailbox, answer, radicale_with_calendar, update
+        self, mailbox, answer, radicale_with_calendar, stored_cancelled, update, prior
     ):
-        """The master gets the answer. The cancelled date stays unanswered."""
+        """A series answer leaves the cancelled date's participation unchanged."""
         calendar_url, put_event = radicale_with_calendar
 
-        def series_and_cancelled(sequence):
+        def series_and_cancelled(sequence, partstat="NEEDS-ACTION"):
             series = _vevent(mailbox, "20260601T100000Z", _SERIES, sequence)
             cancelled = _vevent(
                 mailbox,
@@ -1119,9 +1133,12 @@ class TestCalendarRsvpIntoCopy:
                 "STATUS:CANCELLED",
                 sequence,
             )
-            return _rsvp_ics(series, cancelled)
+            return _rsvp_ics(series, cancelled.replace("NEEDS-ACTION", partstat))
 
-        put_event("sabredav-delivered", series_and_cancelled("SEQUENCE:0"))
+        stored = series_and_cancelled("SEQUENCE:0", prior)
+        if not stored_cancelled:
+            stored = stored.replace("STATUS:CANCELLED\r\n", "")
+        put_event("sabredav-delivered", stored)
         email = series_and_cancelled("SEQUENCE:1" if update else "SEQUENCE:0")
 
         answer(email)
@@ -1129,8 +1146,9 @@ class TestCalendarRsvpIntoCopy:
         copy = self._copy(calendar_url)
         assert copy[None]["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
         cancelled_date = copy[b"20260603T100000Z"]
-        assert cancelled_date["STATUS"] == "CANCELLED"
-        assert cancelled_date["ATTENDEE"].params["PARTSTAT"] == "NEEDS-ACTION"
+        if stored_cancelled:
+            assert cancelled_date["STATUS"] == "CANCELLED"
+        assert cancelled_date["ATTENDEE"].params["PARTSTAT"] == prior
 
 
 class TestCalendarRsvpRules:
@@ -1188,6 +1206,19 @@ class TestCalendarRsvpRules:
             cancelled, cancelled + "STATUS:CANCELLED\r\n"
         )
         self._assert_refused(stored, _rsvp_ics(cancelled), AnswerRefusal.CANCELLED)
+
+    def test_series_answer_uses_the_previous_answers_in_the_calendar(self):
+        """The email can omit moved dates. A missing PARTSTAT means NEEDS-ACTION."""
+        third = self.third.replace(";PARTSTAT=NEEDS-ACTION", "")
+        fourth = self.fourth.replace("NEEDS-ACTION;RSVP=TRUE", "DECLINED")
+        stored = ICalendar.from_ical(_rsvp_ics(third, fourth, self.series))
+
+        assert self._merge(stored, _rsvp_ics(self.series)) is None
+        assert [e["ATTENDEE"].params["PARTSTAT"] for e in stored.walk("VEVENT")] == [
+            "ACCEPTED",
+            "DECLINED",
+            "ACCEPTED",
+        ]
 
     def test_old_invitation_does_not_add_back_a_removed_attendee(self):
         current = _vevent("other@example.com", "20260601T100000Z", "SEQUENCE:1")
