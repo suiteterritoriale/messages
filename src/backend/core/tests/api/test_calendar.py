@@ -1036,6 +1036,143 @@ class TestCalendarRsvpIntoCopy:
 
         assert self._get(calendar_url, _RSVP_UID).text == before
 
+    @pytest.mark.parametrize(
+        ("extra", "start"),
+        [
+            ((), "20260603T150000"),
+            (("RECURRENCE-ID;TZID=Test/Zone:20260603T100000",), "20260603T170000"),
+        ],
+        ids=["single-event", "standalone-occurrence"],
+    )
+    def test_update_keeps_local_alarm_and_uses_new_time_zone(
+        self, mailbox, answer, radicale_with_calendar, extra, start
+    ):
+        calendar_url, put_event = radicale_with_calendar
+        old = _vevent(mailbox, "20260603T150000", *extra, "SEQUENCE:0", zone=True)
+        put_event("sabredav-delivered", _rsvp_ics(old + self.ALARM, offset="+0100"))
+        moved = _vevent(mailbox, start, *extra, "SEQUENCE:1", zone=True)
+        email_alarm = self.ALARM.replace("-PT15M", "-PT1M")
+
+        answer(_rsvp_ics(moved + email_alarm, offset="+0200"))
+
+        stored = self._get(calendar_url, "sabredav-delivered").text
+        assert "TZOFFSETTO:+0200" in stored
+        assert "TZOFFSETTO:+0100" not in stored
+        (event,) = self._copy(calendar_url).values()
+        assert ("RECURRENCE-ID" in event) == bool(extra)
+        assert event["DTSTART"].to_ical() == start.encode()
+        assert event["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        assert [a["TRIGGER"].to_ical() for a in event.walk("VALARM")] == [b"-PT15M"]
+
+    def test_series_update_applies_and_keeps_the_alarms(
+        self, mailbox, answer, radicale_with_calendar
+    ):
+        """Local alarms stay in place when the series and June 3 move.
+
+        The unchanged June 4 occurrence keeps its previous decline.
+        """
+        calendar_url, put_event = radicale_with_calendar
+        old_series = _vevent(mailbox, "20260601T100000Z", _SERIES, "SEQUENCE:0")
+        old_moved = _vevent(mailbox, "20260603T150000Z", _JUNE_3, "SEQUENCE:0")
+        fourth = _vevent(mailbox, "20260604T150000Z", _JUNE_4, "SEQUENCE:0")
+        declined = fourth.replace(
+            "PARTSTAT=NEEDS-ACTION;RSVP=TRUE", "PARTSTAT=DECLINED"
+        )
+        put_event(
+            "sabredav-delivered",
+            _rsvp_ics(old_series + self.ALARM, old_moved + self.ALARM, declined),
+        )
+        series = _vevent(mailbox, "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        moved = _vevent(mailbox, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+
+        answer(_rsvp_ics(series, moved, fourth))
+
+        copy = self._copy(calendar_url)
+        assert copy[None]["DTSTART"].to_ical() == b"20260601T140000Z"
+        assert copy[None]["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        moved_date = copy[b"20260603T100000Z"]
+        assert moved_date["DTSTART"].to_ical() == b"20260603T160000Z"
+        assert moved_date["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        fourth_date = copy[b"20260604T100000Z"]
+        assert fourth_date["ATTENDEE"].params["PARTSTAT"] == "DECLINED"
+        assert "RSVP" not in fourth_date["ATTENDEE"].params
+        for event in (copy[None], moved_date):
+            assert [a["TRIGGER"].to_ical() for a in event.walk("VALARM")] == [b"-PT15M"]
+
+    @pytest.mark.parametrize(
+        ("prior", "expected"),
+        [(None, "ACCEPTED"), ("NEEDS-ACTION", "ACCEPTED"), ("DECLINED", "DECLINED")],
+    )
+    def test_move_one_date_without_a_new_series_version(
+        self, mailbox, answer, radicale_with_calendar, prior, expected
+    ):
+        """Only June 3 has a new SEQUENCE. The email does not include June 4."""
+        calendar_url, put_event = radicale_with_calendar
+        series = _vevent(mailbox, "20260601T100000Z", _SERIES, "SEQUENCE:0")
+        fourth = _vevent(mailbox, "20260604T150000Z", _JUNE_4).replace(
+            "NEEDS-ACTION;RSVP=TRUE", "DECLINED"
+        )
+        events = [series + self.ALARM, fourth]
+        if prior:
+            third = _vevent(mailbox, "20260603T150000Z", _JUNE_3, "SEQUENCE:0")
+            events.append(
+                third.replace("NEEDS-ACTION;RSVP=TRUE", prior)
+                + self.ALARM.replace("-PT15M", "-PT5M")
+            )
+        put_event("sabredav-delivered", _rsvp_ics(*events))
+        moved = _vevent(mailbox, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+
+        answer(_rsvp_ics(series, moved))
+
+        copy = self._copy(calendar_url)
+        assert copy[None]["SEQUENCE"] == 0
+        assert copy[None]["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        moved_date = copy[b"20260603T100000Z"]
+        assert moved_date["DTSTART"].to_ical() == b"20260603T160000Z"
+        assert moved_date["SEQUENCE"] == 1
+        assert moved_date["ATTENDEE"].params["PARTSTAT"] == expected
+        (alarm,) = moved_date.walk("VALARM")
+        assert alarm["TRIGGER"].to_ical() == (b"-PT5M" if prior else b"-PT15M")
+        assert copy[b"20260604T100000Z"]["ATTENDEE"].params["PARTSTAT"] == "DECLINED"
+
+    def test_series_update_gives_the_series_alarm_to_a_new_date(
+        self, mailbox, answer, radicale_with_calendar
+    ):
+        """Only the newly moved date gets the master's alarm.
+
+        June 2 already has an exception without an alarm. June 3 moves
+        for the first time. The organizer cancels June 4.
+        """
+        calendar_url, put_event = radicale_with_calendar
+        second = _vevent(
+            mailbox, "20260602T150000Z", "RECURRENCE-ID:20260602T100000Z", "SEQUENCE:0"
+        )
+        old_series = _vevent(mailbox, "20260601T100000Z", _SERIES, "SEQUENCE:0")
+        put_event("sabredav-delivered", _rsvp_ics(old_series + self.ALARM, second))
+        series = _vevent(mailbox, "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        third = _vevent(mailbox, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+        fourth = _vevent(
+            mailbox,
+            "20260604T100000Z",
+            _JUNE_4,
+            "STATUS:CANCELLED",
+            "SEQUENCE:1",
+        )
+
+        answer(_rsvp_ics(series, second, third, fourth))
+
+        copy = self._copy(calendar_url)
+        alarms = {
+            date: [a["TRIGGER"].to_ical() for a in event.walk("VALARM")]
+            for date, event in copy.items()
+        }
+        assert alarms == {
+            None: [b"-PT15M"],
+            b"20260602T100000Z": [],
+            b"20260603T100000Z": [b"-PT15M"],
+            b"20260604T100000Z": [],
+        }
+
     def test_answer_to_a_moved_date(self, mailbox, answer, radicale_with_calendar):
         calendar_url, put_event = radicale_with_calendar
         series = _vevent(mailbox, "20260601T100000Z", _SERIES)
@@ -1253,7 +1390,7 @@ class TestCalendarRsvpRules:
         self._assert_refused(
             _rsvp_ics(self.series, self.third),
             _rsvp_ics(moved_again),
-            AnswerRefusal.SCHEDULE_CONFLICT,
+            AnswerRefusal.DATE_CONFLICT,
         )
 
     def test_date_with_another_timezone_is_refused(self):
@@ -1276,6 +1413,48 @@ class TestCalendarRsvpRules:
             AnswerRefusal.NO_DATE,
         )
 
+    @pytest.mark.parametrize("stored_sequence", [1, 2])
+    def test_move_requires_a_higher_sequence_for_that_date(self, stored_sequence):
+        stored = self.third + f"SEQUENCE:{stored_sequence}\r\n"
+        moved = _vevent(_GUEST, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+        self._assert_refused(
+            _rsvp_ics(self.series, stored),
+            _rsvp_ics(self.series, moved),
+            AnswerRefusal.DATE_CONFLICT,
+        )
+
+    def test_move_cannot_restore_an_excluded_date(self):
+        series = self.series + "EXDATE:20260603T100000Z\r\n"
+        self._assert_refused(
+            _rsvp_ics(series),
+            _rsvp_ics(series, self.third),
+            AnswerRefusal.DATE_CONFLICT,
+        )
+
+    @pytest.mark.parametrize(
+        ("recurrence_id", "email_has_the_date", "stored_sequence"),
+        [
+            (_JUNE_3, True, 1),
+            (_JUNE_3, True, 2),
+            ("RECURRENCE-ID;RANGE=THISANDFUTURE:20260603T100000Z", True, 2),
+            (_JUNE_3, False, 2),
+        ],
+    )
+    def test_series_update_with_another_version_of_a_date_is_refused(
+        self, recurrence_id, email_has_the_date, stored_sequence
+    ):
+        """The email omits June 3 or moves it without a higher SEQUENCE."""
+        stored = _vevent(
+            _GUEST, "20260603T170000Z", recurrence_id, f"SEQUENCE:{stored_sequence}"
+        )
+        series = _vevent(_GUEST, "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        moved = _vevent(_GUEST, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+        email = _rsvp_ics(series, moved) if email_has_the_date else _rsvp_ics(series)
+
+        self._assert_refused(
+            _rsvp_ics(self.series, stored), email, AnswerRefusal.DATE_CONFLICT
+        )
+
     @pytest.mark.parametrize(
         ("sequence", "second_range"),
         [(0, ""), (0, ";RANGE=THISANDFUTURE"), (1, "")],
@@ -1289,6 +1468,33 @@ class TestCalendarRsvpRules:
             _rsvp_ics(email),
             AnswerRefusal.AMBIGUOUS_DATE,
         )
+
+    @pytest.mark.parametrize(
+        ("stored_range", "email_range", "refused"),
+        [
+            ("", ";RANGE=THISANDFUTURE", True),
+            (";RANGE=THISANDFUTURE", "", True),
+            (";RANGE=THISANDFUTURE", ";RANGE=THISANDFUTURE", False),
+        ],
+    )
+    def test_update_with_another_range_at_the_same_sequence(
+        self, stored_range, email_range, refused
+    ):
+        """A change to RANGE can move later dates. It requires a higher SEQUENCE."""
+
+        def third(value):
+            return self.third.replace("RECURRENCE-ID:", f"RECURRENCE-ID{value}:")
+
+        stored = _rsvp_ics(self.series, third(stored_range))
+        series = _vevent(_GUEST, "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        email = _rsvp_ics(series, third(email_range))
+        if refused:
+            self._assert_refused(stored, email, AnswerRefusal.DATE_CONFLICT)
+            return
+
+        copy = ICalendar.from_ical(stored)
+        assert self._merge(copy, email) is None
+        assert copy.walk("VEVENT")[0]["DTSTART"].to_ical() == b"20260601T140000Z"
 
     def test_answer_removes_the_forced_reply_of_the_copy(self):
         forced = self.third.replace(
@@ -1323,15 +1529,10 @@ class TestCalendarRsvpWrites:
 
     @pytest.mark.parametrize(
         ("extra", "sequence"),
-        [((), 0), ((_SERIES,), 1), ((_JUNE_3,), 1), ((), 2)],
-        ids=[
-            "older-event",
-            "same-series-version",
-            "same-occurrence-version",
-            "newer-event",
-        ],
+        [((), 0), ((_SERIES,), 1), ((_JUNE_3,), 1)],
+        ids=["older-event", "same-series-version", "same-occurrence-version"],
     )
-    def test_time_change_is_refused(self, extra, sequence):
+    def test_time_change_requires_a_newer_invitation(self, extra, sequence):
         """An earlier RSVP can increase the stored SEQUENCE."""
         stored = _vevent(_GUEST, "20260603T100000Z", "SEQUENCE:1", *extra)
         email = _vevent(_GUEST, "20260603T160000Z", f"SEQUENCE:{sequence}", *extra)
@@ -1339,6 +1540,16 @@ class TestCalendarRsvpWrites:
 
         with pytest.raises(CalDAVError, match="different time"):
             service.respond_to_event(_rsvp_ics(email), "ACCEPTED", _GUEST)
+        assert not writes
+
+    def test_update_without_the_attendee_in_the_series_is_refused(self):
+        """The organizer invites the attendee for June 3 only."""
+        old = _vevent("other@example.com", "20260601T100000Z", _SERIES)
+        update = _vevent("other@example.com", "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        third = _vevent(_GUEST, "20260603T150000Z", _JUNE_3)
+        service, writes = self._recording_service(_rsvp_ics(old, third))
+        with pytest.raises(CalDAVError, match="not an attendee"):
+            service.respond_to_event(_rsvp_ics(update, third), "ACCEPTED", _GUEST)
         assert not writes
 
     def test_answer_without_update_writes_once(self):

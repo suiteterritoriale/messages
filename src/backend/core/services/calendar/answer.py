@@ -1,8 +1,10 @@
 """Record an attendee's answer in a calendar event."""
 
+from copy import deepcopy
 from enum import StrEnum
 
 from core.services.calendar.attendees import attendee_key, attendees_of, partstat_of
+from core.services.calendar.recurrence import find_occurrence, recurrence_key
 
 
 class AnswerRefusal(StrEnum):
@@ -25,8 +27,12 @@ class AnswerRefusal(StrEnum):
     )
     AMBIGUOUS_DATE = "The calendar contains duplicate occurrences."
     SCHEDULE_CONFLICT = (
-        "The event in the calendar has a different time or recurrence. "
-        "Answer it in the calendar."
+        "The invitation and the calendar show different times or recurrence rules. "
+        "Check the schedule with the organizer before you answer."
+    )
+    DATE_CONFLICT = (
+        "Messages cannot confirm the schedule for one date. "
+        "Check the time and answer in the calendar."
     )
 
 
@@ -74,6 +80,13 @@ def _same_schedule(incoming, stored):
         and set(incoming.exdates) == set(stored.exdates)
         and set(incoming.rdates) == set(stored.rdates)
     )
+
+
+def _sequence(vevent):
+    try:
+        return int(vevent.get("SEQUENCE", 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _is_cancelled(vevent):
@@ -142,6 +155,128 @@ def _events_by_date(events):
     return {_date_of(event): event for event in events}
 
 
+def _updates(events, previous):
+    """Return new events and events with a higher SEQUENCE.
+
+    An exception can change without a change to the master.
+    """
+    return {
+        date: event
+        for date, event in events.items()
+        if date not in previous or _sequence(event) > _sequence(previous[date])
+    }
+
+
+def _keep_answer(target, source, identity):
+    """Copy the attendee's PARTSTAT and RSVP from source to target.
+
+    Use the first matching entry in each event. Remove a parameter
+    from the target if the source omits it.
+    """
+    sources = attendees_of(source, identity)
+    targets = attendees_of(target, identity)
+    if not sources or not targets:
+        return
+    for name in ("PARTSTAT", "RSVP"):
+        if name in sources[0].params:
+            targets[0].params[name] = sources[0].params[name]
+        else:
+            targets[0].params.pop(name, None)
+
+
+def _preserve_local_state(event, previous, master, identity):
+    """Keep local alarms and the attendee's previous answer.
+
+    Use the series alarms for a new active date. Keep the answer
+    when the time changes. Do not copy the answer if the organizer
+    cancels or restores the date.
+    """
+    if previous is not None:
+        alarms = _components(previous, "VALARM")
+    elif master is not None and not _is_cancelled(event):
+        alarms = _components(master, "VALARM")
+    else:
+        alarms = []
+    event.subcomponents = [c for c in event.subcomponents if c.name != "VALARM"] + [
+        deepcopy(alarm) for alarm in alarms
+    ]
+    if previous is not None and _is_cancelled(previous) == _is_cancelled(event):
+        _keep_answer(event, previous, identity)
+
+
+def _can_update_dates(stored_by_date, updates):
+    """Check that each update affects one date and creates no duplicate."""
+    # A date in UTC can also have an entry in local time.
+    dates = [
+        recurrence_key(event["RECURRENCE-ID"].dt)
+        for date, event in (stored_by_date | updates).items()
+        if date is not None
+    ]
+    if len(set(dates)) != len(dates):
+        return False
+    for date, event in updates.items():
+        previous = stored_by_date.get(date)
+        recurrence_id = event["RECURRENCE-ID"]
+        if "RANGE" in recurrence_id.params:
+            return False
+        if previous is None:
+            if find_occurrence(stored_by_date[None], recurrence_id.dt) is None:
+                return False
+        elif "RANGE" in previous["RECURRENCE-ID"].params:
+            return False
+    return True
+
+
+def _apply_update(stored, invitation, stored_by_date, identity, *, replace_all):
+    """Select the schedule for each date before applying the answer.
+
+    A new master can change time zones or the recurrence rule. Require
+    each stored exception at the same or a higher SEQUENCE in that case.
+
+    If the master stays in place, keep dates that the invitation omits.
+    If the invitation has an older exception, keep the stored version
+    only if the schedule and RANGE agree. A change to RANGE can affect
+    later dates.
+    """
+    stored_master = stored_by_date.get(None)
+    incoming_by_date = _events_by_date(_components(invitation, "VEVENT"))
+    if replace_all and stored_by_date.keys() - incoming_by_date.keys():
+        return AnswerRefusal.DATE_CONFLICT
+
+    updates = _updates(incoming_by_date, stored_by_date)
+    for date in incoming_by_date.keys() - updates.keys():
+        vevent = incoming_by_date[date]
+        old = stored_by_date[date]
+        if (
+            (replace_all and _sequence(vevent) < _sequence(old))
+            or not _same_schedule(vevent, old)
+            or _range_of(vevent) != _range_of(old)
+        ):
+            return AnswerRefusal.DATE_CONFLICT
+
+    if replace_all:
+        updates = incoming_by_date
+    elif not updates:
+        return None
+    elif (
+        _sequence(incoming_by_date[None]) < _sequence(stored_master)
+        or {z.to_ical() for z in _components(stored, "VTIMEZONE")}
+        != {z.to_ical() for z in _components(invitation, "VTIMEZONE")}
+        or not _can_update_dates(stored_by_date, updates)
+    ):
+        return AnswerRefusal.DATE_CONFLICT
+
+    for date, event in updates.items():
+        _preserve_local_state(event, stored_by_date.get(date), stored_master, identity)
+    selected = updates if replace_all else stored_by_date | updates
+    stored.subcomponents = (
+        _components(invitation if replace_all else stored, "VTIMEZONE")
+        + [c for c in stored.subcomponents if c.name not in ("VTIMEZONE", "VEVENT")]
+        + list(selected.values())
+    )
+    return None
+
+
 def check_invitation(invitation):
     """Return an AnswerRefusal if the invitation has no clear target.
 
@@ -164,15 +299,19 @@ def check_invitation(invitation):
 
 
 def merge_answer(stored, invitation, identity, partstat):
-    """Apply the answer to the stored event or return an AnswerRefusal.
+    """Apply the invitation and answer to the stored calendar copy.
 
-    Require the same organizer for all entries. For a series answer,
-    compare only the schedules of the two masters. For an answer to
-    one date, check and answer only the matching exception.
+    Use an invitation that already contains the attendee's answer.
+    Require the same organizer for all entries. A newer master replaces
+    the series and its time zones. Exceptions can change independently.
+    If the invitation contains only one exception, update its schedule
+    only if the calendar copy contains only that exception.
 
-    Clear scheduling parameters that can suppress or force a reply.
-    Return None on success. A refusal leaves the stored copy unchanged.
-    The invitation can change during the schedule check.
+    Use the previous answers in the calendar to select the dates for
+    the series answer. Clear settings that can suppress or force a reply.
+
+    Return None on success. On refusal, return an AnswerRefusal and
+    leave the stored copy unchanged. The invitation can change.
     """
     vevents = _components(invitation, "VEVENT")
     events = _components(stored, "VEVENT")
@@ -201,12 +340,29 @@ def merge_answer(stored, invitation, identity, partstat):
     elif target is None:
         return AnswerRefusal.NO_SERIES
 
-    _keep_recurrence_limit(invitation, stored)
-    if not _same_schedule(incoming, target):
-        return AnswerRefusal.SCHEDULE_CONFLICT
-    if master is None:
+    newer = _sequence(incoming) > _sequence(target)
+    if newer and master is None and len(events) != 1:
+        return AnswerRefusal.DATE_CONFLICT
+    if not newer:
+        # Calendars increases SEQUENCE for an RSVP. The next update from
+        # the organizer can have the same SEQUENCE. Messages cannot tell
+        # which version is newer. If the schedules agree, Messages
+        # keeps the location and other details from the calendar.
+        _keep_recurrence_limit(invitation, stored)
+        if not _same_schedule(incoming, target):
+            return AnswerRefusal.SCHEDULE_CONFLICT
+    if newer or len(vevents) > 1:
+        if not attendees_of(incoming if newer else target, identity):
+            return AnswerRefusal.NOT_INVITED
+        reason = _apply_update(
+            stored, invitation, stored_by_date, identity, replace_all=newer
+        )
+        if reason:
+            return reason
+        events = _components(stored, "VEVENT")
+    elif master is None:
         events = [target]
-    else:
+    if master is not None:
         cancelled = {_date_of(e) for e in vevents if _is_cancelled(e)}
         events = [e for e in events if _date_of(e) not in cancelled]
     if not set_answer(events, identity, partstat):
