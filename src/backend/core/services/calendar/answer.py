@@ -35,6 +35,7 @@ def _components(cal, name):
 
 
 def _master(events):
+    """The master has no RECURRENCE-ID. Some invitations contain only exceptions."""
     return next((e for e in events if "RECURRENCE-ID" not in e), None)
 
 
