@@ -71,10 +71,7 @@ def _occurrences(master):
 
 
 def _find_occurrence(master, recurrence_id):
-    """Return the start of the occurrence of the series at ``recurrence_id``.
-
-    Returns None when the series has no occurrence at that time.
-    """
+    """Return the original start if the search finds the date within the limit."""
     target = recurrence_key(recurrence_id)
     for occurrence in itertools.islice(_occurrences(master), _MAX_OCCURRENCES):
         key = recurrence_key(occurrence)
@@ -115,6 +112,21 @@ def _end(start, master_start, master_end):
     return start + (master_end - master_start)
 
 
+def find_occurrence(master, recurrence_id):
+    """Return the original start of an occurrence in the series.
+
+    Return None for a single event or if the search finds no match.
+    Also return None if expansion fails or the search reaches its limit.
+    """
+    if master.get("RRULE") is None and master.get("RDATE") is None:
+        return None
+    try:
+        return _find_occurrence(master, recurrence_id)
+    except (ValueError, TypeError):
+        # dateutil refuses a rule that mixes values with and without timezone.
+        return None
+
+
 def occurrence_override(master, recurrence_id):
     """Return a new exception VEVENT for one occurrence of a series.
 
@@ -123,13 +135,7 @@ def occurrence_override(master, recurrence_id):
     rule. Returns None when the event does not repeat, when it has no
     occurrence at that time, or when its rule cannot be expanded.
     """
-    if master.get("RRULE") is None and master.get("RDATE") is None:
-        return None
-    try:
-        start = _find_occurrence(master, recurrence_id)
-    except (ValueError, TypeError):
-        # dateutil refuses a rule that mixes values with and without timezone.
-        return None
+    start = find_occurrence(master, recurrence_id)
     if start is None:
         return None
 
