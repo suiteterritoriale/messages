@@ -1065,7 +1065,7 @@ class TestCalendarRsvpIntoCopy:
     def test_moved_date_follows_the_series_unless_answered_separately(
         self, mailbox, answer, radicale_with_calendar, delivered
     ):
-        """Delivery before the first RSVP must not change any answer."""
+        """The RSVP must give the same result before and after delivery."""
         calendar_url, put_event = radicale_with_calendar
         series = _vevent(mailbox, "20260601T100000Z", _SERIES)
         moved = _vevent(mailbox, "20260603T150000Z", _JUNE_3)
@@ -1121,7 +1121,7 @@ class TestCalendarRsvpIntoCopy:
     def test_series_with_a_cancelled_date_is_answered(
         self, mailbox, answer, radicale_with_calendar, stored_cancelled, update, prior
     ):
-        """A series answer leaves the cancelled date's participation unchanged."""
+        """The series answer must not change PARTSTAT for a cancelled date."""
         calendar_url, put_event = radicale_with_calendar
 
         def series_and_cancelled(sequence, partstat="NEEDS-ACTION"):
@@ -1208,7 +1208,7 @@ class TestCalendarRsvpRules:
         self._assert_refused(stored, _rsvp_ics(cancelled), AnswerRefusal.CANCELLED)
 
     def test_series_answer_uses_the_previous_answers_in_the_calendar(self):
-        """The email can omit moved dates. A missing PARTSTAT means NEEDS-ACTION."""
+        """If the attendee has no PARTSTAT, Messages uses NEEDS-ACTION."""
         third = self.third.replace(";PARTSTAT=NEEDS-ACTION", "")
         fourth = self.fourth.replace("NEEDS-ACTION;RSVP=TRUE", "DECLINED")
         stored = ICalendar.from_ical(_rsvp_ics(third, fourth, self.series))

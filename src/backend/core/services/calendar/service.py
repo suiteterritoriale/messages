@@ -779,16 +779,18 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         return True
 
     def respond_to_event(self, ics_data, response, attendee_email, calendar_id=None):
-        """Messages saves the RSVP on the selected calendar, including a decline.
+        """Messages records the RSVP in the selected calendar.
 
-        Messages first tries the address of the calendar owner. This lets
-        a user answer for a shared mailbox. If the owner has no match,
-        Messages tries ``attendee_email``. At least one address must match
-        an attendee on the series or the selected date.
+        For a shared mailbox, the user can give an answer for the owner
+        of the calendar. Messages first checks the address of the owner.
+        If the address is not in the list of attendees, Messages checks
+        ``attendee_email``. The list for the series or the selected date
+        must contain one of these addresses.
 
-        Messages updates the existing copy or creates one. Success means
-        that the server accepted the write. The server controls delivery
-        of the iTIP REPLY to the organizer.
+        Messages updates the calendar copy or makes a new copy. This
+        also applies to a decline. The result is True if the server
+        accepts the write. The server controls the delivery of the
+        iTIP REPLY to the organizer.
         """
         cal = ICalendar.from_ical(ics_data)
         reason = check_invitation(cal)
@@ -1113,7 +1115,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
 
     @staticmethod
     def _update_partstat(cal, attendee_email, new_partstat):
-        """Return True if the attendee can answer this invitation."""
+        """The result is True if Messages records the answer in the invitation."""
         return set_answer(cal.walk("VEVENT"), attendee_email, new_partstat)
 
     def _pick_calendar(self, calendar_id):

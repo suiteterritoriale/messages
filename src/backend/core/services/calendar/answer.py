@@ -1,4 +1,4 @@
-"""Apply an attendee's answer to a calendar event."""
+"""Messages records the answer of an attendee in a calendar event."""
 
 from enum import StrEnum
 
@@ -49,10 +49,11 @@ _CALENDARS_LIMITS = {
 
 
 def keep_recurrence_limit(cal, stored):
-    """Keep the Calendars limit on a series that has no end date.
+    """Calendars can add COUNT to a series without an end date.
 
-    A different COUNT can mean that the organizer has changed the series.
-    Leave that difference visible to the schedule check.
+    Messages uses this COUNT only if the value is the limit for the
+    recurrence frequency. A different value can show that the organizer
+    changed the schedule.
     """
     master = _master(_components(cal, "VEVENT"))
     current = _master(_components(stored, "VEVENT"))
@@ -82,13 +83,15 @@ def is_cancelled(vevent):
 
 
 def follows_series(event, identity, previous):
-    """Return True if this occurrence takes the new series answer.
+    """The result is True if the new series answer applies to this date.
 
-    Moving a meeting gives it a separate calendar entry. That entry does
-    not say whether the attendee answered it separately. If its answer
-    matches the previous series answer, let it change with the series.
-    NEEDS-ACTION means the attendee has made no choice for this date.
-    Keep any other answer.
+    If the organizer changes the time for one date, the calendar has
+    an entry for that date. The entry does not show if the attendee
+    gave an answer for this date only.
+
+    Messages uses the new series answer for active dates with
+    NEEDS-ACTION or with the previous series answer. If a date has
+    a different answer, Messages keeps that answer.
     """
     return not is_cancelled(event) and partstat_of(event, identity) in (
         "NEEDS-ACTION",
@@ -97,9 +100,9 @@ def follows_series(event, identity, previous):
 
 
 def set_answer(events, identity, partstat):
-    """Answer one event, a series with its exceptions, or one date.
+    """This function sets PARTSTAT for one event, one series or one date.
 
-    Return False if the attendee cannot answer the selected event.
+    The result is False if the attendee cannot give an answer.
     """
     if not events:
         return False
@@ -175,18 +178,22 @@ def check_invitation(invitation):
 
 
 def merge_answer(stored, invitation, identity, partstat):
-    """Messages merges the answer into ``stored`` and returns None.
+    """Messages records the answer in ``stored``.
 
-    The merge can change ``invitation``. On refusal, the function returns
-    an ``AnswerRefusal`` and leaves ``stored`` unchanged.
+    The function can change ``invitation``. If Messages records the
+    answer, the result is None. If Messages cannot record the answer,
+    the result is an ``AnswerRefusal`` and ``stored`` does not change.
 
-    The email supplies the UID. All events must also have the same organizer.
-    The selected event must have the same schedule in both copies.
-    A series answer also applies to the dates that follow the series.
-    A reply to one date changes only that date.
+    The email contains the UID. All events must have the same organizer.
+    The schedule for the selected event must be the same in the email
+    and in the calendar.
 
-    The merge clears SCHEDULE-AGENT=CLIENT on each organizer. It removes
-    SCHEDULE-FORCE-SEND from the organizer and the answering attendee.
+    For a series, ``follows_series`` selects the dates for the new answer.
+    An answer for one date has no effect on other answers.
+
+    Messages removes SCHEDULE-AGENT=CLIENT from each ORGANIZER.
+    Messages removes SCHEDULE-FORCE-SEND from each ORGANIZER and
+    from the ATTENDEE for this address.
     """
     vevents = _components(invitation, "VEVENT")
     events = _components(stored, "VEVENT")

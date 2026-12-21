@@ -241,15 +241,14 @@ def _add_exception(stored, events, attendee_email, answer):
 
 
 def _apply_series_answer(events, skipped, attendee_email, answer):
-    """Set the answer of the attendee on the series, in-place.
+    """This function records the series answer in the calendar.
 
-    The answer also goes to each exception that is not in ``skipped``, the
-    occurrences that the reply names. Some clients, such as Outlook, send
-    only the series VEVENT to answer for all the occurrences. Skip
-    cancelled dates and keep separate answers for individual dates.
+    Some clients, for example Outlook, send only the VEVENT for the series.
+    Messages uses ``follows_series`` to select the dates for that answer.
+    The set ``skipped`` identifies dates with their own answer in the reply.
 
-    Returns ``applied`` when a VEVENT changes, else the reason why the
-    series does not change.
+    If a VEVENT changes, the result is ``applied``. If no VEVENT changes,
+    the result gives the cause.
     """
     series = events[None]
     before = partstat_of(series, attendee_email)
