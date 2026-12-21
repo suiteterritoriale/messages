@@ -229,6 +229,22 @@
       margin: 0;
     }
   }
+
+  &__loading {
+    display: flex;
+    align-items: center;
+    gap: var(--c--globals--spacings--xs);
+    padding: var(--c--globals--spacings--xs) var(--c--globals--spacings--sm);
+    font-size: var(--c--globals--font--sizes--sm);
+    color: var(--c--contextuals--content--semantic--neutral--secondary);
+  }
+}
+
+// The avatar of a person row (UserAvatar), its color drawn from the name, an
+// icon in place of the initials. The avatar would otherwise reserve the
+// width of a medium one.
+.c__avatar.c__combobox__group-avatar {
+  flex-basis: auto;
 }
 
 .c__combobox__value {
@@ -374,6 +390,28 @@
     display: inline-flex;
     max-width: 100%;
     min-width: 0;
+  }
+}
+
+// What is on its way to the field, as a chip without its states.
+.c__combobox__pending-chip {
+  background-color: var(
+    --c--components--forms-select--multi-pill-background-color
+  );
+  padding-block: var(--c--globals--spacings--4xs);
+  padding-inline: var(--c--globals--spacings--xs) var(--c--globals--spacings--4xs);
+  border-radius: var(--c--components--forms-select--multi-pill-border-radius);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--c--globals--spacings--3xs);
+  max-width: 100%;
+  min-width: 0;
+  font-size: var(--c--globals--font--sizes--sm);
+  color: var(--c--contextuals--content--semantic--neutral--secondary);
+  vertical-align: middle;
+
+  .c__spinner {
+    flex-shrink: 0;
   }
 }
 

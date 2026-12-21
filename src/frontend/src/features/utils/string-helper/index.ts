@@ -9,6 +9,7 @@ const SEARCH_RANK = {
     TEXT_START: 0,
     WORD_START: 1,
     INSIDE_A_WORD: 2,
+    NO_MATCH: 3,
 } as const;
 
 /**
@@ -55,15 +56,57 @@ export class StringHelper {
      * @returns The values matching every word of the query, the best ones first.
      */
     static search<T>(searchables: Searchable<T>[], query: string): T[] {
-        const words = StringHelper.normalizeForSearch(query).split(/\s+/).filter(Boolean);
-        if (words.length === 0) return searchables.map(({ value }) => value);
-        const wholeQuery = words.join(" ");
         return searchables
-            .flatMap(({ value, texts }) => {
-                if (!words.every((word) => texts.some((text) => text.includes(word)))) return [];
-                return [{ value, rank: StringHelper.rankSearchMatch(texts, words, wholeQuery) }];
-            })
+            .map((searchable) => ({ value: searchable.value, rank: StringHelper.searchRank(searchable, query) }))
+            .filter(({ rank }) => rank !== SEARCH_RANK.NO_MATCH)
             .sort((a, b) => a.rank - b.rank)
+            .map(({ value }) => value);
+    }
+
+    /**
+     * How well a value matches a query, as `search` ranks it: the lower, the
+     * better. A value matching no word of the query ranks after all others;
+     * an empty query is matched by every value, alike.
+     * @param searchable The value, as `toSearchable` prepared it.
+     * @param query The query typed.
+     * @returns The rank of the value, to compare with the ranks of others.
+     */
+    static searchRank<T>({ texts }: Searchable<T>, query: string): number {
+        const words = StringHelper.normalizeForSearch(query).split(/\s+/).filter(Boolean);
+        if (words.length === 0) return SEARCH_RANK.TEXT_START;
+        if (!words.every((word) => texts.some((text) => text.includes(word)))) return SEARCH_RANK.NO_MATCH;
+        return StringHelper.rankSearchMatch(texts, words, words.join(" "));
+    }
+
+    /**
+     * Whether texts match a query as `search` matches a value: every word of
+     * the query in one of them, case and accents aside. Every text matches
+     * an empty query.
+     * @param query The query typed.
+     * @param texts The texts, such as a name and an address.
+     * @returns Whether they match.
+     */
+    static matchesSearch(query: string, ...texts: (string | null | undefined)[]): boolean {
+        return StringHelper.searchRank(StringHelper.toSearchable(null, ...texts), query) !== SEARCH_RANK.NO_MATCH;
+    }
+
+    /**
+     * Sort values by how well they match a query, as `search` ranks them,
+     * then alphabetically by their first text, case and accents aside.
+     * Unlike `search`, a value matching no word of the query is kept, last:
+     * found by another of its texts, say.
+     * @param values The values to sort.
+     * @param query The query typed.
+     * @param texts The texts of a value, its label first, such as a name then an address.
+     * @returns The values, sorted.
+     */
+    static sortBySearch<T>(values: T[], query: string, texts: (value: T) => (string | null | undefined)[]): T[] {
+        return values
+            .map((value) => {
+                const searchable = StringHelper.toSearchable(value, ...texts(value));
+                return { value, rank: StringHelper.searchRank(searchable, query), label: searchable.texts[0] ?? "" };
+            })
+            .sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label))
             .map(({ value }) => value);
     }
 

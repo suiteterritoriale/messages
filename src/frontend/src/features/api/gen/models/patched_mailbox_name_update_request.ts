@@ -7,7 +7,7 @@
  */
 
 /**
- * Validate and apply a mailbox display-name update (its contact name).
+ * Validate and apply a mailbox display-name update.
  */
 export type PatchedMailboxNameUpdateRequest = {
   /**

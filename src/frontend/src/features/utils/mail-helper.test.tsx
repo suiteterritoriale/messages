@@ -88,6 +88,38 @@ describe('MailHelper', () => {
     });
   });
 
+  describe('addressKey', () => {
+    it('folds the domain, and only the ASCII case of the local part', () => {
+      expect(MailHelper.addressKey(' Jean.Dupont@Brigny.EXAMPLE ')).toBe('jean.dupont@brigny.example');
+      expect(MailHelper.addressKey('Élodie@example.com')).toBe('Élodie@example.com');
+    });
+  });
+
+  describe('isNameMadeUp', () => {
+    it.each([
+      [null, 'jean.dupont@brigny.example'],
+      [undefined, 'jean.dupont@brigny.example'],
+      ['', 'jean.dupont@brigny.example'],
+      ['  ', 'jean.dupont@brigny.example'],
+      ['jean.dupont', 'jean.dupont@brigny.example'],
+      ['Jean.Dupont@Brigny.example', 'jean.dupont@brigny.example'],
+      ['jean-pierre', 'jean-pierre@brigny.example'],
+    ])('tells %s says nothing more than %s', (name, email) => {
+      expect(MailHelper.isNameMadeUp(name, email)).toBe(true);
+    });
+
+    it.each([
+      ['Jean Dupont', 'jean.dupont@brigny.example'],
+      ['Jean.Dupont', 'jean.dupont@brigny.example'],
+      ['Jean-Pierre', 'jean-pierre@brigny.example'],
+      ['accueil', 'accueil@brigny.example'],
+      ['Accueil', 'accueil@brigny.example'],
+      ['hélène', 'hélène@brigny.example'],
+    ])('tells %s is a name for %s', (name, email) => {
+      expect(MailHelper.isNameMadeUp(name, email)).toBe(false);
+    });
+  });
+
   describe('parseRecipients', () => {
     it('should parse single recipient', () => {
       const recipients = 'test@example.com';

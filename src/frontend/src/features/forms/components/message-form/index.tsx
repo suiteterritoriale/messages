@@ -66,6 +66,10 @@ interface MessageFormProps {
     onDeletableChange?: (deletable: boolean) => void;
     // Allow to notify parent when the form is submitting
     onSubmittingChange?: (isSubmitting: boolean) => void;
+    // Allow to notify parent when the message can be sent: the send CTAs
+    // living outside the form (mobile sheet header) are disabled with its
+    // Send button.
+    onSendableChange?: (isSendable: boolean) => void;
     onDraftChange?: (draft: Message | undefined) => void;
     onSubjectChange?: (subject: string) => void;
     // `isPending` is true while the draft is being transferred to `senderId`,
@@ -151,6 +155,7 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
     onSuccess,
     onDeletableChange,
     onSubmittingChange,
+    onSendableChange,
     onDraftChange,
     onSubjectChange,
     onSenderChange,
@@ -188,6 +193,19 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
         setDraftState(next);
         onDraftChange?.(next);
     };
+    // Names of the recipients picked from a suggestion, by address key: the
+    // draft gives them to the correspondents the mailbox has no name for.
+    const recipientNamesRef = useRef(new Map<string, string>());
+    const rememberRecipientNames = (names: Record<string, string>) => {
+        Object.entries(names).forEach(([email, name]) => {
+            recipientNamesRef.current.set(MailHelper.addressKey(email), name);
+        });
+    };
+    const getRecipientNames = (recipients: string[]): Record<string, string> =>
+        Object.fromEntries(recipients.flatMap((email) => {
+            const name = recipientNamesRef.current.get(MailHelper.addressKey(email));
+            return name ? [[email, name]] : [];
+        }));
     const effectiveMailbox = mailboxOverride ?? selectedMailbox;
     const effectiveThread = threadOverride === undefined ? selectedThread : threadOverride;
     const [preferredSendMode, setPreferredSendMode] = useState<PreferSendMode>(() => {
@@ -213,6 +231,15 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
     const isConfirmingSendRef = useRef(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [isTransferringSender, setIsTransferringSender] = useState(false);
+    // The recipient fields a group picked in is being turned into members:
+    // the message is not sent without them.
+    const [fieldsAwaitingGroupMembers, setFieldsAwaitingGroupMembers] = useState<string[]>([]);
+    const isAwaitingGroupMembers = fieldsAwaitingGroupMembers.length > 0;
+    const trackGroupMembers = (field: string) => (isPending: boolean) => setFieldsAwaitingGroupMembers(
+        (fields) => isPending
+            ? [...fields.filter((name) => name !== field), field]
+            : fields.filter((name) => name !== field)
+    );
     // Synchronous mirror of `isTransferringSender` for handleSubmit: the send
     // CTAs living outside the form (mobile sheet header) cannot see the
     // disabled send button, and a send fired mid-transfer would target a
@@ -518,6 +545,25 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
         void saveDraftRef.current();
     };
 
+    // Every recipient sees the To and Cc addresses, however they got there
+    // (a group, a pasted list, one by one): past the threshold, the user is
+    // offered to hide them in Bcc. Nothing moves without them.
+    const visibleRecipientsCount = currentToRecipients.length + currentCcRecipients.length;
+    const showVisibleRecipientsWarning = config.VISIBLE_RECIPIENTS_WARNING_THRESHOLD > 0
+        && visibleRecipientsCount > config.VISIBLE_RECIPIENTS_WARNING_THRESHOLD;
+    const moveVisibleRecipientsToBcc = () => {
+        const { to, cc = [], bcc = [] } = form.getValues();
+        form.setValue("bcc", MailHelper.uniqueAddresses([...bcc, ...to, ...cc]), { shouldDirty: true });
+        form.setValue("to", [], { shouldDirty: true });
+        form.setValue("cc", [], { shouldDirty: true });
+        setShowBCCField(true);
+        void saveDraftRef.current();
+    };
+    const getAllRecipients = () => {
+        const { to, cc = [], bcc = [] } = form.getValues();
+        return [...to, ...cc, ...bcc];
+    };
+
     // Everything the user should reconsider before the message leaves,
     // asked once in a single confirmation.
     const getSendWarnings = (data: MessageFormValues): string[] => {
@@ -609,6 +655,8 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
     const deleteMessageMutation = useMessagesDestroy();
     const isDeletingDraft = deleteMessageMutation.isPending;
     const isSubmittingMessage = isSubmitting || messageMutation.isPending;
+    const isSendDisabled = !canSendMessages || isSubmittingMessage || showRecipientLimitWarning
+        || isUploadingAttachments || isDeletingDraft || isTransferringSender || isAwaitingGroupMembers;
 
     const deleteDraftCore = async (messageId: string, { notify = true } = {}) => {
         await saveDraftPromiseRef.current;
@@ -725,6 +773,10 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
     useEffect(() => {
         onSubmittingChange?.(isSubmittingMessage);
     }, [isSubmittingMessage, onSubmittingChange]);
+
+    useEffect(() => {
+        onSendableChange?.(!isSendDisabled);
+    }, [isSendDisabled, onSendableChange]);
 
     useEffect(() => {
         onSubjectChange?.(currentSubject ?? "");
@@ -901,6 +953,7 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
             to: data.to,
             cc: data.cc ?? [],
             bcc: data.bcc ?? [],
+            recipientNames: getRecipientNames([...data.to, ...(data.cc ?? []), ...(data.bcc ?? [])]),
             subject: data.subject,
             senderId: data.from,
             parentId: parentMessage?.id ?? draft?.parent_id,
@@ -978,10 +1031,14 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
      */
     const handleSubmit = async ({ archive }: { archive: boolean }) => {
         // One send per draft: the send CTAs living outside the form (mobile
-        // sheet header) stay enabled while a send is in flight, so a second
-        // tap would POST /send/ for a message the first one already
-        // un-drafted, which the backend rejects with a 404.
+        // sheet header) are only disabled a render after a send starts, so a
+        // quick second tap would POST /send/ for a message the first one
+        // already un-drafted, which the backend rejects with a 404.
         if (isSendingRef.current || isConfirmingSendRef.current || isTransferringSenderRef.current) return;
+        // Same gate as the disabled send button, for the send CTAs living
+        // outside the form, which learn of it a render later: the members of
+        // a group picked are on their way.
+        if (isAwaitingGroupMembers) return;
         const data = form.getValues();
 
         // recipients are optional to save the draft but required to send the message
@@ -991,8 +1048,9 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
             form.setError("to", { message: t("At least one recipient is required.") });
             return;
         }
-        // Same gate as the disabled send button, for the send CTAs living
-        // outside the form (mobile sheet header) which cannot see it.
+        // Same gates as the disabled send button, for the send CTAs living
+        // outside the form (mobile sheet header), which learn of them a
+        // render later.
         if (showRecipientLimitWarning || isUploadingAttachments) return;
         if (!canSendMessages || !composerRef.current) return;
 
@@ -1210,7 +1268,7 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
         <span className="form-footer__send">
             <DropdownButton
                 variant="primary"
-                disabled={!canSendMessages || isSubmittingMessage || showRecipientLimitWarning || isUploadingAttachments || isDeletingDraft || isTransferringSender}
+                disabled={isSendDisabled}
                 icon={isSubmittingMessage ? <Spinner size="sm" /> : undefined}
                 type="submit"
                 dropdownOptions={[
@@ -1246,24 +1304,44 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
                         <input {...formDropzone.getInputProps()} aria-hidden={true} />
                     </>
                 )}
-                {showReplyToWarning && (
+                {(showReplyToWarning || showVisibleRecipientsWarning) && (
                     <div className="message-form__banners">
-                        <Banner
-                            type="warning"
-                            compact
-                            actions={canWriteMessages ? [{
-                                label: t("Reply to the sender instead"),
-                                // Inside the form: the default "submit" type would send the message.
-                                type: "button",
-                                onClick: replyToSenderInstead,
-                            }] : undefined}
-                        >
-                            <p>
-                                {t("The sender could not be verified and gave another address for replies. Make sure you trust this address before sending.", {
-                                    count: suspiciousReplyToRecipients.length,
-                                })}
-                            </p>
-                        </Banner>
+                        {showVisibleRecipientsWarning && (
+                            <Banner
+                                type="warning"
+                                compact
+                                actions={canWriteMessages ? [{
+                                    label: t("Move them to Bcc"),
+                                    // Inside the form: the default "submit" type would send the message.
+                                    type: "button",
+                                    onClick: moveVisibleRecipientsToBcc,
+                                }] : undefined}
+                            >
+                                <p>
+                                    {t("Every recipient will see the {{count}} addresses in To and Cc. Put them in Bcc to keep them private.", {
+                                        count: visibleRecipientsCount,
+                                    })}
+                                </p>
+                            </Banner>
+                        )}
+                        {showReplyToWarning && (
+                            <Banner
+                                type="warning"
+                                compact
+                                actions={canWriteMessages ? [{
+                                    label: t("Reply to the sender instead"),
+                                    // Inside the form: the default "submit" type would send the message.
+                                    type: "button",
+                                    onClick: replyToSenderInstead,
+                                }] : undefined}
+                            >
+                                <p>
+                                    {t("The sender could not be verified and gave another address for replies. Make sure you trust this address before sending.", {
+                                        count: suspiciousReplyToRecipients.length,
+                                    })}
+                                </p>
+                            </Banner>
+                        )}
                     </div>
                 )}
                 <div className={clsx("form-field-row", { 'form-field-row--hidden': hideFromField })}>
@@ -1301,6 +1379,9 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
                         state={getRecipientLimitState(currentToRecipients)}
                         warning={getRecipientWarnings(currentToRecipients).length > 0}
                         getItemWarning={getRecipientChipWarning}
+                        onRecipientsNamed={rememberRecipientNames}
+                        onGroupMembersPendingChange={trackGroupMembers("to")}
+                        getRecipients={getAllRecipients}
                         disabled={!canWriteMessages}
                         actions={
                             <div className="form-field-options">
@@ -1326,6 +1407,9 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
                             state={getRecipientLimitState(currentCcRecipients)}
                             warning={getRecipientWarnings(currentCcRecipients).length > 0}
                             getItemWarning={getRecipientChipWarning}
+                            onRecipientsNamed={rememberRecipientNames}
+                            onGroupMembersPendingChange={trackGroupMembers("cc")}
+                            getRecipients={getAllRecipients}
                             disabled={!canWriteMessages}
                             fullWidth
                             clearable
@@ -1346,6 +1430,9 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
                             state={getRecipientLimitState(currentBccRecipients)}
                             warning={getRecipientWarnings(currentBccRecipients).length > 0}
                             getItemWarning={getRecipientChipWarning}
+                            onRecipientsNamed={rememberRecipientNames}
+                            onGroupMembersPendingChange={trackGroupMembers("bcc")}
+                            getRecipients={getAllRecipients}
                             disabled={!canWriteMessages}
                             fullWidth
                             clearable

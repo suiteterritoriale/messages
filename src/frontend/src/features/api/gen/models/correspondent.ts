@@ -7,9 +7,9 @@
  */
 
 /**
- * Serialize contacts.
+ * Serialize the correspondents of a mailbox.
  */
-export type Contact = {
+export type Correspondent = {
   /** primary key for the record as UUID */
   readonly id: string;
   /**

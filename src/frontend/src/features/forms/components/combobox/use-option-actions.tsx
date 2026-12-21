@@ -34,8 +34,8 @@ type UseOptionActionsParams = {
     /** The options of the menu, in the order downshift numbers them. */
     menuItems: Option[],
     inputRef: RefObject<HTMLInputElement | null>,
-    /** Opens the menu again once an action is done. */
-    openMenu: () => void,
+    /** Opens the menu again once the action of `option` is done. */
+    openMenu: (option: Option) => void,
 };
 
 /**
@@ -77,7 +77,7 @@ export const useOptionActions = ({
         [t]
     );
 
-    const runAction = async (action: ComboBoxOptionAction) => {
+    const runAction = async (option: Option, action: ComboBoxOptionAction) => {
         // Also hides the suggestions, which would otherwise show above a modal
         // the action opens: react-aria raises its popovers to a z-index of
         // 100000.
@@ -92,7 +92,7 @@ export const useOptionActions = ({
         // reach one.
         stopBrowsing();
         inputRef.current?.focus();
-        openMenu();
+        openMenu(option);
     };
 
     // Armed on every option, an action or not: Android takes the focus away
@@ -105,7 +105,7 @@ export const useOptionActions = ({
         setPhase("contextMenu");
         openContextMenu({
             position,
-            items: [{ label: action.label, icon: action.icon, callback: () => runAction(action) }],
+            items: [{ label: action.label, icon: action.icon, callback: () => runAction(item, action) }],
             // Called on every close, the action picked or not.
             onBlur: () => {
                 if (phaseRef.current !== "contextMenu") return;
@@ -150,7 +150,7 @@ export const useOptionActions = ({
         const action = item && getOptionAction?.(item);
         if (!action) return;
         event.preventDefault();
-        void runAction(action);
+        void runAction(item, action);
     };
 
     /** What an option gets for its action: attributes, and the button. */
@@ -169,7 +169,7 @@ export const useOptionActions = ({
                     action={action}
                     hint={hint}
                     descriptionId={descriptionId}
-                    onRun={() => void runAction(action)}
+                    onRun={() => void runAction(item, action)}
                 />
             ),
         };

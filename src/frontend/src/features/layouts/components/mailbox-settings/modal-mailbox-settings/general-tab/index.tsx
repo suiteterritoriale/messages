@@ -21,7 +21,7 @@ type MailboxSettingsGeneralTabProps = {
 const renameSchema = z.object({
   // `.trim()` runs before `.min(1)`, so whitespace-only input fails validation
   // and the submitted value is normalized (matching the backend, which stores
-  // the trimmed display name). `.max(255)` mirrors the `Contact.name` column.
+  // the trimmed display name). `.max(255)` mirrors the `Correspondent.name` column.
   name: z
     .string()
     .trim()

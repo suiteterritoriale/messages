@@ -45,6 +45,8 @@ const API_CONFIG = {
   },
   MOBILE_OTA_MANIFEST_URL:
     "https://static.example.com/ota/channels/prod/manifest.json",
+  CONTACTS_ENABLED: true,
+  CONTACTS_FRONTEND_URL: "https://contacts.example.com",
 } as unknown as ConfigRetrieve200;
 
 // The module keeps a warn-once registry, so each test imports a fresh copy.
@@ -85,6 +87,8 @@ describe("resolveConfig", () => {
     expect(config.MOBILE_OTA_MANIFEST_URL).toBe(
       "https://static.example.com/ota/channels/prod/manifest.json",
     );
+    expect(config.CONTACTS_ENABLED).toBe(true);
+    expect(config.CONTACTS_FRONTEND_URL).toBe("https://contacts.example.com");
   });
 
   it("falls back on deprecated env vars when the API is unreachable", async () => {

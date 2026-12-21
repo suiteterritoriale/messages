@@ -172,6 +172,54 @@
     }
 }
 
+// What the user can do with the address in their address book, top right.
+.contact-popover__identity-actions {
+    display: flex;
+    align-items: center;
+    align-self: flex-start;
+    gap: var(--c--globals--spacings--3xs);
+    margin-left: auto;
+
+    // Room for one action until it is known which one.
+    &--pending {
+        justify-content: center;
+        width: 32px;
+        height: 32px;
+    }
+}
+
+.contact-popover__in-contacts {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    color: var(--c--contextuals--content--semantic--neutral--secondary);
+}
+
+// In place of the name, as large, its padding taken from the margin so that
+// the address below does not move.
+.contact-popover__name-input {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin: 0 0 2px;
+    padding: 2px 4px;
+    font-family: inherit;
+    font-size: var(--c--globals--font--sizes--h6);
+    font-weight: bold;
+    line-height: 1;
+    color: inherit;
+    background-color: var(--c--contextuals--background--surface--primary);
+    border: 1px solid var(--c--contextuals--border--semantic--neutral--tertiary);
+    border-radius: 4px;
+
+    &:focus {
+        outline: none;
+        border-color: var(--c--contextuals--border--semantic--brand--primary);
+    }
+}
+
 // Sender user section (shown for shared mailbox messages)
 .contact-popover__sender-user {
     display: flex;

@@ -41,8 +41,11 @@ export const ComposeWindow = ({ descriptor, isOverflowed = false }: ComposeWindo
     const [showCloseConfirm, setShowCloseConfirm] = useState(false);
     const [isClosing, setIsClosing] = useState(false);
     // Mirrors the form's send state: the sheet header CTA lives outside the
-    // form and would otherwise stay clickable during the send.
+    // form and would otherwise stay clickable during the send, or while the
+    // form's Send button is disabled (attachments uploading, group members
+    // on their way...).
     const [isSending, setIsSending] = useState(false);
+    const [isSendable, setIsSendable] = useState(true);
     const { windowId, presentation, isMinimized } = descriptor;
     // The compact presentation ignores the presentation setting: the
     // expanded window is always a full-screen bottom sheet, minimized ones
@@ -350,7 +353,7 @@ export const ComposeWindow = ({ descriptor, isOverflowed = false }: ComposeWindo
                                                 ? <Icon name="send_and_archive" type={IconType.OUTLINED} />
                                                 : <Icon icon={Send} />
                                     }
-                                    disabled={isSending || descriptor.isSenderPending}
+                                    disabled={isSending || descriptor.isSenderPending || !isSendable}
                                     aria-busy={isSending || undefined}
                                     aria-haspopup={canArchiveOnSend ? "menu" : undefined}
                                     aria-expanded={canArchiveOnSend ? isSendMenuOpen : undefined}
@@ -416,7 +419,7 @@ export const ComposeWindow = ({ descriptor, isOverflowed = false }: ComposeWindo
                     )}
                 </header>
                 <div className="compose-window__body" hidden={isMinimized}>
-                    <ComposeWindowForm descriptor={descriptor} formRef={formRef} onSubmittingChange={setIsSending} />
+                    <ComposeWindowForm descriptor={descriptor} formRef={formRef} onSubmittingChange={setIsSending} onSendableChange={setIsSendable} />
                 </div>
             </section>
             <CloseConfirmModal

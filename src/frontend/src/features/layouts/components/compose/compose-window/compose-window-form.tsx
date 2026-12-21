@@ -11,6 +11,7 @@ type ComposeWindowFormProps = {
     descriptor: ComposeWindowDescriptor;
     formRef: RefObject<MessageFormHandle | null>;
     onSubmittingChange?: (isSubmitting: boolean) => void;
+    onSendableChange?: (isSendable: boolean) => void;
 };
 
 /**
@@ -18,7 +19,7 @@ type ComposeWindowFormProps = {
  * thread, mailbox) then renders the compact message form pinned to that
  * context.
  */
-export const ComposeWindowForm = ({ descriptor, formRef, onSubmittingChange }: ComposeWindowFormProps) => {
+export const ComposeWindowForm = ({ descriptor, formRef, onSubmittingChange, onSendableChange }: ComposeWindowFormProps) => {
     const { t } = useTranslation();
     const { closeWindow, updateWindow } = useComposeWindows();
     const { mailbox, draft, parentMessage, thread, isLoading, isDraftNotFound, loadError, retry } = useComposeDraftData({
@@ -90,6 +91,7 @@ export const ComposeWindowForm = ({ descriptor, formRef, onSubmittingChange }: C
             draftMessage={draft}
             parentMessage={parentMessage}
             onSubmittingChange={onSubmittingChange}
+            onSendableChange={onSendableChange}
             onDraftChange={(nextDraft) => {
                 // A sender transfer swaps the draft for a new one and deletes
                 // the old one, which the other tabs must drop as well.
