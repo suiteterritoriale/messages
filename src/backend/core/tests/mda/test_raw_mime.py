@@ -29,15 +29,19 @@ BODY = b"\r\nThis is the body.\r\nReturn-Path: <in@body>\r\n"
         (b"Return-Path: <x@y>\r\nReturn-Path: <z@y>\r\n", b""),
         # A fold before any field is kept, as the parser reads it.
         (b" folded\r\nReturn-Path: <x@y>\r\n", b" folded\r\n"),
-        # The parser skips an mbox line; a fold after it continues the field
-        # before it.
+        # The parser skips an mbox line or one that is no field, with the
+        # folds under it: they are kept.
         (
             b"From x@y Mon Jan  1 00:00:00 2026\r\nReturn-Path: <x@y>\r\n",
             b"From x@y Mon Jan  1 00:00:00 2026\r\n",
         ),
         (
             b"Return-Path: <x@y>\r\nFrom x@y Mon\r\n z\r\nFrom: a@b\r\n",
-            b"From x@y Mon\r\nFrom: a@b\r\n",
+            b"From x@y Mon\r\n z\r\nFrom: a@b\r\n",
+        ),
+        (
+            b"From: a@b\r\nnot a field\r\n z\r\nReturn-Path: <x@y>\r\n",
+            b"From: a@b\r\nnot a field\r\n z\r\n",
         ),
         # A lone CR is a space: a line starting with one is folded.
         (b"Return-Path: <x@y>\r\n\rX: y\r\nFrom: a@b\r\n", b"From: a@b\r\n"),
@@ -65,8 +69,6 @@ def test_a_message_with_no_body_has_it_removed(raw, kept):
     "raw",
     [
         b"From: a@b\r\nSubject: return-path: <x>\r\nReturn-Paths: k\r\n" + BODY,
-        # The parser ends the header section at a line that is no field.
-        b"From: a@b\r\nnot a field\r\nReturn-Path: <x@y>\r\n" + BODY,
         b"\r\nReturn-Path: <x@y>\r\n" + BODY,
         # A bare LF in the header section: nothing removed.
         b"Return-Path: <x@y>\nFrom: a@b\n\nbody\r\n\r\nx\r\n",

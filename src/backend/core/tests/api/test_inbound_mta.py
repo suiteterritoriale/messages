@@ -603,7 +603,8 @@ class TestMTAInboundEmail:
                 "malformed_headers",
                 "The message starts with a folded line",
             ),
-            # We stop at a line that is not a field; rspamd skips it.
+            # We skip a line that is not a field as rspamd does; dkimpy
+            # refuses the message.
             (
                 b"From: a@x.example\r\nNot a field\r\nX-B: c\r\n\r\nb\r\n",
                 "malformed_headers",

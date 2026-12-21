@@ -544,25 +544,31 @@ def _strip_stale_headers(raw_content: bytes) -> bytes:
     # A continuation line before any header belongs to none (the parser skips
     # it), and would otherwise become a fold of the headers we prepend.
     dropping = True
+    has_field = False
     section = LINE_PATTERN.findall(raw_content[:header_end])
     for index, line in enumerate(section):
         # The parser reads a lone CR as a space (``read_header_section``).
         read = LONE_CR_PATTERN.sub(b" ", line)
         field = FIELD_PATTERN.match(read)
         if read[:1] in (b" ", b"\t"):
-            # Folded continuation line: belongs to the header above it.
+            # Folded continuation line: belongs to the line above it.
             if dropping:
                 continue
         elif field is not None:
+            has_field = True
             dropping = field.group(1).lower() in STRIPPED_HEADERS
             if dropping:
                 continue
-        elif not read.startswith(b"From "):
-            # The parser ends the headers there: the rest is body.
+        elif not (has_field or blank_line or read.startswith(b"From ")):
+            # With no empty line, the parser reads the message from here as
+            # body. An empty line keeps it so under the headers we prepend.
+            kept.append(line[len(line.rstrip(b"\r\n")) :] or b"\n")
             kept.extend(section[index:])
             break
-        # Else an mbox "From " line, which the parser skips: the folds after
-        # it still belong to the header above.
+        else:
+            # A line the parser skips with the folds under it: an mbox "From "
+            # line or one that is no field.
+            dropping = False
         kept.append(line)
 
     return b"".join(kept) + raw_content[header_end:]

@@ -26,6 +26,19 @@ class TestDecode:
                 b"=?iso-2022-jp?B?GyRCRnwbKEI=?= =?iso-2022-jp?B?GyRCS1wbKEI=?=",
                 "日本",
             ),
+            # Spaces in a Q word, which RFC 2047 §4.2 forbids: every reader we
+            # know decodes them.
+            (b"=?UTF-8?Q?FISCALITE LOCALE - Mise?=", "FISCALITE LOCALE - Mise"),
+            (b"=?windows-1252?Q?Relev=E9 ?= x", "Relev\xe9  x"),
+            (b"=?utf-8?Q? ?=", " "),
+            (b"=?utf-8?Q? a?=", " a"),
+            (b"=?utf-8?Q?a  b?=", "a  b"),
+            (b"=?utf-8?Q?a_b c?=", "a b c"),
+            (b"=?utf-8?Q?caf=C3=A9 au lait?= ok", "caf\xe9 au lait ok"),
+            (b"=?utf-8?Q?a b?= =?utf-8?Q?c?=", "a bc"),
+            (b"=?utf-8?Q?a b?=\r\n =?utf-8?Q?c d?=", "a bc d"),
+            # The word ends at the first "?=".
+            (b"=?utf-8?Q?a ?= b?=", "a  b?="),
             # Encoded white space is kept; NEL too.
             (b"=?utf-8?Q?a=09b=0Ac?=", "a\tb\nc"),
             (b"=?utf-8?Q?a=C2=85b?=", "a\x85b"),
@@ -51,6 +64,14 @@ class TestDecode:
             b"=?utf-8?B?YQ?=",
             b"=?utf-8?B?YQ=?=",
             b"=?utf-8?B?Y Q==?=",
+            # A tab or another control in a Q word: rspamd leaves it as
+            # written, mail-parser decodes it.
+            b"=?utf-8?Q?a\tb?=",
+            b"=?utf-8?Q?a\x0bb?=",
+            # A space in a charset.
+            b"=?utf 8?Q?a?=",
+            # A "=" without two hex digits, with spaces: rspamd reads "a b=".
+            b"=?utf-8?Q?a b=?=",
             # Not words: Q text with "?", a "=" without two hex digits, a
             # language (RFC 2231 §5), no text.
             b"=?utf-8?Q?a=ZZ?=",
@@ -102,6 +123,10 @@ class TestDecode:
             (b"a =?utf-8?Q?b?= =?", "a =?"),
             (b"=?utf-8?Q?a=ZZ?= =?utf-8?Q?b?=", "=?utf-8?Q?a=ZZ?= "),
             (b"=?=?utf-8?Q?b?=", "=?"),
+            # Words with spaces too.
+            (b"x =?utf-8?Q?secret word?= =?utf-8?Q??= c", "x =?utf-8?Q??= c"),
+            (b"=?utf-8?Q?a b?= =?", "=?"),
+            (b"=?utf-8?Q?a =?utf-8?Q?b?=", "=?utf-8?Q?a "),
         ],
     )
     def test_a_value_with_another_start_shows_no_word(self, value, text):

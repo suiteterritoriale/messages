@@ -110,10 +110,10 @@ _PARSE_POLICY = email_policy.compat32
 
 # ─── The MIME tree ───
 #
-# The top-level header section is read as DKIM verifiers read it
-# (``header_section``). Where a multipart body splits, the header sections
-# of its parts and how a part's body decodes are read where every reader,
-# the spam filter included, reads them alike (see ``multipart``). The fields
+# The top-level header section is read in ``header_section``. Where a
+# multipart body splits, the header sections of its parts and how a part's
+# body decodes are read where every reader, the spam filter included, reads
+# them alike (see ``multipart``). The fields
 # read are stored in a stdlib ``Message`` as its parser would store them.
 # Each multipart part gets the list of its parts as payload, each leaf its
 # body as the stdlib keeps it (bytes as ASCII, surrogate escaped), so the
@@ -390,7 +390,7 @@ def _read_message(
 ) -> tuple[_Part, list[str]]:
     """The MIME tree of ``raw`` and the defects of its header section.
 
-    The header section is read as DKIM verifiers read it; the body is split
+    The header section is read by ``read_header_section``; the body is split
     by ``_fill``.
     """
     fields, body, section_defects = read_header_section(raw, options.max_header_fields)

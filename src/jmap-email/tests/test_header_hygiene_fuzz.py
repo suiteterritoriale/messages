@@ -86,6 +86,24 @@ class TestSubjectFuzzing:
         assert parsed["subject"] == _subject_oracle(text)
 
     @settings(**FUZZ_SETTINGS)
+    @given(text=hostile_text, data=st.data())
+    def test_a_space_in_a_q_word_reads_as_an_encoded_one(self, text, data):
+        """A space written as is, which RFC 2047 forbids, reads as "_" or
+        "=20" do, as rspamd and mail-parser read it."""
+        if not text:
+            return
+        word = ""
+        for char in text:
+            if char == " ":
+                word += data.draw(st.sampled_from([" ", "_", "=20"]))
+            elif "!" <= char <= "~" and char not in "?=_":
+                word += char
+            else:
+                word += "".join(f"={byte:02X}" for byte in char.encode())
+        raw = f"From: a@x.example\r\nSubject: =?utf-8?Q?{word}?=\r\n\r\nb\r\n"
+        assert parse_email(raw.encode())["subject"] == _subject_oracle(text)
+
+    @settings(**FUZZ_SETTINGS)
     @given(text=hostile_text)
     def test_subject_has_no_control_and_is_stable(self, text):
         raw = f"From: a@x.example\r\nSubject: {_b_word(text)}\r\n\r\nb\r\n"
@@ -187,11 +205,12 @@ junk_line = st.one_of(
 
 def _obs_reading(lines: list[bytes]) -> list[str]:
     """The field names rspamd reads: it also ends a line at a lone CR, and
-    reads a folded first line as a field."""
+    reads a folded first line as a field. Any other folded line goes with
+    the line above it, read or skipped."""
     names: list[str] = []
     pieces = (piece for line in lines for piece in re.split(rb"\r(?!\n)", line))
-    for piece in pieces:
-        if piece[:1] in (b" ", b"\t") and names:
+    for index, piece in enumerate(pieces):
+        if piece[:1] in (b" ", b"\t") and index:
             continue
         match = OBS_FIELD_RE.match(piece.lstrip(b" \t"))
         if match:
@@ -214,11 +233,12 @@ class TestRefusalCannotBeBypassed:
         defects = set(parsed["_ext"]["defects"])
         ours = [h["name"].lower() for h in parsed["headers"]]
         if ours != _obs_reading(lines):
-            assert defects & MALFORMED_HEADER_SECTION, (
-                ours,
-                _obs_reading(lines),
-                sorted(defects),
-            )
+            # A line that is no field is skipped as rspamd skips it: only a
+            # lone CR or a folded first line read otherwise.
+            assert defects & {
+                "LoneCarriageReturnInHeaderDefect",
+                "FirstHeaderLineIsContinuationDefect",
+            }, (ours, _obs_reading(lines), sorted(defects))
 
     @settings(**FUZZ_SETTINGS)
     @given(lines=st.lists(st.one_of(field_line, junk_line), min_size=1, max_size=8))

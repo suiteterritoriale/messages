@@ -201,14 +201,19 @@ None is an error. Mail from common clients raises few of them, but RFC
 message in MIME format."). Treat them as input to a policy: score them,
 quarantine on them, or log them and move on.
 
-The top-level header section is read as DKIM verifiers read it, which
-rspamd does not do in three cases: a line that is not a
-field (`MissingHeaderBodySeparatorDefect`), a lone CR
-(`LoneCarriageReturnInHeaderDefect`) and a folded first line
-(`FirstHeaderLineIsContinuationDefect`). RFC 5322 allows neither the
-first nor the last. A lone CR is obsolete syntax in an unstructured field
-(RFC 5322 §4.1), but no SMTP client may send one (RFC 5321 §2.3.8). A
-receiver should refuse all three. White space before a field's colon
+Readers take the top-level header section otherwise in three cases. A
+line that is not a field (`MissingHeaderBodySeparatorDefect`) is skipped
+with the folded lines under it, as rspamd skips it, and the fields after
+it are read; before any field, in a message with no empty line, it
+starts the body, as rspamd reads it. The stdlib and Postfix start the
+body there, and dkimpy refuses the message. A lone CR
+(`LoneCarriageReturnInHeaderDefect`) is a space, as for DKIM verifiers;
+rspamd ends the line there. A folded first line
+(`FirstHeaderLineIsContinuationDefect`) is skipped, as by the stdlib;
+rspamd reads it as a field. RFC 5322 allows neither the first nor the
+last. A lone CR is obsolete syntax in an unstructured field (RFC 5322
+§4.1), but no SMTP client may send one (RFC 5321 §2.3.8). A receiver
+should refuse all three. White space before a field's colon
 (`Subject : x`) is read, as RFC 5322 §4.5 asks of receivers, and gives
 `WhiteSpaceBeforeColonDefect`: dkimpy refuses such a field, and skips
 `From : x` as an mbox line, so a signer should refuse it.
@@ -317,8 +322,12 @@ Where readers may differ, it shows less:
   stock rspamd then guesses its charset (CED). `isEncodingProblem` is set
   in each case (see [Parse options](#parse-options));
 - encoded words (`jmap_email.encoded_words`) are decoded in those
-  charsets, unless a `=?` outside them starts something else: the value
-  is then kept as written without its words, which rspamd 4.3.3 may lose
+  charsets. A space written as is in Q text, which RFC 2047 §4.2 forbids
+  but some senders write, is read as a space, as by rspamd, mail-parser,
+  SpamAssassin and the stdlib; a tab or another control there leaves the
+  word as written, as rspamd leaves it. If a `=?` outside the words starts
+  something else, the value is kept as written without its words, which
+  rspamd 4.3.3 may lose
   (`a =?utf-8?Q?secret?= =?utf-8?Q??= c` is `a =?utf-8?Q??= c` to it). In
   a header value, control characters other than
   white space become `?`, as rspamd shows the C0 ones and DEL.

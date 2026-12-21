@@ -184,6 +184,10 @@ and this project adheres to
 
 ### Fixed
 
+- A header line that is no field (as in some Outlook exports) is skipped as
+  rspamd skips it, instead of turning the rest of the message into its body
+- Decode subjects and display names whose encoded words hold spaces, as
+  some senders write them
 - Keep senders and recipients whose display name is longer than 255
   characters, and store a message with a Message-ID longer than a line
   instead of retrying it until abandoned

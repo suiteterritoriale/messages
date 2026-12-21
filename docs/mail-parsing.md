@@ -55,13 +55,12 @@ delivery agent`, and an import counts it as unparseable.
 
 `MESSAGES_INBOUND_ACCEPTED_DEFECTS` ([env.md](./env.md)) accepts some of
 them. Mail so accepted is mostly shown with less (a multipart without its
-parts, for instance) and its sender may show as unverified. The header
-section defects are the exception:
-
-- with `MissingHeaderBodySeparatorDefect`, the lines after the bad one are
-  shown as body, though rspamd may have read them as headers;
-- with `FirstHeaderLineIsContinuationDefect`, the sender's first line is
-  folded into our `Received` header.
+parts, for instance) and its sender may show as unverified. The exception
+is `FirstHeaderLineIsContinuationDefect`: the sender's first line is
+folded into our `Received` header. With `MissingHeaderBodySeparatorDefect`,
+the line that is no field is skipped with its folded lines, as rspamd
+skips it, and the fields after it are read. dkimpy refuses such a
+message, so the native sender checks count none of its DKIM signatures.
 
 `/submit/` refuses all of `REFUSABLE_DEFECTS` whatever the setting, and
 also what no composer writes: a Content-Type, Content-Transfer-Encoding or

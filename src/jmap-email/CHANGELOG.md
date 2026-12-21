@@ -21,11 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lenient=`. A present address field with no address gives `[]`, not
   `null`. `is_valid_addr_spec` refuses `=?` and `?=`.
 - **Breaking:** header sections are read here, as DKIM verifiers read
-  them (white space before the colon is read; a lone CR is a space). A
+  them (white space before the colon is read; a lone CR is a space),
+  except a line that is no field: it is skipped with its folded lines, as
+  rspamd skips it, and no longer starts the body. A
   raw header byte that is not UTF-8 is U+FFFD, as rspamd reads it, no
   longer the whole value read as Latin-1.
 - Encoded words are decoded only as RFC 2047 writes them, in a charset of
-  `jmap_email.charsets`; otherwise they are kept as written. A value with
+  `jmap_email.charsets`, or with spaces in Q text, as every reader decodes
+  them; otherwise they are kept as written. A value with
   a `=?` outside words shows none of its words, as rspamd. Controls in
   decoded header values are `?`, as rspamd shows them; subjects and
   display names are on one line, without bidi controls.

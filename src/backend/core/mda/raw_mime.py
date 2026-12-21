@@ -12,9 +12,10 @@ def remove_return_path(raw_email: bytes) -> bytes:
     included: only the delivering MTA writes one (RFC 5321 §4.4), and Postfix
     and Exim remove a sender's.
 
-    The header section is read as ``jmap_email`` reads it: a lone CR is a
-    space, an mbox ``From `` line is skipped, and an empty line or any other
-    line that is no field ends it. Nothing is removed when a bare LF ends a
+    The header section is read as ``jmap_email`` reads it under the fields
+    we add on top: a lone CR is a space, an empty line ends it, and any
+    other line that is no field (an mbox ``From `` line included) is skipped
+    with the folded lines under it. Nothing is removed when a bare LF ends a
     line of it: a field read otherwise stays, and two Return-Path fields are
     refused (``header_refusal``). No line of the body is ever removed.
 
@@ -30,15 +31,14 @@ def remove_return_path(raw_email: bytes) -> bytes:
         content = raw_email[pos:end].removesuffix(b"\r\n").replace(b"\r", b" ")
         if b"\n" in content:
             return raw_email
+        if not content:
+            break
         if content[:1] in (b" ", b"\t"):
             drop = dropping
         elif (field := _FIELD.match(content)) is not None:
             drop = dropping = field[1].lower() == b"return-path"
-        elif content.startswith(b"From "):
-            # Folded lines after it still belong to the field before it.
-            drop = False
         else:
-            break
+            drop = dropping = False
         if drop:
             parts.append(raw_email[start:pos])
             start = end

@@ -1,4 +1,4 @@
-"""The top-level header section, read as DKIM verifiers read it.
+"""The top-level header section.
 
 Where a field starts and ends is decided here; Python's email package only
 holds the fields read:
@@ -6,8 +6,10 @@ holds the fields read:
 - Lines end at CRLF or LF. A lone CR is text, as for dkimpy and OpenDKIM.
 - A field name may be followed by white space before its colon (RFC 5322
   §4.5 obsolete syntax, which receivers must still read).
-- A line that is neither a field, a folded line nor an mbox ``From `` line
-  ends the section and starts the body, as in Postfix and the stdlib.
+- A line that is neither a field nor a folded line is skipped with the
+  folded lines under it, as rspamd skips it. Before any field, in a message
+  with no empty line, it starts the body instead: rspamd then reads the
+  whole message as body.
 
 The defects name the places where another reader takes the section
 differently.
@@ -53,6 +55,11 @@ def read_header_section(
     defects: list[str] = []
     pos = 0
     size = len(raw)
+    # Whether the last line that is not a folded line was skipped: rspamd
+    # skips the folded lines under it too.
+    skipping = False
+    # Whether an empty line ends the section, looked up once.
+    has_end: bool | None = None
     while pos < size:
         eol = raw.find(b"\n", pos)
         end = size if eol < 0 else eol + 1
@@ -67,9 +74,9 @@ def read_header_section(
             content = _LONE_CR_RE.sub(b" ", content)
             line = content + line_end
         if content[:1] in b" \t":
-            if fields:
+            if fields and not skipping:
                 fields[-1][1].append(line)
-            else:
+            elif not skipping:
                 # rspamd reads it as a field; the stdlib and dkimpy do not.
                 defects.append("FirstHeaderLineIsContinuationDefect")
         elif (field := _FIELD_RE.match(content)) is not None:
@@ -81,13 +88,22 @@ def read_header_section(
                 # line: a signer would sign the message without it.
                 defects.append("WhiteSpaceBeforeColonDefect")
             fields.append((field.group(1), [content[field.end() :] + line_end]))
+            skipping = False
         elif content.startswith(b"From "):
             # An mbox envelope line: every reader skips it.
             if fields:
                 defects.append("MisplacedEnvelopeHeaderDefect")
+            skipping = True
         else:
+            # dkimpy refuses the message, the stdlib and Postfix start the
+            # body here.
             defects.append("MissingHeaderBodySeparatorDefect")
-            break
+            if not fields:
+                if has_end is None:
+                    has_end = b"\n\n" in raw[pos:] or b"\n\r\n" in raw[pos:]
+                if not has_end:
+                    break
+            skipping = True
         pos = end
     stored = [stored_field(name, b"".join(lines)) for name, lines in fields]
     # Each named once, however many lines have it.

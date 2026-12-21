@@ -4814,6 +4814,15 @@ class TestSubjectCleaning:
             ("שלום‏!", "שלום‏!"),
             ("a  b", "a  b"),
             ("a\r\n b", "a b"),
+            # A fold in a Q word with spaces is a space, as rspamd reads it;
+            # mail-parser drops it.
+            (
+                "=?UTF-8?Q?mise en ligne d'un\r\n document?=",
+                "mise en ligne d'un document",
+            ),
+            ("=?UTF-8?Q?a\r\n\tb?=", "a b"),
+            # A tab in a Q word: rspamd leaves it as written.
+            ("=?UTF-8?Q?a\tb?=", "=?UTF-8?Q?a b?="),
         ],
     )
     def test_cleaned(self, header, expected):
@@ -4917,7 +4926,8 @@ class TestPartType:
 
 
 class TestHeaderSection:
-    """The top-level header section is read as DKIM verifiers read it."""
+    """The top-level header section is read as DKIM verifiers read it, but
+    for a line that is no field, skipped as rspamd skips it."""
 
     @staticmethod
     def _parse(raw: bytes) -> dict:
@@ -4986,20 +4996,126 @@ class TestHeaderSection:
 
     @pytest.mark.parametrize(
         "line",
-        [b"not a header", b": no name", b"\xef\xbb\xbfX-A: v", b"X\x80: v"],
+        [b"not a header", b": no name", b"\xef\xbb\xbfX-A: v", b"X\x80: v", b"?="],
     )
-    def test_a_line_that_is_not_a_field_ends_the_section(self, line):
+    def test_a_line_that_is_not_a_field_is_skipped(self, line):
+        """rspamd skips it and reads the fields after it."""
         parsed = self._parse(
             b"From: a@x.example\r\n" + line + b"\r\nSubject: s\r\n\r\nbody\r\n"
         )
-        assert parsed["subject"] is None
-        assert [h["name"] for h in parsed["headers"]] == ["From"]
-        if b"\x80" in line:
-            # No UTF-8 and no charset: read in the fallback charset.
-            assert self._body(parsed).startswith("X\N{EURO SIGN}: v")
-        else:
-            assert self._body(parsed).startswith(line.decode()[:4])
-        assert "MissingHeaderBodySeparatorDefect" in parsed["_ext"]["defects"]
+        assert parsed["subject"] == "s"
+        assert [h["name"] for h in parsed["headers"]] == ["From", "Subject"]
+        assert self._body(parsed) == "body\n"
+        assert parsed["_ext"]["defects"] == ["MissingHeaderBodySeparatorDefect"]
+
+    @pytest.mark.parametrize(
+        "line", [b"not a field", b"From x@y.example Mon Jan  1 00:00:00 2026"]
+    )
+    def test_folded_lines_under_a_skipped_line_are_skipped(self, line):
+        """rspamd does not fold them into the field above."""
+        fields, body, _ = read_header_section(
+            b"Subject: s\r\n" + line + b"\r\n folded\r\n\tFrom: e@y\r\nTo: b@x\r\n\r\nb"
+        )
+        assert (fields, body) == ([("Subject", "s"), ("To", "b@x")], b"b")
+
+    def test_lines_that_are_not_fields_are_skipped_before_the_first(self):
+        fields, body, defects = read_header_section(
+            b"not a field\r\n folded\r\nnor this\r\nFrom: a@x\r\n\r\nb"
+        )
+        assert (fields, body) == ([("From", "a@x")], b"b")
+        assert defects == ["MissingHeaderBodySeparatorDefect"]
+
+    @pytest.mark.parametrize(
+        "raw,fields,body",
+        [
+            (
+                b"From: a@x\nnot a field\nSubject: s\n",
+                [("From", "a@x"), ("Subject", "s")],
+                b"",
+            ),
+            (b"not a field\nSubject: s\n", [], b"not a field\nSubject: s\n"),
+        ],
+    )
+    def test_with_no_empty_line_the_first_line_decides(self, raw, fields, body):
+        """rspamd reads such a message as all header when its first line is a
+        field, else as all body."""
+        read, rest, defects = read_header_section(raw)
+        assert (read, rest) == (fields, body)
+        assert defects == ["MissingHeaderBodySeparatorDefect"]
+
+    def test_a_line_break_in_an_encoded_word_hides_no_part(self):
+        """Some Outlook exports break a subject with a bare LF inside an
+        encoded word, and leave its "?=" alone on the next line."""
+        raw = (
+            b"From: <a@x.example>\r\n"
+            b"Subject: =?UTF-8?Q?Notification_du?=\r\n"
+            b"\t=?UTF-8?Q?_projet_La_Ru=C3=A9e\n"
+            b"?=\r\n"
+            b"Date: Tue, 23 Sep 2025 10:43:23 +0200\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="b1"\r\n'
+            b"\r\n"
+            b"--b1\r\n"
+            b"Content-Type: text/html; charset=UTF-8\r\n"
+            b"\r\n"
+            b"<p>Madame, Monsieur,</p>\r\n"
+            b"--b1\r\n"
+            b'Content-Type: application/pdf; name="formulaire.pdf"\r\n'
+            b'Content-Disposition: attachment; filename="formulaire.pdf"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            b"JVBERi0xLjQK\r\n"
+            b"--b1--\r\n"
+        )
+        parsed = self._parse(raw)
+        assert parsed["sentAt"] == "2025-09-23T10:43:23+02:00"
+        assert [p["type"] for p in parsed["htmlBody"]] == ["text/html"]
+        assert [p["name"] for p in parsed["attachments"]] == ["formulaire.pdf"]
+        # A "=?" not closed: the value is shown without its words, as rspamd
+        # shows it.
+        assert parsed["subject"] == "=?UTF-8?Q?_projet_La_Ru=C3=A9e"
+        assert parsed["_ext"]["defects"] == ["MissingHeaderBodySeparatorDefect"]
+
+    @pytest.mark.parametrize(
+        "subject,shown,defects",
+        [
+            # A bare LF before the "?=" of the only word.
+            (
+                b"=?UTF-8?Q?Accus=C3=A9_r=C3=A9ception\n?=",
+                "=?UTF-8?Q?Accus=C3=A9_r=C3=A9ception",
+                ["MissingHeaderBodySeparatorDefect"],
+            ),
+            # In a last word holding nothing but the LF: the words before are
+            # lost with it, as rspamd loses them.
+            (
+                b"=?utf-8?Q?=C3=89volution_r=C3=A9glementaire?=\r\n"
+                b"\t=?utf-8?Q?_communale?=\r\n\t=?utf-8?Q?\n?=",
+                "=?utf-8?Q?",
+                ["MissingHeaderBodySeparatorDefect"],
+            ),
+            # A tab before the "?=": rspamd leaves the word as written.
+            (
+                b"=?Windows-1252?Q?Relev=E9_des_compteurs\t?=",
+                "=?Windows-1252?Q?Relev=E9_des_compteurs ?=",
+                [],
+            ),
+            # Spaces in the word, as DGFiP writes them.
+            (
+                b"=?UTF-8?Q?FISCALITE LOCALE - Mise en ligne d'un document?=",
+                "FISCALITE LOCALE - Mise en ligne d'un document",
+                [],
+            ),
+        ],
+    )
+    def test_subjects_as_exported_or_sent(self, subject, shown, defects):
+        parsed = self._parse(
+            b"From: a@x.example\r\nSubject: " + subject + b"\r\n"
+            b"Date: Wed, 18 Sep 2024 09:51:29 +0200\r\n\r\nbody\r\n"
+        )
+        assert parsed["subject"] == shown
+        assert [h["name"] for h in parsed["headers"]] == ["From", "Subject", "Date"]
+        assert parsed["sentAt"] == "2024-09-18T09:51:29+02:00"
+        assert parsed["_ext"]["defects"] == defects
 
     def test_mbox_lines_are_skipped(self):
         parsed = self._parse(
@@ -5041,10 +5157,6 @@ class TestHeaderSection:
         read, body, defects = read_header_section(raw)
         assert (read, body) == (fields, raw[split:])
         assert not defects
-
-    def test_the_body_starts_at_a_line_that_is_not_a_field(self):
-        fields, body, _ = read_header_section(b"From: a@x\nnot a field\nmore\n")
-        assert (fields, body) == ([("From", "a@x")], b"not a field\nmore\n")
 
 
 class TestTransferEncoding:
@@ -5212,12 +5324,25 @@ class TestDisplayNameBidi:
             # White space is one space, as subjects.
             ("=?utf-8?q?Pay=0A=0BPal?=", "Pay Pal"),
             ('"Pay\tPal"', "Pay Pal"),
+            # Spaces in a Q word, as rspamd and mail-parser read them.
+            ("=?utf-8?Q?Jean Dupont?=", "Jean Dupont"),
+            ('"=?utf-8?Q?Jean Dupont?="', "Jean Dupont"),
         ],
     )
     def test_controls(self, name, expected):
         raw = f"To: {name} <b@x.example>\r\n\r\nx\r\n"
         parsed = _parse(raw.encode())
         assert parsed["to"] == [{"name": expected, "email": "b@x.example"}]
+
+    def test_an_address_in_a_q_word_with_spaces_gives_no_sender(self):
+        """rspamd reads two senders, mail-parser one with b@ in its name: the
+        entry holds two angle-addrs, so it gives none."""
+        parsed = parse_email(
+            b"From: =?utf-8?Q?Jean <b@evil.example> Dupont?= <a@x.example>\r\n"
+            b"Subject: s\r\n\r\nx\r\n"
+        )
+        assert parsed is not None
+        assert parsed["from"] == []
 
 
 class TestSentAtUnknownZone:

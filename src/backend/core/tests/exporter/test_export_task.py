@@ -1674,24 +1674,45 @@ def test_strip_stale_headers_drops_a_cr_led_fold_of_a_stripped_header():
 @pytest.mark.parametrize(
     ("raw", "stripped"),
     [
-        # An mbox line is skipped by the parser: the folds after it are
-        # still the stripped header's.
+        # The parser skips an mbox line or one that is no field, with the
+        # folds under it, and reads the fields after it.
         (
             b"Subject: s\nStatus: RO\nFrom x\n fold\n\rcr\n\nbody\n",
-            b"Subject: s\nFrom x\n\nbody\n",
+            b"Subject: s\nFrom x\n fold\n\rcr\n\nbody\n",
         ),
-        # The parser ends the headers at a line that is no field: the rest
-        # is body, kept.
         (
             b"Subject: s\nno field\nStatus: RO\n\nbody\n",
-            b"Subject: s\nno field\nStatus: RO\n\nbody\n",
+            b"Subject: s\nno field\n\nbody\n",
         ),
+        (b"no field\nStatus: RO\n\nbody\n", b"no field\n\nbody\n"),
+        # With no empty line, the parser reads the message from a first line
+        # that is no field as body: an empty line keeps it so.
+        (b"no field\nStatus: RO\n", b"\nno field\nStatus: RO\n"),
+        (b" fold\nno field\r\nStatus: RO", b"\r\nno field\r\nStatus: RO"),
+        (b"From x\nno field", b"From x\n\nno field"),
         # A lone CR before the colon is a space to the parser.
         (b"Status\r: RO\nSubject: s\n\nbody\n", b"Subject: s\n\nbody\n"),
     ],
 )
 def test_strip_stale_headers_reads_lines_as_the_parser(raw, stripped):
     assert _strip_stale_headers(raw) == stripped
+
+
+@pytest.mark.parametrize(
+    ("raw", "body"),
+    [
+        (b"Subject: s\nno field\nX-Gmail-Labels: Trash, Starred\n\nbody\n", "body\n"),
+        (b"no field\nX-Gmail-Labels: Trash\n", "no field\nX-Gmail-Labels: Trash\n"),
+    ],
+)
+def test_a_line_that_is_no_field_hides_no_stale_header(raw, body):
+    """Under the injected headers, the parser skips a line that is no field
+    and reads the fields after it, unless the message was all body."""
+    exported, (imported_labels, imported_flags) = reimport_flags(raw, is_unread=True)
+    assert imported_labels == set()
+    assert imported_flags == {"is_unread": True}
+    parsed = parse_email(exported)
+    assert parsed["bodyValues"][parsed["textBody"][0]["partId"]]["value"] == body
 
 
 def test_strip_stale_headers_two_lone_crs_do_not_end_the_headers():

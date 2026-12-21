@@ -247,6 +247,13 @@ def subject():
         b"a\r\n b",
         encoded_word(b"hello", b"utf-7"),
         encoded_word(b"a b") + b"x" + encoded_word(b"c"),
+        # White space written as is in Q text, which RFC 2047 forbids.
+        b"=?utf-8?Q?caf=C3=A9 au lait?=",
+        b"=?utf-8?Q?a\tb?=",
+        b"=?utf-8?Q?a\r\n b?=",
+        # As some Outlook exports break it: the next line is no field.
+        b"=?utf-8?Q?a_b\n?=",
+        encoded_word(b"a") + b"\r\n\t=?utf-8?Q?\n?=",
     )
 
 
