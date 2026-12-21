@@ -63,7 +63,7 @@ def fixture_draft_message(thread, mailbox):
     """A draft message in the editable thread."""
     return factories.MessageFactory(
         thread=thread,
-        sender=factories.ContactFactory(mailbox=mailbox),
+        sender=factories.CorrespondentFactory(mailbox=mailbox),
         is_draft=True,
         subject="Draft under race",
     )
@@ -97,10 +97,12 @@ def locked_message_fetches(queries):
 
 def test_put_draft_on_finalized_message_returns_404(client, mailbox, finalized_message):
     """An autosave landing after the send finalized the message gets a 404."""
-    to_contact = factories.ContactFactory(mailbox=mailbox, email="to@example.com")
+    to_correspondent = factories.CorrespondentFactory(
+        mailbox=mailbox, email="to@example.com"
+    )
     recipient = factories.MessageRecipientFactory(
         message=finalized_message,
-        contact=to_contact,
+        correspondent=to_correspondent,
         type=enums.MessageRecipientTypeChoices.TO,
     )
 

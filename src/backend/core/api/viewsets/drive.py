@@ -15,7 +15,6 @@ from drf_spectacular.utils import (
     extend_schema,
     inline_serializer,
 )
-from lasuite.oidc_login.decorators import refresh_oidc_access_token
 from rest_framework import permissions, serializers, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -23,6 +22,7 @@ from rest_framework.views import APIView
 from core import models
 from core.api import utils
 from core.api.serializers import PartialDriveItemSerializer
+from core.authentication.tokens import refresh_oidc_access_token
 from core.services.attachments import get_attachment_display_name
 
 logger = logging.getLogger(__name__)

@@ -417,7 +417,7 @@ def _mailbox_autocomplete_widget():
 
     An instance can hold thousands of mailboxes, so neither field may render
     the full list: the endpoint searches server-side on ``MailboxAdmin``'s
-    ``search_fields`` (local part, domain name, contact name and email).
+    ``search_fields`` (local part, domain name, correspondent name and email).
     """
     return AutocompleteSelect(_MAILBOX_FK, admin.site)
 
@@ -454,14 +454,25 @@ class MailboxAdmin(admin.ModelAdmin):
     """Admin class for the Mailbox model"""
 
     inlines = [MailboxAccessInline]
-    list_display = ("__str__", "is_identity", "contact", "alias_of", "updated_at")
+    list_display = (
+        "__str__",
+        "is_identity",
+        "own_correspondent",
+        "alias_of",
+        "updated_at",
+    )
     list_filter = ("is_identity", "created_at", "updated_at")
-    search_fields = ("local_part", "domain__name", "contact__name", "contact__email")
+    search_fields = (
+        "local_part",
+        "domain__name",
+        "own_correspondent__name",
+        "own_correspondent__email",
+    )
     # Alphabetical rather than the model's "-created_at": this drives both the
     # changelist and the autocomplete endpoint the export form searches against.
     ordering = ("domain__name", "local_part")
     actions = [reset_keycloak_password_action]
-    autocomplete_fields = ("domain", "contact", "alias_of")
+    autocomplete_fields = ("domain", "own_correspondent", "alias_of")
     change_form_template = "admin/core/mailbox/change_form.html"
     readonly_fields = ("throttle_status_display",)
 
@@ -477,7 +488,7 @@ class MailboxAdmin(admin.ModelAdmin):
         return (
             super()
             .get_queryset(request)
-            .select_related("domain", "contact", "alias_of")
+            .select_related("domain", "own_correspondent", "alias_of")
         )
 
     def get_urls(self):
@@ -1200,9 +1211,9 @@ class MessageRecipientInline(admin.TabularInline):
     """Inline class for the MessageRecipient model"""
 
     model = models.MessageRecipient
-    autocomplete_fields = ("contact",)
+    autocomplete_fields = ("correspondent",)
     fields = (
-        "contact",
+        "correspondent",
         "type",
         "delivery_status",
         "delivery_message",
@@ -1211,7 +1222,7 @@ class MessageRecipientInline(admin.TabularInline):
     )
 
     def get_queryset(self, request):
-        return super().get_queryset(request).select_related("contact")
+        return super().get_queryset(request).select_related("correspondent")
 
 
 @admin.register(models.Attachment)
@@ -1343,9 +1354,9 @@ class MessageAdmin(admin.ModelAdmin):
         return redirect("..")
 
 
-@admin.register(models.Contact)
-class ContactAdmin(admin.ModelAdmin):
-    """Admin class for the Contact model"""
+@admin.register(models.Correspondent)
+class CorrespondentAdmin(admin.ModelAdmin):
+    """Admin class for the Correspondent model"""
 
     list_display = ("id", "name", "email", "mailbox")
     list_select_related = ("mailbox",)
@@ -1361,7 +1372,7 @@ class MessageRecipientAdmin(admin.ModelAdmin):
     list_display = (
         "id",
         "message",
-        "contact",
+        "correspondent",
         "type",
         "delivery_status",
         "delivered_at",
@@ -1371,16 +1382,16 @@ class MessageRecipientAdmin(admin.ModelAdmin):
     list_filter = ("delivery_status", "type", "delivered_at", "created_at")
     search_fields = (
         "message__subject",
-        "contact__name",
-        "contact__email",
+        "correspondent__name",
+        "correspondent__email",
         "delivery_message",
     )
-    autocomplete_fields = ("contact",)
+    autocomplete_fields = ("correspondent",)
     raw_id_fields = ("message",)
 
     def get_queryset(self, request):
         """Optimize queryset with select_related for better performance"""
-        return super().get_queryset(request).select_related("message", "contact")
+        return super().get_queryset(request).select_related("message", "correspondent")
 
 
 @admin.register(models.Label)

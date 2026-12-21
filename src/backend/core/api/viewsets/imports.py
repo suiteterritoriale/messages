@@ -504,7 +504,7 @@ class AdminMailDomainImportViewSet(mixins.ListModelMixin, viewsets.GenericViewSe
             )
 
         queryset = self._domain_runs().select_related(
-            "mailbox__domain", "mailbox__contact", "user"
+            "mailbox__domain", "mailbox__own_correspondent", "user"
         )
         if statuses:
             matching = Q()

@@ -78,6 +78,15 @@ logger = logging.getLogger(__name__)
                 default=list,
                 help_text="List of BCC recipient email addresses",
             ),
+            "recipientNames": drf_serializers.DictField(
+                child=drf_serializers.CharField(allow_blank=True),
+                required=False,
+                help_text=(
+                    "Names known for some recipients, by email address (e.g. "
+                    "the address book entry they were picked from). Only "
+                    "given to the addresses the mailbox has no name for yet."
+                ),
+            ),
             "attachments": drf_serializers.ListField(
                 child=drf_serializers.DictField(),
                 required=False,
@@ -181,6 +190,7 @@ class DraftMessageView(APIView):
         - to: list[str] (optional)
         - cc: list[str] (optional)
         - bcc: list[str] (optional)
+        - recipientNames: dict[str, str] (optional, names by recipient email)
         - attachmentIds: list[str] (optional, IDs of previously uploaded blobs)
         - signatureId: str (optional, ID of the signature template to use)
         Return newly created draft message
@@ -191,6 +201,7 @@ class DraftMessageView(APIView):
         - to: list[str] (optional)
         - cc: list[str] (optional)
         - bcc: list[str] (optional)
+        - recipientNames: dict[str, str] (optional, names by recipient email)
         - attachmentIds: list[str] (optional, IDs of previously uploaded blobs)
         - signatureId: str (optional, ID of the signature template to use)
         Return updated draft message
@@ -252,6 +263,7 @@ class DraftMessageView(APIView):
             attachments=request.data.get("attachments", []),
             signature_id=request.data.get("signatureId"),
             user=request.user,
+            recipient_names=request.data.get("recipientNames"),
         )
 
         # Re-query with read-state annotation for accurate is_unread

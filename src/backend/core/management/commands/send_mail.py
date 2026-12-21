@@ -121,7 +121,7 @@ class Command(BaseCommand):
             from_email = "noreply@localhost"  # Default fallback
 
         from_name = (
-            sender_mailbox.contact.name if sender_mailbox else None
+            sender_mailbox.own_correspondent.name if sender_mailbox else None
         ) or address_local_part(from_email)
 
         # Domain-only in logs to avoid PII leakage; the full address is

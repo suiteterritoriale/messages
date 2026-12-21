@@ -575,7 +575,9 @@ class TestRunPst:
 
             message = models.Message.objects.get(channel=channel)
             assert message.sender.email == "from@domain.com"
-            recipient_emails = sorted(r.contact.email for r in message.recipients.all())
+            recipient_emails = sorted(
+                r.correspondent.email for r in message.recipients.all()
+            )
             assert "to1@domain.com" in recipient_emails
             assert "cc1@domain.com" in recipient_emails
         finally:
@@ -892,7 +894,7 @@ class TestRunImap:
         )
         assert success == 1
         message = models.Message.objects.get(channel=channel)
-        emails = [r.contact.email for r in message.recipients.all()]
+        emails = [r.correspondent.email for r in message.recipients.all()]
         assert len(emails) == len(set(emails))
         assert (
             message.recipients.filter(type=enums.MessageRecipientTypeChoices.TO).count()

@@ -34,33 +34,33 @@ class TestRetryMessagesTask:
     @pytest.fixture
     def message_with_recipients(self, mailbox_sender, thread):
         """Create a message with recipients in various delivery states."""
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="Test Retry Message",
         )
 
         # Create recipients with different delivery statuses
-        to_contact = factories.ContactFactory(
+        to_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="to@example.com"
         )
-        cc_contact = factories.ContactFactory(
+        cc_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="cc@example.com"
         )
-        bcc_contact = factories.ContactFactory(
+        bcc_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="bcc@example.com"
         )
-        internal_contact = factories.ContactFactory(
+        internal_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="internal@example.com"
         )
 
         # Recipient with RETRY status
         factories.MessageRecipientFactory(
             message=message,
-            contact=to_contact,
+            correspondent=to_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
             delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
             retry_at=timezone.now() - timezone.timedelta(minutes=1),  # Ready for retry
@@ -70,7 +70,7 @@ class TestRetryMessagesTask:
         # Recipient with null delivery_status (failed mid-route)
         factories.MessageRecipientFactory(
             message=message,
-            contact=cc_contact,
+            correspondent=cc_correspondent,
             type=models.MessageRecipientTypeChoices.CC,
             delivery_status=None,  # This simulates prepare_message() done but no send
             retry_at=None,
@@ -80,7 +80,7 @@ class TestRetryMessagesTask:
         # Recipient with SENT_EXTERNAL status (should not be retried)
         factories.MessageRecipientFactory(
             message=message,
-            contact=bcc_contact,
+            correspondent=bcc_correspondent,
             type=models.MessageRecipientTypeChoices.BCC,
             delivery_status=enums.MessageDeliveryStatusChoices.SENT_EXTERNAL,
             delivered_at=timezone.now(),
@@ -89,7 +89,7 @@ class TestRetryMessagesTask:
         # Recipient with SENT_INTERNAL status (delivered-class, should not be retried)
         factories.MessageRecipientFactory(
             message=message,
-            contact=internal_contact,
+            correspondent=internal_correspondent,
             type=models.MessageRecipientTypeChoices.BCC,
             delivery_status=enums.MessageDeliveryStatusChoices.SENT_INTERNAL,
             delivered_at=timezone.now(),
@@ -100,10 +100,10 @@ class TestRetryMessagesTask:
     @pytest.fixture
     def draft_message(self, mailbox_sender, thread):
         """Create a draft message (should not be retryable)."""
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=True,  # Still a draft
             is_sender=True,
             subject="Draft Message",
@@ -184,22 +184,22 @@ class TestRetryMessagesTask:
 
     def test_retry_no_messages_ready(self, mailbox_sender, thread):
         """Test retry when no messages are ready for retry."""
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="No Retry Message",
         )
 
         # Create recipients that are not ready for retry
-        to_contact = factories.ContactFactory(
+        to_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="to@example.com"
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=to_contact,
+            correspondent=to_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
             delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
             retry_at=timezone.now() + timezone.timedelta(hours=1),  # Not ready yet
@@ -221,10 +221,10 @@ class TestRetryMessagesTask:
         self, mock_send_message, mailbox_sender, thread
     ):
         """Test retry when send_message_task() failed mid-route (null delivery_status)."""
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             sent_at=timezone.now() - timezone.timedelta(minutes=1),
@@ -232,16 +232,16 @@ class TestRetryMessagesTask:
         )
 
         # Create recipients with null delivery_status (simulating prepare_message() done but no send)
-        to_contact = factories.ContactFactory(
+        to_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="to@example.com"
         )
-        cc_contact = factories.ContactFactory(
+        cc_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="cc@example.com"
         )
 
         factories.MessageRecipientFactory(
             message=message,
-            contact=to_contact,
+            correspondent=to_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
             delivery_status=None,  # Null status - prepare_message() done but no send
             retry_at=None,
@@ -250,7 +250,7 @@ class TestRetryMessagesTask:
 
         factories.MessageRecipientFactory(
             message=message,
-            contact=cc_contact,
+            correspondent=cc_correspondent,
             type=models.MessageRecipientTypeChoices.CC,
             delivery_status=None,  # Null status - prepare_message() done but no send
             retry_at=None,
@@ -274,27 +274,27 @@ class TestRetryMessagesTask:
     @patch("core.mda.outbound_tasks.send_message")
     def test_retry_timing_respect(self, mock_send_message, mailbox_sender, thread):
         """Test that retry respects retry timing (retry_at field)."""
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="Timing Test Message",
         )
 
         # Create recipients with different retry timing
-        ready_contact = factories.ContactFactory(
+        ready_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="ready@example.com"
         )
-        not_ready_contact = factories.ContactFactory(
+        not_ready_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="notready@example.com"
         )
 
         # Recipient ready for retry
         factories.MessageRecipientFactory(
             message=message,
-            contact=ready_contact,
+            correspondent=ready_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
             delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
             retry_at=timezone.now() - timezone.timedelta(minutes=1),  # Ready
@@ -304,7 +304,7 @@ class TestRetryMessagesTask:
         # Recipient not ready for retry yet
         factories.MessageRecipientFactory(
             message=message,
-            contact=not_ready_contact,
+            correspondent=not_ready_correspondent,
             type=models.MessageRecipientTypeChoices.CC,
             delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
             retry_at=timezone.now() + timezone.timedelta(hours=1),  # Not ready yet
@@ -329,22 +329,24 @@ class TestRetryMessagesTask:
         # Create multiple messages
         messages = []
         for i in range(5):
-            sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+            sender_correspondent = factories.CorrespondentFactory(
+                mailbox=mailbox_sender
+            )
             message = factories.MessageFactory(
                 thread=thread,
-                sender=sender_contact,
+                sender=sender_correspondent,
                 is_draft=False,
                 is_sender=True,
                 subject=f"Batch Test Message {i}",
             )
 
             # Add recipients ready for retry
-            to_contact = factories.ContactFactory(
+            to_correspondent = factories.CorrespondentFactory(
                 mailbox=mailbox_sender, email=f"to{i}@example.com"
             )
             factories.MessageRecipientFactory(
                 message=message,
-                contact=to_contact,
+                correspondent=to_correspondent,
                 type=models.MessageRecipientTypeChoices.TO,
                 delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
                 retry_at=timezone.now() - timezone.timedelta(minutes=1),
@@ -374,33 +376,33 @@ class TestRetryMessagesTask:
         self, mock_send_message, mailbox_sender, thread
     ):
         """Test retry with recipients in various delivery states."""
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="Mixed Status Message",
         )
 
         # Create recipients with different statuses
-        retry_contact = factories.ContactFactory(
+        retry_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="retry@example.com"
         )
-        null_contact = factories.ContactFactory(
+        null_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="null@example.com"
         )
-        sent_contact = factories.ContactFactory(
+        sent_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="sent@example.com"
         )
-        failed_contact = factories.ContactFactory(
+        failed_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="failed@example.com"
         )
 
         # RETRY status - ready for retry
         factories.MessageRecipientFactory(
             message=message,
-            contact=retry_contact,
+            correspondent=retry_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
             delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
             retry_at=timezone.now() - timezone.timedelta(minutes=1),
@@ -410,7 +412,7 @@ class TestRetryMessagesTask:
         # NULL status - failed mid-route
         factories.MessageRecipientFactory(
             message=message,
-            contact=null_contact,
+            correspondent=null_correspondent,
             type=models.MessageRecipientTypeChoices.CC,
             delivery_status=None,
             retry_at=None,
@@ -420,7 +422,7 @@ class TestRetryMessagesTask:
         # SENT status - should not be retried
         factories.MessageRecipientFactory(
             message=message,
-            contact=sent_contact,
+            correspondent=sent_correspondent,
             type=models.MessageRecipientTypeChoices.CC,
             delivery_status=enums.MessageDeliveryStatusChoices.SENT_EXTERNAL,
             delivered_at=timezone.now(),
@@ -429,7 +431,7 @@ class TestRetryMessagesTask:
         # FAILED status - should not be retried
         factories.MessageRecipientFactory(
             message=message,
-            contact=failed_contact,
+            correspondent=failed_correspondent,
             type=models.MessageRecipientTypeChoices.BCC,
             delivery_status=enums.MessageDeliveryStatusChoices.FAILED,
             delivery_message="Permanent failure",
@@ -455,27 +457,27 @@ class TestRetryMessagesTask:
         self, mock_send_message, mailbox_sender, thread
     ):
         """Test retry when message has no recipients ready for retry."""
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="No Retryable Recipients Message",
         )
 
         # Create recipients that are not retryable
-        sent_contact = factories.ContactFactory(
+        sent_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="sent@example.com"
         )
-        failed_contact = factories.ContactFactory(
+        failed_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="failed@example.com"
         )
 
         # SENT status - should not be retried
         factories.MessageRecipientFactory(
             message=message,
-            contact=sent_contact,
+            correspondent=sent_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
             delivery_status=enums.MessageDeliveryStatusChoices.SENT_EXTERNAL,
             delivered_at=timezone.now(),
@@ -484,7 +486,7 @@ class TestRetryMessagesTask:
         # FAILED status - should not be retried
         factories.MessageRecipientFactory(
             message=message,
-            contact=failed_contact,
+            correspondent=failed_correspondent,
             type=models.MessageRecipientTypeChoices.CC,
             delivery_status=enums.MessageDeliveryStatusChoices.FAILED,
             delivery_message="Permanent failure",
@@ -507,27 +509,27 @@ class TestRetryMessagesTask:
         self, mock_send_message, mailbox_sender, thread
     ):
         """Test retry when message_ids list is empty."""
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
 
         # Create a message that could be retried but do not include it in the message_ids list
         # It should be not processed
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             subject="A Message without delivery status",
         )
 
         # Create one recipient with no delivery status
-        sent_contact = factories.ContactFactory(
+        sent_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="sent@example.com"
         )
 
         # SENT status - should not be retried
         factories.MessageRecipientFactory(
             message=message,
-            contact=sent_contact,
+            correspondent=sent_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
 
@@ -551,22 +553,24 @@ class TestRetryMessagesTask:
         # Create 5 messages with retryable recipients
         messages = []
         for i in range(5):
-            sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+            sender_correspondent = factories.CorrespondentFactory(
+                mailbox=mailbox_sender
+            )
             message = factories.MessageFactory(
                 thread=thread,
-                sender=sender_contact,
+                sender=sender_correspondent,
                 is_draft=False,
                 is_sender=True,
                 subject=f"Batch State Test Message {i}",
             )
 
             # Add recipients ready for retry
-            to_contact = factories.ContactFactory(
+            to_correspondent = factories.CorrespondentFactory(
                 mailbox=mailbox_sender, email=f"to_state{i}@example.com"
             )
             factories.MessageRecipientFactory(
                 message=message,
-                contact=to_contact,
+                correspondent=to_correspondent,
                 type=models.MessageRecipientTypeChoices.TO,
                 delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
                 retry_at=timezone.now() - timezone.timedelta(minutes=1),
@@ -618,21 +622,23 @@ class TestRetryMessagesTask:
         # Create 10 messages with retryable recipients
         messages = []
         for i in range(10):
-            sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+            sender_correspondent = factories.CorrespondentFactory(
+                mailbox=mailbox_sender
+            )
             message = factories.MessageFactory(
                 thread=thread,
-                sender=sender_contact,
+                sender=sender_correspondent,
                 is_draft=False,
                 is_sender=True,
                 subject=f"No Per-Message Update Test {i}",
             )
 
-            to_contact = factories.ContactFactory(
+            to_correspondent = factories.CorrespondentFactory(
                 mailbox=mailbox_sender, email=f"to_noupdate{i}@example.com"
             )
             factories.MessageRecipientFactory(
                 message=message,
-                contact=to_contact,
+                correspondent=to_correspondent,
                 type=models.MessageRecipientTypeChoices.TO,
                 delivery_status=enums.MessageDeliveryStatusChoices.RETRY,
                 retry_at=timezone.now() - timezone.timedelta(minutes=1),
@@ -660,21 +666,21 @@ class TestRetryMessagesTask:
         self, mock_send_message, mailbox_sender, thread
     ):
         """Spam-flagged messages must never be picked up by the retry filter."""
-        sender_contact = factories.ContactFactory(mailbox=mailbox_sender)
+        sender_correspondent = factories.CorrespondentFactory(mailbox=mailbox_sender)
         message = factories.MessageFactory(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             is_draft=False,
             is_sender=True,
             is_spam=True,
             subject="Spam-flagged retry candidate",
         )
-        recipient_contact = factories.ContactFactory(
+        recipient_correspondent = factories.CorrespondentFactory(
             mailbox=mailbox_sender, email="external@example.com"
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=recipient_contact,
+            correspondent=recipient_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
             delivery_status=None,
         )

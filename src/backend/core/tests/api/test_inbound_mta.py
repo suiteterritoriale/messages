@@ -1184,17 +1184,21 @@ class TestEmailAddressParsing:
         assert response.status_code == status.HTTP_200_OK
         assert response.json() == {"status": "ok", "delivered": 1}
 
-        # Check that contacts were created with correct names and emails
-        sender = models.Contact.objects.get(email="sender@example.com", mailbox=mailbox)
+        # Check that correspondents were created with correct names and emails
+        sender = models.Correspondent.objects.get(
+            email="sender@example.com", mailbox=mailbox
+        )
         assert sender.name == "John Doe"
 
-        recipient = models.Contact.objects.get(
+        recipient = models.Correspondent.objects.get(
             email="recipient@example.com", mailbox=mailbox
         )
         assert recipient.name == "Jane Smith"
 
         # Check for the second recipient
-        user2 = models.Contact.objects.get(email="user2@example.com", mailbox=mailbox)
+        user2 = models.Correspondent.objects.get(
+            email="user2@example.com", mailbox=mailbox
+        )
         assert user2.name == "Another User"
 
         # Verify message recipients
@@ -1203,10 +1207,10 @@ class TestEmailAddressParsing:
         # Should have recipients based on the 'To' header: Jane Smith and Another User
         assert recipients.count() == 2
         assert recipients.filter(
-            contact=recipient, type=models.MessageRecipientTypeChoices.TO
+            correspondent=recipient, type=models.MessageRecipientTypeChoices.TO
         ).exists()
         assert recipients.filter(
-            contact=user2, type=models.MessageRecipientTypeChoices.TO
+            correspondent=user2, type=models.MessageRecipientTypeChoices.TO
         ).exists()
 
 
@@ -1365,7 +1369,7 @@ class TestMTAInboundEmailThreading:
 
     def _create_initial_message(self, subject, mime_id):
         """Helper to create an initial message and thread."""
-        sender_contact = factories.ContactFactory(
+        sender_correspondent = factories.CorrespondentFactory(
             mailbox=self.mailbox, email="sender@example.com"
         )
         thread = factories.ThreadFactory(subject=subject)
@@ -1377,7 +1381,7 @@ class TestMTAInboundEmailThreading:
         message = factories.MessageFactory(
             thread=thread,
             subject=subject,
-            sender=sender_contact,
+            sender=sender_correspondent,
             mime_id=mime_id,
         )
         # Create a blob for the message
@@ -1393,12 +1397,12 @@ class TestMTAInboundEmailThreading:
         message.blob = blob
         message.save()
         # Create recipients for the initial message
-        recipient_contact = factories.ContactFactory(
+        recipient_correspondent = factories.CorrespondentFactory(
             mailbox=self.mailbox, email=self.recipient_email
         )
         factories.MessageRecipientFactory(
             message=message,
-            contact=recipient_contact,
+            correspondent=recipient_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
         return thread, message
@@ -1658,7 +1662,7 @@ class TestMTAInboundEmailThreading:
             user=self.user,
             role=enums.MailboxRoleChoices.ADMIN,
         )
-        other_sender = factories.ContactFactory(
+        other_sender = factories.CorrespondentFactory(
             mailbox=other_mailbox, email="other@sender.com"
         )
         other_thread = factories.ThreadFactory(subject="Other Mailbox Subject")
@@ -1686,13 +1690,13 @@ class TestMTAInboundEmailThreading:
         other_message.blob = blob
         other_message.save()
         # Add recipient for other message
-        other_recipient_contact = factories.ContactFactory(
+        other_recipient_correspondent = factories.CorrespondentFactory(
             mailbox=other_mailbox,
             email=f"{other_mailbox.local_part}@{other_maildomain.name}",
         )
         factories.MessageRecipientFactory(
             message=other_message,
-            contact=other_recipient_contact,
+            correspondent=other_recipient_correspondent,
             type=models.MessageRecipientTypeChoices.TO,
         )
 

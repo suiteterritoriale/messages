@@ -6,6 +6,198 @@
         "description": "This is the messages API schema."
     },
     "paths": {
+        "/api/v1.0/address-book/contacts/": {
+            "get": {
+                "operationId": "address_book_find_contact",
+                "description": "The contact of the address book of the user holding the address.\n\nAn address Contacts only collected from what the user did is not in\ntheir address book.",
+                "parameters": [
+                    {
+                        "in": "query",
+                        "name": "email",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "The address",
+                        "required": true
+                    }
+                ],
+                "tags": [
+                    "third-party/contacts"
+                ],
+                "security": [
+                    {
+                        "cookieAuth": []
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/AddressBookContactLookup"
+                                }
+                            }
+                        },
+                        "description": ""
+                    },
+                    "400": {
+                        "description": "Not an address"
+                    },
+                    "503": {
+                        "description": "Contacts is unavailable"
+                    }
+                }
+            },
+            "post": {
+                "operationId": "address_book_add_contact",
+                "description": "Add the address to the personal contacts of the user, once.\n\nFrom any mailbox, the contact goes to the user who asks, not to the\nother people using the mailbox.",
+                "tags": [
+                    "third-party/contacts"
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/AddressBookContactCreateRequest"
+                            }
+                        },
+                        "multipart/form-data": {
+                            "schema": {
+                                "$ref": "#/components/schemas/AddressBookContactCreateRequest"
+                            }
+                        }
+                    },
+                    "required": true
+                },
+                "security": [
+                    {
+                        "cookieAuth": []
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/AddressBookEntry"
+                                }
+                            }
+                        },
+                        "description": ""
+                    },
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/AddressBookEntry"
+                                }
+                            }
+                        },
+                        "description": "The user already sees a contact for this address"
+                    },
+                    "400": {
+                        "description": "Contacts refuses this address"
+                    },
+                    "503": {
+                        "description": "Contacts is unavailable"
+                    }
+                }
+            }
+        },
+        "/api/v1.0/address-book/groups/{group_id}/members/": {
+            "get": {
+                "operationId": "address_book_group_members",
+                "description": "The group and its members, as many as a message may have recipients.",
+                "parameters": [
+                    {
+                        "in": "path",
+                        "name": "group_id",
+                        "schema": {
+                            "type": "string",
+                            "format": "uuid"
+                        },
+                        "required": true
+                    }
+                ],
+                "tags": [
+                    "third-party/contacts"
+                ],
+                "security": [
+                    {
+                        "cookieAuth": []
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/AddressBookGroupMembers"
+                                }
+                            }
+                        },
+                        "description": ""
+                    },
+                    "404": {
+                        "description": "The user sees no such group"
+                    },
+                    "503": {
+                        "description": "Contacts is unavailable"
+                    }
+                }
+            }
+        },
+        "/api/v1.0/address-book/search/": {
+            "get": {
+                "operationId": "address_book_search",
+                "description": "People, organizations and groups of the user matching ``q``, best first.",
+                "parameters": [
+                    {
+                        "in": "query",
+                        "name": "limit",
+                        "schema": {
+                            "type": "integer"
+                        },
+                        "description": "Up to 50"
+                    },
+                    {
+                        "in": "query",
+                        "name": "q",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "description": "What is typed",
+                        "required": true
+                    }
+                ],
+                "tags": [
+                    "third-party/contacts"
+                ],
+                "security": [
+                    {
+                        "cookieAuth": []
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "array",
+                                    "items": {
+                                        "$ref": "#/components/schemas/AddressBookEntry"
+                                    }
+                                }
+                            }
+                        },
+                        "description": ""
+                    },
+                    "503": {
+                        "description": "Contacts is unavailable"
+                    }
+                }
+            }
+        },
         "/api/v1.0/blob/{id}/download/": {
             "get": {
                 "operationId": "blob_download_retrieve",
@@ -271,6 +463,16 @@
                                             ],
                                             "readOnly": true
                                         },
+                                        "CONTACTS_ENABLED": {
+                                            "type": "boolean",
+                                            "description": "Whether recipients are also searched in Contacts",
+                                            "readOnly": true
+                                        },
+                                        "CONTACTS_FRONTEND_URL": {
+                                            "type": "string",
+                                            "description": "The Contacts app, where a contact opens at <url>/contacts/<id>",
+                                            "readOnly": true
+                                        },
                                         "SCHEMA_CUSTOM_ATTRIBUTES_USER": {
                                             "type": "object",
                                             "readOnly": true
@@ -287,6 +489,11 @@
                                         "MAX_RECIPIENTS_PER_MESSAGE": {
                                             "type": "integer",
                                             "description": "Maximum number of recipients per message (to + cc + bcc)",
+                                            "readOnly": true
+                                        },
+                                        "VISIBLE_RECIPIENTS_WARNING_THRESHOLD": {
+                                            "type": "integer",
+                                            "description": "Number of addresses in to + cc past which the composer suggests bcc (0: never)",
                                             "readOnly": true
                                         },
                                         "MAX_TEMPLATE_IMAGE_SIZE": {
@@ -494,10 +701,12 @@
                                         "FEATURE_AI_SUMMARY",
                                         "FEATURE_AI_AUTOLABELS",
                                         "FEATURE_MAILBOX_ADMIN_CHANNELS",
+                                        "CONTACTS_ENABLED",
                                         "SCHEMA_CUSTOM_ATTRIBUTES_USER",
                                         "SCHEMA_CUSTOM_ATTRIBUTES_MAILDOMAIN",
                                         "MAX_OUTGOING_ATTACHMENT_SIZE",
                                         "MAX_RECIPIENTS_PER_MESSAGE",
+                                        "VISIBLE_RECIPIENTS_WARNING_THRESHOLD",
                                         "MAX_TEMPLATE_IMAGE_SIZE",
                                         "IMAGE_PROXY_ENABLED",
                                         "MESSAGE_TRUSTED_LINK_DOMAINS",
@@ -558,7 +767,7 @@
                                 "schema": {
                                     "type": "array",
                                     "items": {
-                                        "$ref": "#/components/schemas/ContactSuggestion"
+                                        "$ref": "#/components/schemas/CorrespondentSuggestion"
                                     }
                                 }
                             }
@@ -571,7 +780,7 @@
         "/api/v1.0/contacts/{id}/": {
             "get": {
                 "operationId": "contacts_retrieve",
-                "description": "ViewSet for Contact model.",
+                "description": "ViewSet for Correspondent model.",
                 "parameters": [
                     {
                         "in": "path",
@@ -595,7 +804,7 @@
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/Contact"
+                                    "$ref": "#/components/schemas/Correspondent"
                                 }
                             }
                         },
@@ -605,7 +814,7 @@
             },
             "patch": {
                 "operationId": "contacts_partial_update",
-                "description": "Hide a contact from the recipient suggestions of a mailbox, or show it\nagain. Requires an editor role or above on that mailbox (see\n``IsAllowedToChangeContactSuggestion``).\n\nThe mailbox is the one owning the contact, or the one given by\n``mailbox_id``, which also lists the addresses of its domain. These are\ncontacts of other mailboxes, so the mailbox gets a contact of its own\nfor the address it hides.\n\nHiding stands for every user of the mailbox, and a contact cannot be\ndeleted instead as the messages it sent or received reference it. It\nis suggested again once a message is sent to it.",
+                "description": "Hide a contact from the recipient suggestions of a mailbox, or show it\nagain. Requires an editor role or above on that mailbox (see\n``IsAllowedToChangeCorrespondentSuggestion``).\n\nThe mailbox is the one owning the contact, or the one given by\n``mailbox_id``, which also lists the addresses of its domain. These are\ncontacts of other mailboxes, so the mailbox gets a contact of its own\nfor the address it hides.\n\nHiding stands for every user of the mailbox, and a contact cannot be\ndeleted instead as the messages it sent or received reference it. It\nis suggested again once a message is sent to it.",
                 "parameters": [
                     {
                         "in": "path",
@@ -632,12 +841,12 @@
                     "content": {
                         "application/json": {
                             "schema": {
-                                "$ref": "#/components/schemas/PatchedContactSuggestionUpdateRequest"
+                                "$ref": "#/components/schemas/PatchedCorrespondentSuggestionUpdateRequest"
                             }
                         },
                         "multipart/form-data": {
                             "schema": {
-                                "$ref": "#/components/schemas/PatchedContactSuggestionUpdateRequest"
+                                "$ref": "#/components/schemas/PatchedCorrespondentSuggestionUpdateRequest"
                             }
                         }
                     }
@@ -652,7 +861,7 @@
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/ContactSuggestion"
+                                    "$ref": "#/components/schemas/CorrespondentSuggestion"
                                 }
                             }
                         },
@@ -8112,6 +8321,162 @@
     },
     "components": {
         "schemas": {
+            "AddressBookContactCreateRequest": {
+                "type": "object",
+                "description": "An address to add to the address book of the user.",
+                "properties": {
+                    "email": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 254
+                    },
+                    "name": {
+                        "type": "string",
+                        "default": "",
+                        "maxLength": 255
+                    }
+                },
+                "required": [
+                    "email"
+                ]
+            },
+            "AddressBookContactLookup": {
+                "type": "object",
+                "description": "The contact of the address book of the user for an address.",
+                "properties": {
+                    "contact": {
+                        "allOf": [
+                            {
+                                "$ref": "#/components/schemas/AddressBookEntry"
+                            }
+                        ],
+                        "readOnly": true,
+                        "nullable": true,
+                        "description": "None when the address is not in the address book"
+                    }
+                },
+                "required": [
+                    "contact"
+                ]
+            },
+            "AddressBookEntry": {
+                "type": "object",
+                "description": "A person, an organization or a group of the address book of the user.\n\nContacts keeps the address book.",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "readOnly": true
+                    },
+                    "kind": {
+                        "allOf": [
+                            {
+                                "$ref": "#/components/schemas/AddressBookEntryKindEnum"
+                            }
+                        ],
+                        "readOnly": true,
+                        "description": "A person, an organization or a group\n\n* `individual` - individual\n* `org` - org\n* `group` - group"
+                    },
+                    "name": {
+                        "type": "string",
+                        "readOnly": true
+                    },
+                    "email": {
+                        "type": "string",
+                        "readOnly": true,
+                        "nullable": true,
+                        "description": "The preferred address, if any"
+                    },
+                    "emails": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "readOnly": true,
+                        "description": "Every address, the preferred one first"
+                    },
+                    "members_count": {
+                        "type": "integer",
+                        "readOnly": true,
+                        "nullable": true,
+                        "description": "For a group, the members the user sees"
+                    },
+                    "scope": {
+                        "allOf": [
+                            {
+                                "$ref": "#/components/schemas/AddressBookEntryScopeEnum"
+                            }
+                        ],
+                        "readOnly": true,
+                        "description": "personal: kept by the user. organization: kept by the organization.\n\n* `personal` - personal\n* `organization` - organization"
+                    },
+                    "photo_url": {
+                        "type": "string",
+                        "format": "uri",
+                        "readOnly": true,
+                        "nullable": true,
+                        "description": "The photo, to load as it is, if any. A photo stored in Contacts has a URL that expires: get the entry again to show it later."
+                    }
+                },
+                "required": [
+                    "email",
+                    "emails",
+                    "id",
+                    "kind",
+                    "members_count",
+                    "name",
+                    "photo_url",
+                    "scope"
+                ]
+            },
+            "AddressBookEntryKindEnum": {
+                "enum": [
+                    "individual",
+                    "org",
+                    "group"
+                ],
+                "type": "string",
+                "description": "* `individual` - individual\n* `org` - org\n* `group` - group"
+            },
+            "AddressBookEntryScopeEnum": {
+                "enum": [
+                    "personal",
+                    "organization"
+                ],
+                "type": "string",
+                "description": "* `personal` - personal\n* `organization` - organization"
+            },
+            "AddressBookGroupMembers": {
+                "type": "object",
+                "description": "A group of the address book and its members.",
+                "properties": {
+                    "group": {
+                        "allOf": [
+                            {
+                                "$ref": "#/components/schemas/AddressBookEntry"
+                            }
+                        ],
+                        "readOnly": true
+                    },
+                    "members": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/AddressBookEntry"
+                        },
+                        "readOnly": true,
+                        "description": "In alphabetical order, also those without an address"
+                    },
+                    "count": {
+                        "type": "integer",
+                        "readOnly": true,
+                        "description": "All the members the user sees, also those not listed"
+                    }
+                },
+                "required": [
+                    "count",
+                    "group",
+                    "members"
+                ]
+            },
             "AdminImportRun": {
                 "type": "object",
                 "description": "An import run listed among every import of a mail domain.\n\nA domain-wide list mixes mailboxes and launchers, so each row also says\nwhich mailbox it fills and who started it. ``mailbox`` stays the bare id:\nacting on the run goes through ``/mailboxes/{mailbox}/imports/{id}/``.",
@@ -8781,9 +9146,9 @@
                     "type"
                 ]
             },
-            "Contact": {
+            "Correspondent": {
                 "type": "object",
-                "description": "Serialize contacts.",
+                "description": "Serialize the correspondents of a mailbox.",
                 "properties": {
                     "id": {
                         "type": "string",
@@ -8806,9 +9171,9 @@
                     "id"
                 ]
             },
-            "ContactSuggestion": {
+            "CorrespondentSuggestion": {
                 "type": "object",
-                "description": "Serialize a contact offered as a recipient suggestion.",
+                "description": "Serialize a correspondent offered as a recipient suggestion.",
                 "properties": {
                     "id": {
                         "type": "string",
@@ -8827,12 +9192,12 @@
                     },
                     "is_suggested": {
                         "type": "boolean",
-                        "description": "Tell whether the contact is suggested to the selected mailbox.\n\nA contact listed through the domain of the selected mailbox belongs to\nanother mailbox: whether that one hid it does not matter here.",
+                        "description": "Tell whether the correspondent is suggested to the selected mailbox.\n\nA correspondent listed through the domain of the selected mailbox belongs to\nanother mailbox: whether that one hid it does not matter here.",
                         "readOnly": true
                     },
                     "can_change_suggestion": {
                         "type": "boolean",
-                        "description": "Tell whether the current user can hide or show this suggestion.\n\nListed for a mailbox, an address of its domain is hidden or shown for\nthat mailbox, as its own contacts are.",
+                        "description": "Tell whether the current user can hide or show this suggestion.\n\nListed for a mailbox, an address of its domain is hidden or shown for\nthat mailbox, as its own correspondents are.",
                         "readOnly": true
                     }
                 },
@@ -8973,6 +9338,13 @@
                             "minLength": 1
                         },
                         "description": "List of BCC recipient email addresses"
+                    },
+                    "recipientNames": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "string"
+                        },
+                        "description": "Names known for some recipients, by email address (e.g. the address book entry they were picked from). Only given to the addresses the mailbox has no name for yet."
                     },
                     "attachments": {
                         "type": "array",
@@ -9668,7 +10040,7 @@
                     "name": {
                         "type": "string",
                         "nullable": true,
-                        "description": "Return the display name of the mailbox (its contact name).",
+                        "description": "Return the display name of the mailbox.",
                         "readOnly": true
                     },
                     "domain_id": {
@@ -10005,7 +10377,7 @@
                     "contact": {
                         "allOf": [
                             {
-                                "$ref": "#/components/schemas/Contact"
+                                "$ref": "#/components/schemas/Correspondent"
                             }
                         ],
                         "readOnly": true,
@@ -10096,7 +10468,7 @@
                     "contact": {
                         "allOf": [
                             {
-                                "$ref": "#/components/schemas/Contact"
+                                "$ref": "#/components/schemas/Correspondent"
                             }
                         ],
                         "readOnly": true,
@@ -10660,7 +11032,7 @@
                     "sender": {
                         "allOf": [
                             {
-                                "$ref": "#/components/schemas/Contact"
+                                "$ref": "#/components/schemas/Correspondent"
                             }
                         ],
                         "readOnly": true
@@ -10835,7 +11207,7 @@
                     "contact": {
                         "allOf": [
                             {
-                                "$ref": "#/components/schemas/Contact"
+                                "$ref": "#/components/schemas/Correspondent"
                             }
                         ],
                         "readOnly": true
@@ -11282,9 +11654,9 @@
                     }
                 }
             },
-            "PatchedContactSuggestionUpdateRequest": {
+            "PatchedCorrespondentSuggestionUpdateRequest": {
                 "type": "object",
-                "description": "Validate and apply a change to whether a contact is suggested.",
+                "description": "Validate and apply a change to whether a correspondent is suggested.",
                 "properties": {
                     "is_suggested": {
                         "type": "boolean"
@@ -11368,7 +11740,7 @@
             },
             "PatchedMailboxNameUpdateRequest": {
                 "type": "object",
-                "description": "Validate and apply a mailbox display-name update (its contact name).",
+                "description": "Validate and apply a mailbox display-name update.",
                 "properties": {
                     "name": {
                         "type": "string",

@@ -20,7 +20,12 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from core import enums, models
-from core.mda.addresses import ascii_lower, normalize_address, normalize_domain
+from core.mda.addresses import (
+    AddrSpecValidator,
+    ascii_lower,
+    normalize_address,
+    normalize_domain,
+)
 from core.mda.dispatch_webhooks import (
     VALID_FORMATS,
 )
@@ -377,9 +382,9 @@ class MailboxAvailableSerializer(serializers.ModelSerializer):
     email = serializers.SerializerMethodField(read_only=True)
 
     def get_contact(self, instance):
-        """Return the contact of the mailbox."""
-        if instance.contact:
-            return instance.contact.name
+        """Return the display name of the mailbox."""
+        if instance.own_correspondent:
+            return instance.own_correspondent.name
         return None
 
     def get_email(self, instance):
@@ -428,9 +433,9 @@ class MailboxSerializer(AbilitiesModelSerializer):
         return str(instance)
 
     def get_name(self, instance) -> str | None:
-        """Return the display name of the mailbox (its contact name)."""
-        if instance.contact:
-            return instance.contact.name
+        """Return the display name of the mailbox."""
+        if instance.own_correspondent:
+            return instance.own_correspondent.name
         return None
 
     @extend_schema_field(nullable_choices_schema(models.MailboxRoleChoices))
@@ -561,7 +566,7 @@ class MailboxSerializer(AbilitiesModelSerializer):
 
 
 class MailboxNameUpdateSerializer(serializers.Serializer):
-    """Validate and apply a mailbox display-name update (its contact name)."""
+    """Validate and apply a mailbox display-name update."""
 
     name = serializers.CharField(max_length=255)
 
@@ -605,9 +610,9 @@ class MailboxLightSerializer(serializers.ModelSerializer):
         return str(instance)
 
     def get_name(self, instance):
-        """Return the contact of the mailbox."""
-        if instance.contact:
-            return instance.contact.name
+        """Return the display name of the mailbox."""
+        if instance.own_correspondent:
+            return instance.own_correspondent.name
         return None
 
 
@@ -883,24 +888,24 @@ class ReadMessageTemplateSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class ContactSerializer(serializers.ModelSerializer):
-    """Serialize contacts."""
+class CorrespondentSerializer(serializers.ModelSerializer):
+    """Serialize the correspondents of a mailbox."""
 
     class Meta:
-        model = models.Contact
+        model = models.Correspondent
         fields = ["id", "name", "email"]
 
 
-class ContactSuggestionSerializer(ContactSerializer):
-    """Serialize a contact offered as a recipient suggestion."""
+class CorrespondentSuggestionSerializer(CorrespondentSerializer):
+    """Serialize a correspondent offered as a recipient suggestion."""
 
     is_suggested = serializers.SerializerMethodField()
     can_change_suggestion = serializers.SerializerMethodField()
 
     def get_is_suggested(self, obj) -> bool:
-        """Tell whether the contact is suggested to the selected mailbox.
+        """Tell whether the correspondent is suggested to the selected mailbox.
 
-        A contact listed through the domain of the selected mailbox belongs to
+        A correspondent listed through the domain of the selected mailbox belongs to
         another mailbox: whether that one hid it does not matter here.
         """
         selected_mailbox_id = self.context.get("selected_mailbox_id")
@@ -912,22 +917,22 @@ class ContactSuggestionSerializer(ContactSerializer):
         """Tell whether the current user can hide or show this suggestion.
 
         Listed for a mailbox, an address of its domain is hidden or shown for
-        that mailbox, as its own contacts are.
+        that mailbox, as its own correspondents are.
         """
         mailbox_id = self.context.get("selected_mailbox_id") or obj.mailbox_id
         return mailbox_id in self.context["editable_mailbox_ids"]
 
-    class Meta(ContactSerializer.Meta):
+    class Meta(CorrespondentSerializer.Meta):
         fields = [
-            *ContactSerializer.Meta.fields,
+            *CorrespondentSerializer.Meta.fields,
             "is_suggested",
             "can_change_suggestion",
         ]
         read_only_fields = fields
 
 
-class ContactSuggestionUpdateSerializer(serializers.Serializer):
-    """Validate and apply a change to whether a contact is suggested."""
+class CorrespondentSuggestionUpdateSerializer(serializers.Serializer):
+    """Validate and apply a change to whether a correspondent is suggested."""
 
     is_suggested = serializers.BooleanField()
 
@@ -938,13 +943,13 @@ class ContactSuggestionUpdateSerializer(serializers.Serializer):
     def update(self, instance, validated_data):
         """Store the flag without going through ``save()``.
 
-        Its full_clean() would reject a contact stored before the address
+        Its full_clean() would reject a correspondent stored before the address
         validator tightened, and these are precisely the ones a user wants to
         get rid of.
         """
         if "is_suggested" in validated_data:
             instance.is_suggested = validated_data["is_suggested"]
-            models.Contact.objects.filter(pk=instance.pk).update(
+            models.Correspondent.objects.filter(pk=instance.pk).update(
                 is_suggested=instance.is_suggested, updated_at=timezone.now()
             )
         return instance
@@ -1195,7 +1200,7 @@ class ThreadSerializer(serializers.ModelSerializer):
         cached = getattr(instance, "_accesses_with_mailbox", None)
         if cached is None:
             cached = instance.accesses.select_related(
-                "mailbox", "mailbox__domain", "mailbox__contact"
+                "mailbox", "mailbox__domain", "mailbox__own_correspondent"
             )
         return ThreadAccessDetailSerializer(cached, many=True).data
 
@@ -1343,7 +1348,7 @@ class ThreadSerializer(serializers.ModelSerializer):
 class MessageRecipientSerializer(serializers.ModelSerializer):
     """Serialize message recipients."""
 
-    contact = ContactSerializer(read_only=True)
+    contact = CorrespondentSerializer(source="correspondent", read_only=True)
     delivery_status = IntegerChoicesField(
         choices_class=models.MessageDeliveryStatusChoices,
         read_only=True,
@@ -1408,7 +1413,7 @@ class MessageSerializer(serializers.ModelSerializer):
     bcc = serializers.SerializerMethodField(read_only=True)
     reply_to = serializers.SerializerMethodField(read_only=True)
 
-    sender = ContactSerializer(read_only=True)  # Sender contact info
+    sender = CorrespondentSerializer(read_only=True)
     sender_user = MessageSenderUserSerializer(read_only=True, allow_null=True)
 
     # UUID of the parent message
@@ -1521,7 +1526,7 @@ class MessageSerializer(serializers.ModelSerializer):
         """Return the 'To' recipients."""
         recipients = models.MessageRecipient.objects.filter(
             message_id=instance.id, type=models.MessageRecipientTypeChoices.TO
-        ).select_related("contact")
+        ).select_related("correspondent")
         return MessageRecipientSerializer(recipients, many=True).data
 
     @extend_schema_field(MessageRecipientSerializer(many=True))
@@ -1529,7 +1534,7 @@ class MessageSerializer(serializers.ModelSerializer):
         """Return the 'Cc' recipients."""
         recipients = models.MessageRecipient.objects.filter(
             message_id=instance.id, type=models.MessageRecipientTypeChoices.CC
-        ).select_related("contact")
+        ).select_related("correspondent")
         return MessageRecipientSerializer(recipients, many=True).data
 
     @extend_schema_field(MessageRecipientSerializer(many=True))
@@ -1553,7 +1558,7 @@ class MessageSerializer(serializers.ModelSerializer):
         ):
             recipients = models.MessageRecipient.objects.filter(
                 message_id=instance.id, type=models.MessageRecipientTypeChoices.BCC
-            ).select_related("contact")
+            ).select_related("correspondent")
             return MessageRecipientSerializer(recipients, many=True).data
 
         return []
@@ -2040,9 +2045,11 @@ class MailboxAdminSerializer(serializers.ModelSerializer):
         many=True, read_only=True
     )  # accesses is the related_name
     can_reset_password = serializers.BooleanField(read_only=True)
-    # ``Mailbox.contact`` is ``SET_NULL, null=True`` — an alias mailbox (or one
-    # whose contact was deleted) has none, so the nested field must be nullable.
-    contact = ContactSerializer(read_only=True, allow_null=True)
+    # ``Mailbox.own_correspondent`` is ``SET_NULL, null=True`` — an alias mailbox (or
+    # one whose correspondent was deleted) has none, so the nested field must be nullable.
+    contact = CorrespondentSerializer(
+        source="own_correspondent", read_only=True, allow_null=True
+    )
     alias_of = serializers.PrimaryKeyRelatedField(
         required=False, allow_null=True, queryset=models.Mailbox.objects.none()
     )
@@ -2212,23 +2219,23 @@ class MailboxAdminSerializer(serializers.ModelSerializer):
                 role=models.MailboxRoleChoices.ADMIN,
             )
 
-            contact, _ = models.Contact.objects.get_or_create(
+            correspondent, _ = models.Correspondent.objects.get_or_create(
                 email=email,
                 mailbox=mailbox,
                 defaults={"name": f"{first_name} {last_name}"},
             )
-            mailbox.contact = contact
+            mailbox.own_correspondent = correspondent
             mailbox.save()
 
         elif mailbox_type == "shared":
             email = str(mailbox)
             name = metadata.get("name")
-            contact, _ = models.Contact.objects.get_or_create(
+            correspondent, _ = models.Correspondent.objects.get_or_create(
                 email=email,
                 mailbox=mailbox,
                 defaults={"name": name},
             )
-            mailbox.contact = contact
+            mailbox.own_correspondent = correspondent
             mailbox.save()
 
         return mailbox
@@ -3729,3 +3736,78 @@ class PushChannelCreateSerializer(PushDeviceRegistrationSerializer):
     """
 
     type = serializers.ChoiceField(choices=[enums.ChannelTypes.PUSH])
+
+
+class AddressBookEntrySerializer(serializers.Serializer):
+    """A person, an organization or a group of the address book of the user.
+
+    Contacts keeps the address book.
+    """
+
+    id = serializers.CharField(read_only=True)
+    kind = serializers.ChoiceField(
+        choices=enums.AddressBookEntryKindChoices.choices,
+        read_only=True,
+        help_text="A person, an organization or a group",
+    )
+    name = serializers.CharField(read_only=True)
+    email = serializers.CharField(
+        read_only=True,
+        allow_null=True,
+        help_text="The preferred address, if any",
+    )
+    emails = serializers.ListField(
+        child=serializers.CharField(),
+        read_only=True,
+        help_text="Every address, the preferred one first",
+    )
+    members_count = serializers.IntegerField(
+        read_only=True,
+        allow_null=True,
+        help_text="For a group, the members the user sees",
+    )
+    scope = serializers.ChoiceField(
+        choices=["personal", "organization"],
+        read_only=True,
+        help_text="personal: kept by the user. organization: kept by the organization.",
+    )
+    photo_url = serializers.URLField(
+        read_only=True,
+        allow_null=True,
+        help_text="The photo, to load as it is, if any. A photo stored in "
+        "Contacts has a URL that expires: get the entry again to show it later.",
+    )
+
+
+class AddressBookContactLookupSerializer(serializers.Serializer):
+    """The contact of the address book of the user for an address."""
+
+    contact = AddressBookEntrySerializer(
+        read_only=True,
+        allow_null=True,
+        help_text="None when the address is not in the address book",
+    )
+
+
+class AddressBookGroupMembersSerializer(serializers.Serializer):
+    """A group of the address book and its members."""
+
+    group = AddressBookEntrySerializer(read_only=True)
+    members = AddressBookEntrySerializer(
+        many=True,
+        read_only=True,
+        help_text="In alphabetical order, also those without an address",
+    )
+    count = serializers.IntegerField(
+        read_only=True,
+        help_text="All the members the user sees, also those not listed",
+    )
+
+
+class AddressBookContactCreateSerializer(serializers.Serializer):
+    """An address to add to the address book of the user."""
+
+    email = serializers.CharField(max_length=254, validators=[AddrSpecValidator()])
+    name = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, default=""
+    )

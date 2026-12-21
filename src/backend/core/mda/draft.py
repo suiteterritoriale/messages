@@ -14,7 +14,6 @@ from jmap_email import is_valid_addr_spec
 
 from core import enums, models
 from core.api.utils import get_attachment_from_blob_id
-from core.mda.addresses import address_local_part
 from core.services.attachments import (
     UNNAMED_ATTACHMENT_STEM,
     get_attachment_display_name,
@@ -339,7 +338,26 @@ def _update_message_attachments(
             logger.debug("Deleted %d orphan attachment(s)", deleted_attachments)
 
 
-def create_draft(
+def _validated_recipient_names(value) -> dict:
+    """The names a draft update gives for some recipients, by address.
+
+    Typically the name of the address book entry a recipient was picked
+    from. Refused as a whole when malformed rather than half applied.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+        isinstance(email, str) and isinstance(name, str)
+        for email, name in value.items()
+    ):
+        raise drf.exceptions.ValidationError(
+            {"recipientNames": "Expected a name per email address."}
+        )
+    max_length = models.Correspondent._meta.get_field("name").max_length  # noqa: SLF001
+    return {email: name.strip()[:max_length] for email, name in value.items()}
+
+
+def create_draft(  # pylint: disable=too-many-arguments
     mailbox: models.Mailbox,
     subject: str = "",
     draft_body: str = "",
@@ -350,6 +368,7 @@ def create_draft(
     attachments: Optional[list] = None,
     signature_id: Optional[str] = None,
     user: Optional[models.User] = None,
+    recipient_names: Optional[dict] = None,
 ) -> models.Message:
     """
     Create a new draft message.
@@ -365,6 +384,8 @@ def create_draft(
         attachments: List of attachment objects with blobId, partId, and name
         signature_id: Optional signature template ID
         user: The user creating the draft (needed for forwarded attachments)
+        recipient_names: Names known for some recipients, by address (see
+            update_draft)
 
     Returns:
         The created draft message
@@ -374,15 +395,12 @@ def create_draft(
         drf.exceptions.PermissionDenied: If access denied to parent thread
     """
 
-    # Get or create sender contact
+    # Get or create sender correspondent
     mailbox_email = f"{mailbox.local_part}@{mailbox.domain.name}"
-    sender_contact, _created = models.Contact.objects.get_or_create(
+    sender_correspondent, _created = models.Correspondent.objects.get_or_create(
         email=mailbox_email,
         mailbox=mailbox,
-        defaults={
-            "email": mailbox_email,
-            "name": mailbox.local_part,
-        },
+        defaults={"email": mailbox_email},
     )
 
     # Handle parent message if this is a reply
@@ -435,7 +453,7 @@ def create_draft(
         # Create message instance
         message = models.Message(
             thread=thread,
-            sender=sender_contact,
+            sender=sender_correspondent,
             parent=reply_to_message,
             subject=subject,
             is_draft=True,
@@ -457,6 +475,7 @@ def create_draft(
         "cc": cc_emails or [],
         "bcc": bcc_emails or [],
         "attachments": attachments or [],
+        "recipientNames": recipient_names or {},
     }
 
     message = update_draft(mailbox, message, update_data, user=user)
@@ -479,7 +498,9 @@ def update_draft(
     Args:
         mailbox: The mailbox making the update
         message: The draft message to update
-        update_data: Dictionary containing fields to update
+        update_data: Dictionary containing fields to update. Its
+            ``recipientNames`` names some of the recipients, by address: a
+            name only goes to a correspondent that has no real name yet.
         user: The user making the update (needed for forwarded attachments)
 
     Returns:
@@ -541,6 +562,8 @@ def update_draft(
     }
     recipient_types = ["to", "cc", "bcc"]
 
+    recipient_names = _validated_recipient_names(update_data.get("recipientNames"))
+
     # Validate every supplied address up front. The loop below deletes the
     # existing recipients of a type before recreating them, so raising
     # partway through would leave the draft with its recipients half wiped
@@ -565,17 +588,19 @@ def update_draft(
             # keeps the casing the user chose.
             emails = update_data.get(recipient_type) or []
             for email in emails:
+                name = recipient_names.get(email)
+                # An address book may name someone after their address: such a
+                # name would go out in the headers as if the user chose it.
+                if models.Correspondent.is_name_made_up(name, email):
+                    name = None
                 try:
-                    contact, _created = models.Contact.objects.get_or_create(
+                    correspondent, created = models.Correspondent.objects.get_or_create(
                         email=email,
                         mailbox=mailbox,
-                        defaults={
-                            "email": email,
-                            "name": address_local_part(email),
-                        },
+                        defaults={"email": email, "name": name},
                     )
                 except DjangoValidationError as exc:
-                    # Contact.email must be exactly one addr-spec, so a value
+                    # Correspondent.email must be exactly one addr-spec, so a value
                     # carrying a comma, whitespace or a control character is
                     # refused (see AddrSpecValidator). That is a bad request
                     # from the client, not a server fault — without this it
@@ -583,11 +608,13 @@ def update_draft(
                     raise drf.exceptions.ValidationError(
                         {recipient_type: f"Invalid email address: {email}"}
                     ) from exc
+                if not created:
+                    correspondent.adopt_name(name)
                 # Only create MessageRecipient if message has been saved
                 if message.pk:
                     models.MessageRecipient.objects.get_or_create(
                         message=message,
-                        contact=contact,
+                        correspondent=correspondent,
                         type=recipient_type_mapping[recipient_type],
                     )
 

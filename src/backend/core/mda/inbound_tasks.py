@@ -269,6 +269,15 @@ def _abandon(inbound_message: models.InboundMessage, reason: str) -> Dict[str, A
     }
 
 
+def _from_is_proven(ctx, inbound_message):
+    """Whether the From address of the message is proven.
+
+    An absent ``postmark["auth"]`` verdict does not prove it. Internal mail
+    comes from an authenticated mailbox. Other mail needs an aligned From.
+    """
+    return inbound_message.is_internal or ctx.from_authenticated
+
+
 def _itip_reply_to_apply(ctx, inbound_message, mailbox, deferral_expired):
     """Return the ICS and the attendee of an iTIP REPLY to apply.
 
@@ -277,13 +286,9 @@ def _itip_reply_to_apply(ctx, inbound_message, mailbox, deferral_expired):
     """
     if not settings.CALDAV_ITIP_REPLY_ENABLED or ctx.is_spam or deferral_expired:
         return None, None
-    # An absent verdict is not sufficient to write to a calendar: it does not
-    # prove the From address. Internal mail comes from an authenticated
-    # mailbox. Other mail needs an aligned From.
+    # An absent verdict is not sufficient to write to a calendar.
     auth_verdict = ctx.postmark.get("auth")
-    if auth_verdict is None and not (
-        inbound_message.is_internal or ctx.from_authenticated
-    ):
+    if auth_verdict is None and not _from_is_proven(ctx, inbound_message):
         auth_verdict = "none"
     # Apply an unverified reply only when DMARC ran. Then a forged reply from
     # a domain that enforces DMARC gets the "fail" verdict and does not apply.
@@ -600,6 +605,7 @@ def process_inbound_message_task(self, inbound_message_id: str):
                 # verdicts go to postmark) and carry the pipeline's postmark.
                 blob=inbound_message.blob,
                 postmark=ctx.postmark,
+                sender_authenticated=_from_is_proven(ctx, inbound_message),
             )
             if inbound_msg:
                 inbound_message.delete()

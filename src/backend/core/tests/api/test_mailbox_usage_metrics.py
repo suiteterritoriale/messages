@@ -13,7 +13,7 @@ from core.enums import (
 from core.factories import (
     AttachmentFactory,
     BlobFactory,
-    ContactFactory,
+    CorrespondentFactory,
     MailboxFactory,
     MailDomainFactory,
     MessageFactory,
@@ -139,9 +139,9 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
-        MessageFactory(thread=thread, sender=contact)
-        MessageFactory(thread=thread, sender=contact)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
+        MessageFactory(thread=thread, sender=correspondent)
+        MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(url, **correctly_configured_header)
         data = response.json()
@@ -161,11 +161,15 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
 
         # 2 messages with raw MIME blobs
-        msg1 = MessageFactory(thread=thread, sender=contact, raw_mime=b"mime1" * 100)
-        msg2 = MessageFactory(thread=thread, sender=contact, raw_mime=b"mime2" * 200)
+        msg1 = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"mime1" * 100
+        )
+        msg2 = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"mime2" * 200
+        )
 
         # 1 attachment on msg1
         att = AttachmentFactory(mailbox=mailbox, blob_size=500, message=msg1)
@@ -198,17 +202,23 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mailbox_a, thread=thread_a, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact_a = ContactFactory(mailbox=mailbox_a)
-        msg_a1 = MessageFactory(thread=thread_a, sender=contact_a, raw_mime=b"a1" * 100)
-        msg_a2 = MessageFactory(thread=thread_a, sender=contact_a, raw_mime=b"a2" * 100)
+        correspondent_a = CorrespondentFactory(mailbox=mailbox_a)
+        msg_a1 = MessageFactory(
+            thread=thread_a, sender=correspondent_a, raw_mime=b"a1" * 100
+        )
+        msg_a2 = MessageFactory(
+            thread=thread_a, sender=correspondent_a, raw_mime=b"a2" * 100
+        )
 
         # mailbox_b: 1 message + 1 attachment
         thread_b = ThreadFactory()
         ThreadAccessFactory(
             mailbox=mailbox_b, thread=thread_b, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact_b = ContactFactory(mailbox=mailbox_b)
-        msg_b = MessageFactory(thread=thread_b, sender=contact_b, raw_mime=b"b1" * 50)
+        correspondent_b = CorrespondentFactory(mailbox=mailbox_b)
+        msg_b = MessageFactory(
+            thread=thread_b, sender=correspondent_b, raw_mime=b"b1" * 50
+        )
         att_b = AttachmentFactory(mailbox=mailbox_b, blob_size=300, message=msg_b)
         expected_a = (
             2 * overhead + msg_a1.blob.size_compressed + msg_a2.blob.size_compressed
@@ -233,20 +243,20 @@ class TestMailboxUsageMetrics:
         overhead = settings.METRICS_STORAGE_USED_OVERHEAD_BY_MESSAGE
 
         mailbox = MailboxFactory(local_part="eve", domain__name="test.com")
-        contact = ContactFactory(mailbox=mailbox)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
 
         thread1 = ThreadFactory()
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread1, role=ThreadAccessRoleChoices.EDITOR
         )
-        MessageFactory(thread=thread1, sender=contact)
+        MessageFactory(thread=thread1, sender=correspondent)
 
         thread2 = ThreadFactory()
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread2, role=ThreadAccessRoleChoices.EDITOR
         )
-        MessageFactory(thread=thread2, sender=contact)
-        MessageFactory(thread=thread2, sender=contact)
+        MessageFactory(thread=thread2, sender=correspondent)
+        MessageFactory(thread=thread2, sender=correspondent)
 
         response = api_client.get(url, **correctly_configured_header)
         data = response.json()
@@ -272,12 +282,12 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mailbox_b, thread=shared_thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox_a)
+        correspondent = CorrespondentFactory(mailbox=mailbox_a)
         msg1 = MessageFactory(
-            thread=shared_thread, sender=contact, raw_mime=b"shared1" * 100
+            thread=shared_thread, sender=correspondent, raw_mime=b"shared1" * 100
         )
         msg2 = MessageFactory(
-            thread=shared_thread, sender=contact, raw_mime=b"shared2" * 100
+            thread=shared_thread, sender=correspondent, raw_mime=b"shared2" * 100
         )
 
         # Private thread: only mailbox_a
@@ -288,7 +298,7 @@ class TestMailboxUsageMetrics:
             role=ThreadAccessRoleChoices.EDITOR,
         )
         msg3 = MessageFactory(
-            thread=private_thread, sender=contact, raw_mime=b"private" * 50
+            thread=private_thread, sender=correspondent, raw_mime=b"private" * 50
         )
 
         shared_blob_size = msg1.blob.size_compressed + msg2.blob.size_compressed
@@ -328,13 +338,16 @@ class TestMailboxUsageMetrics:
             thread=shared_thread,
             role=ThreadAccessRoleChoices.VIEWER,
         )
-        contact = ContactFactory(mailbox=mailbox_a)
+        correspondent = CorrespondentFactory(mailbox=mailbox_a)
         message = MessageFactory(
-            thread=shared_thread, sender=contact, raw_mime=b"shared" * 100
+            thread=shared_thread, sender=correspondent, raw_mime=b"shared" * 100
         )
         draft_blob = BlobFactory(mailbox=mailbox_a, content=b"draft body" * 50)
         MessageFactory(
-            thread=shared_thread, sender=contact, is_draft=True, draft_blob=draft_blob
+            thread=shared_thread,
+            sender=correspondent,
+            is_draft=True,
+            draft_blob=draft_blob,
         )
 
         response = api_client.get(url, **correctly_configured_header)
@@ -359,12 +372,12 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
 
         # Draft message with a draft_blob body
         draft_blob = BlobFactory(mailbox=mailbox, content=b"draft body" * 50)
         msg = MessageFactory(
-            thread=thread, sender=contact, is_draft=True, draft_blob=draft_blob
+            thread=thread, sender=correspondent, is_draft=True, draft_blob=draft_blob
         )
 
         # Two attachments on the draft
@@ -397,11 +410,15 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
 
         same_content = b"x" * 500
-        msg1 = MessageFactory(thread=thread, sender=contact, raw_mime=same_content)
-        msg2 = MessageFactory(thread=thread, sender=contact, raw_mime=same_content)
+        msg1 = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=same_content
+        )
+        msg2 = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=same_content
+        )
 
         # DB-level dedup: identical content lands as ONE Blob row, with
         # both Messages pointing at it. The storage attribution metric
@@ -432,8 +449,10 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
-        msg = MessageFactory(thread=thread, sender=contact, raw_mime=b"mime" * 100)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
+        msg = MessageFactory(
+            thread=thread, sender=correspondent, raw_mime=b"mime" * 100
+        )
 
         # Mailbox-level signature template
         sig = MessageTemplateFactory(
@@ -464,8 +483,8 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mailbox_a, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox_a)
-        MessageFactory(thread=thread, sender=contact)
+        correspondent = CorrespondentFactory(mailbox=mailbox_a)
+        MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(
             url, {"domain": "a.com"}, **correctly_configured_header
@@ -507,8 +526,8 @@ class TestMailboxUsageMetrics:
             ThreadAccessFactory(
                 mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
             )
-            contact = ContactFactory(mailbox=mailbox)
-            MessageFactory(thread=thread, sender=contact)
+            correspondent = CorrespondentFactory(mailbox=mailbox)
+            MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(
             url, {"account_email": "alice@a.com"}, **correctly_configured_header
@@ -550,8 +569,8 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mailbox)
-        MessageFactory(thread=thread, sender=contact)
+        correspondent = CorrespondentFactory(mailbox=mailbox)
+        MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(
             url,
@@ -583,8 +602,8 @@ class TestMailboxUsageMetrics:
             ThreadAccessFactory(
                 mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
             )
-            contact = ContactFactory(mailbox=mailbox)
-            MessageFactory(thread=thread, sender=contact)
+            correspondent = CorrespondentFactory(mailbox=mailbox)
+            MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(
             url,
@@ -624,8 +643,8 @@ class TestMailboxUsageMetrics:
             ThreadAccessFactory(
                 mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
             )
-            contact = ContactFactory(mailbox=mailbox)
-            MessageFactory(thread=thread, sender=contact)
+            correspondent = CorrespondentFactory(mailbox=mailbox)
+            MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(
             url,
@@ -697,8 +716,8 @@ class TestMailboxUsageMetrics:
             ThreadAccessFactory(
                 mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
             )
-            contact = ContactFactory(mailbox=mailbox)
-            MessageFactory(thread=thread, sender=contact)
+            correspondent = CorrespondentFactory(mailbox=mailbox)
+            MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(
             url,
@@ -736,8 +755,8 @@ class TestMailboxUsageMetrics:
             ThreadAccessFactory(
                 mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
             )
-            contact = ContactFactory(mailbox=mailbox)
-            MessageFactory(thread=thread, sender=contact)
+            correspondent = CorrespondentFactory(mailbox=mailbox)
+            MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(
             url,
@@ -831,8 +850,8 @@ class TestMailboxUsageMetrics:
             ThreadAccessFactory(
                 mailbox=mailbox, thread=thread, role=ThreadAccessRoleChoices.EDITOR
             )
-            contact = ContactFactory(mailbox=mailbox)
-            MessageFactory(thread=thread, sender=contact)
+            correspondent = CorrespondentFactory(mailbox=mailbox)
+            MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(
             url,
@@ -873,8 +892,8 @@ class TestMailboxUsageMetrics:
             ThreadAccessFactory(
                 mailbox=mb, thread=thread, role=ThreadAccessRoleChoices.EDITOR
             )
-            contact = ContactFactory(mailbox=mb)
-            MessageFactory(thread=thread, sender=contact)
+            correspondent = CorrespondentFactory(mailbox=mb)
+            MessageFactory(thread=thread, sender=correspondent)
 
         response = api_client.get(
             url,
@@ -911,9 +930,13 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mb_a, thread=thread_a, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact_a = ContactFactory(mailbox=mb_a)
-        msg_a1 = MessageFactory(thread=thread_a, sender=contact_a, raw_mime=b"a1" * 200)
-        msg_a2 = MessageFactory(thread=thread_a, sender=contact_a, raw_mime=b"a2" * 300)
+        correspondent_a = CorrespondentFactory(mailbox=mb_a)
+        msg_a1 = MessageFactory(
+            thread=thread_a, sender=correspondent_a, raw_mime=b"a1" * 200
+        )
+        msg_a2 = MessageFactory(
+            thread=thread_a, sender=correspondent_a, raw_mime=b"a2" * 300
+        )
         att_a = AttachmentFactory(mailbox=mb_a, blob_size=700, message=msg_a1)
         # alice: 1 signature template
         sig_a = MessageTemplateFactory(
@@ -927,11 +950,11 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mb_b, thread=thread_b, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact_b = ContactFactory(mailbox=mb_b)
+        correspondent_b = CorrespondentFactory(mailbox=mb_b)
         draft_blob = BlobFactory(mailbox=mb_b, content=b"draft" * 150)
         msg_b = MessageFactory(
             thread=thread_b,
-            sender=contact_b,
+            sender=correspondent_b,
             is_draft=True,
             draft_blob=draft_blob,
         )
@@ -979,17 +1002,23 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mb1, thread=thread1, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact1 = ContactFactory(mailbox=mb1)
-        msg1 = MessageFactory(thread=thread1, sender=contact1, raw_mime=b"m1" * 200)
+        correspondent1 = CorrespondentFactory(mailbox=mb1)
+        msg1 = MessageFactory(
+            thread=thread1, sender=correspondent1, raw_mime=b"m1" * 200
+        )
         att1 = AttachmentFactory(mailbox=mb1, blob_size=500, message=msg1)
         # bob: 2 messages with MIME
         thread2 = ThreadFactory()
         ThreadAccessFactory(
             mailbox=mb2, thread=thread2, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact2 = ContactFactory(mailbox=mb2)
-        msg2 = MessageFactory(thread=thread2, sender=contact2, raw_mime=b"m2" * 100)
-        msg3 = MessageFactory(thread=thread2, sender=contact2, raw_mime=b"m3" * 150)
+        correspondent2 = CorrespondentFactory(mailbox=mb2)
+        msg2 = MessageFactory(
+            thread=thread2, sender=correspondent2, raw_mime=b"m2" * 100
+        )
+        msg3 = MessageFactory(
+            thread=thread2, sender=correspondent2, raw_mime=b"m3" * 150
+        )
 
         expected_alice = (
             1 * overhead + msg1.blob.size_compressed + att1.blob.size_compressed
@@ -1035,15 +1064,19 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mb_b, thread=shared, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mb_a)
-        msg = MessageFactory(thread=shared, sender=contact, raw_mime=b"shared" * 100)
+        correspondent = CorrespondentFactory(mailbox=mb_a)
+        msg = MessageFactory(
+            thread=shared, sender=correspondent, raw_mime=b"shared" * 100
+        )
 
         # Private thread for alice only
         priv = ThreadFactory()
         ThreadAccessFactory(
             mailbox=mb_a, thread=priv, role=ThreadAccessRoleChoices.EDITOR
         )
-        msg_priv = MessageFactory(thread=priv, sender=contact, raw_mime=b"private" * 50)
+        msg_priv = MessageFactory(
+            thread=priv, sender=correspondent, raw_mime=b"private" * 50
+        )
 
         # alice sees 2 messages (shared + private), bob sees 1 (shared)
         expected_alice = (
@@ -1090,9 +1123,9 @@ class TestMailboxUsageMetrics:
         ThreadAccessFactory(
             mailbox=mb_b, thread=shared, role=ThreadAccessRoleChoices.EDITOR
         )
-        contact = ContactFactory(mailbox=mb_a)
-        msg1 = MessageFactory(thread=shared, sender=contact, raw_mime=b"s1" * 100)
-        msg2 = MessageFactory(thread=shared, sender=contact, raw_mime=b"s2" * 200)
+        correspondent = CorrespondentFactory(mailbox=mb_a)
+        msg1 = MessageFactory(thread=shared, sender=correspondent, raw_mime=b"s1" * 100)
+        msg2 = MessageFactory(thread=shared, sender=correspondent, raw_mime=b"s2" * 200)
 
         shared_blob_size = msg1.blob.size_compressed + msg2.blob.size_compressed
 

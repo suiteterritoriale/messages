@@ -20,6 +20,8 @@ from rest_framework.views import APIView
 from core import enums, models
 from core.mda.outbound import prepare_outbound_message
 from core.mda.outbound_tasks import send_message_task
+from core.services.contacts import is_reporting_enabled
+from core.services.contacts.tasks import report_sent_message_task
 from core.utils import register_task_owner
 
 from .. import permissions, serializers
@@ -119,7 +121,9 @@ class SendMessageView(APIView):
                     models.Message.objects.select_for_update(of=("self",))
                     .select_related("sender")
                     .prefetch_related(
-                        "thread__accesses", "recipients__contact", "attachments__blob"
+                        "thread__accesses",
+                        "recipients__correspondent",
+                        "attachments__blob",
                     )
                     .get(
                         id=message_id,
@@ -190,6 +194,11 @@ class SendMessageView(APIView):
                     task_id=task_id,
                 )
             )
+            if is_reporting_enabled():
+                # Who the user writes to, for their address book.
+                transaction.on_commit(
+                    lambda: report_sent_message_task.delay(str(message.id))
+                )
 
             # --- Finalize ---
             # Message state was updated by prepare_outbound_message (e.g.

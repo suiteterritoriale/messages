@@ -92,13 +92,13 @@ def test_storage_used_counts_messages(user, mailbox):
     factories.MailboxAccessFactory(
         mailbox=mailbox, user=user, role=models.MailboxRoleChoices.VIEWER
     )
-    contact = factories.ContactFactory(mailbox=mailbox)
+    correspondent = factories.CorrespondentFactory(mailbox=mailbox)
     thread = factories.ThreadFactory()
     factories.ThreadAccessFactory(
         mailbox=mailbox, thread=thread, role=models.ThreadAccessRoleChoices.EDITOR
     )
-    factories.MessageFactory(thread=thread, sender=contact)
-    factories.MessageFactory(thread=thread, sender=contact)
+    factories.MessageFactory(thread=thread, sender=correspondent)
+    factories.MessageFactory(thread=thread, sender=correspondent)
 
     client = APIClient()
     client.force_authenticate(user=user)
