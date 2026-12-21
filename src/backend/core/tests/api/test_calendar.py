@@ -1200,6 +1200,7 @@ class TestCalendarRsvpRules:
         "extra",
         [
             (),
+            ("RRULE:FREQ=DAILY",),
             ("RRULE:FREQ=DAILY;COUNT=3",),
             ("RRULE:FREQ=DAILY;INTERVAL=2;COUNT=5",),
             (_SERIES, "EXDATE:20260602T100000Z"),
@@ -1210,6 +1211,17 @@ class TestCalendarRsvpRules:
         self._assert_refused(
             _rsvp_ics(self.series), _rsvp_ics(email), AnswerRefusal.SCHEDULE_CONFLICT
         )
+
+    def test_open_ended_series_keeps_the_calendars_limit(self):
+        weekly = "RRULE:FREQ=WEEKLY"
+        email = _vevent(_GUEST, "20260601T100000Z", weekly)
+        saved = _vevent(_GUEST, "20260601T100000Z", weekly + ";COUNT=2600")
+        stored = ICalendar.from_ical(_rsvp_ics(saved))
+
+        assert self._merge(stored, _rsvp_ics(email)) is None
+        event = stored.walk("VEVENT")[0]
+        assert event["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        assert event["RRULE"]["COUNT"] == [2600]
 
     def test_date_without_its_exception_is_refused(self):
         one_date = _vevent(_GUEST, "20260603T100000Z", _JUNE_3)

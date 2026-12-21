@@ -38,20 +38,32 @@ def _master(events):
     return next((e for e in events if "RECURRENCE-ID" not in e), None)
 
 
-def keep_recurrence_limit(cal, stored):
-    """Calendars can add a COUNT limit to a series that has no end date.
+# Calendars sets these limits in CalendarSanitizerPlugin::DEFAULT_RRULE_CAPS.
+_CALENDARS_LIMITS = {
+    "DAILY": 7300,
+    "WEEKLY": 2600,
+    "MONTHLY": 600,
+    "YEARLY": 100,
+    "HOURLY": 720,
+}
 
-    If the master in ``cal`` has neither COUNT nor UNTIL, this function
-    copies the stored COUNT into its recurrence rule.
+
+def keep_recurrence_limit(cal, stored):
+    """Keep the Calendars limit on a series that has no end date.
+
+    A different COUNT can mean that the organizer has changed the series.
+    Leave that difference visible to the schedule check.
     """
     master = _master(_components(cal, "VEVENT"))
     current = _master(_components(stored, "VEVENT"))
     if master is None or current is None:
         return
     rule = master.get("RRULE")
-    saved = current.get("RRULE", {})
-    if rule and "COUNT" not in rule and "UNTIL" not in rule and "COUNT" in saved:
-        rule["COUNT"] = saved["COUNT"]
+    if not isinstance(rule, dict) or "COUNT" in rule or "UNTIL" in rule:
+        return
+    match current.get("RRULE"):
+        case {"FREQ": [freq], "COUNT": [count]} if count == _CALENDARS_LIMITS.get(freq):
+            rule["COUNT"] = [count]
 
 
 def _same_schedule(incoming, stored):
