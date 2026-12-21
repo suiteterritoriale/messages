@@ -426,10 +426,40 @@ def test_a_date_and_a_sender_that_read_otherwise_are_reported():
     assert f"differs, kept: sender: 1 ({message.id})" in output
 
 
-@pytest.mark.parametrize("option", ["--limit", "--batch-size", "--concurrency"])
+@pytest.mark.parametrize("option", ["--batch-size", "--concurrency"])
 def test_counts_must_be_positive(option):
     with pytest.raises(CommandError, match=">= 1"):
         _run(option, "0")
+
+
+def test_limit_zero_takes_every_thread():
+    for _ in range(3):
+        _thread()
+
+    output, _writes = _run("--limit", "0", "--batch-size", "1")
+
+    assert "Dry run: 3 threads" in output
+    with pytest.raises(CommandError, match="--limit must be >= 0"):
+        _run("--limit", "-1")
+
+
+def test_the_counts_so_far_are_printed_on_the_way():
+    for _ in range(3):
+        _thread()
+
+    with patch("core.management.commands.reparse_messages._REPORT_EVERY", 2):
+        output, _writes = _run("--batch-size", "1")
+
+    lines = output.splitlines()
+    second, third = (
+        lines.index(next(line for line in lines if line.startswith(f"{n} threads,")))
+        for n in (2, 3)
+    )
+    counts = [line for line in lines if line.startswith("message subject:")]
+    assert counts[0].startswith("message subject: 2 (")
+    assert lines.index(counts[0]) in range(second, third)
+    assert counts[1].startswith("message subject: 3 (")
+    assert len(counts) == 2
 
 
 def test_resume_from_starts_after_the_given_thread():

@@ -273,8 +273,7 @@ and this project adheres to
   from received mail: verdicts come from `postmark` only, and the widget's
   Referer moves there. Stop the
   previous version's workers, and once nothing queued before the upgrade
-  is left, run `reparse_messages --apply`, then with each `--resume-from`
-  it prints, until it reports 0 threads
+  is left, run `reparse_messages --apply --limit 0`
 - Read headers written with white space before the colon (`Subject : x`):
   the app ended the headers there
 - Show only what rspamd 4.3.3 scanned: a part, name, charset or link

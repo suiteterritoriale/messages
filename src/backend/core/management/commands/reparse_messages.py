@@ -46,9 +46,11 @@ and the connecting server. Checked again, a DKIM key since rotated or
 revoked fails a message that passed, and SPF has no connecting server to
 check.
 
+The counts so far are printed every 100000 threads, then at the end.
+
 Usage:
     python manage.py reparse_messages                  # dry run, 10000 threads
-    python manage.py reparse_messages --apply --limit 1000000 --concurrency 8
+    python manage.py reparse_messages --apply --limit 0 --concurrency 8  # all
     python manage.py reparse_messages --resume-from <thread id>
     python manage.py reparse_messages --apply --before 2026-07-01 --max-blob-size 20
 """
@@ -86,6 +88,9 @@ from core.mda.utils import message_snippet
 from core.services.search.coalescer import enqueue_thread_reindex
 
 logger = logging.getLogger(__name__)
+
+# Threads between two prints of the counts so far.
+_REPORT_EVERY = 100_000
 
 # What ``clean_display_name`` changes, but spaces at either end. PostgreSQL
 # text holds no NUL, so the class leaves it out.
@@ -178,7 +183,7 @@ class Command(BaseCommand):
             "--limit",
             type=int,
             default=10000,
-            help="Max threads to process this run (default: 10000).",
+            help="Max threads to process this run, 0 for all (default: 10000).",
         )
         parser.add_argument(
             "--batch-size",
@@ -237,8 +242,10 @@ class Command(BaseCommand):
         limit = options["limit"]
         batch_size = options["batch_size"]
         concurrency = options["concurrency"]
-        if min(limit, batch_size, concurrency) < 1:
-            raise CommandError("--limit, --batch-size and --concurrency must be >= 1")
+        if limit < 0:
+            raise CommandError("--limit must be >= 0")
+        if min(batch_size, concurrency) < 1:
+            raise CommandError("--batch-size and --concurrency must be >= 1")
         if not math.isfinite(options["sleep"]) or options["sleep"] < 0:
             raise CommandError("--sleep must be a number of seconds >= 0")
         last_id = None
@@ -264,11 +271,12 @@ class Command(BaseCommand):
 
         done = 0
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            while done < limit:
+            while not limit or done < limit:
                 threads = all_threads
                 if last_id is not None:
                     threads = threads.filter(id__gt=last_id)
-                batch = list(threads[: min(batch_size, limit - done)])
+                size = min(batch_size, limit - done) if limit else batch_size
+                batch = list(threads[:size])
                 if not batch:
                     break
                 # Not deferred: each commit queues its threads for reindexing,
@@ -278,6 +286,9 @@ class Command(BaseCommand):
                 last_id = batch[-1].id
                 # Flushed, so a run killed midway can be resumed.
                 self.stdout.write(f"{done} threads, resume-from: {last_id}")
+                if done // _REPORT_EVERY > (done - len(batch)) // _REPORT_EVERY:
+                    for line in report.lines():
+                        self.stdout.write(line)
                 self.stdout.flush()
                 if options["sleep"]:
                     time.sleep(options["sleep"])
