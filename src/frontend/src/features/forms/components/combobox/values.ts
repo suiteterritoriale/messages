@@ -1,3 +1,8 @@
+import { Option } from "@gouvfr-lasuite/ui-components";
+
+/** The value an option stands for. */
+export const optionValue = (option: Option) => option.value || option.label;
+
 /** Each value once, where it first comes. */
 export const unique = (values: string[]) => Array.from(new Set(values));
 

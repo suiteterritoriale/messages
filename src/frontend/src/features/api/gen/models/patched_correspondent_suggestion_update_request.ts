@@ -7,8 +7,8 @@
  */
 
 /**
- * Validate and apply a change to whether a contact is suggested.
+ * Validate and apply a change to whether a correspondent is suggested.
  */
-export type PatchedContactSuggestionUpdateRequest = {
+export type PatchedCorrespondentSuggestionUpdateRequest = {
   is_suggested?: boolean;
 };

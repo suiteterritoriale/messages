@@ -400,12 +400,31 @@ class MailHelper {
      * as mail hosts treat it in practice.
      */
     static isSameAddress(a: string, b: string): boolean {
-        const toKey = (email: string) => {
-            const parts = this.splitEmail(email.trim());
-            if (!parts) return this.asciiLower(email.trim());
-            return `${this.asciiLower(parts[0])}@${parts[1].toLowerCase()}`;
-        };
-        return toKey(a) === toKey(b);
+        return this.addressKey(a) === this.addressKey(b);
+    }
+
+    /**
+     * Whether `name` says nothing the address does not already say: none,
+     * the address itself in any case, or its local part as written
+     * (contacts used to be named so). A local part only made of letters and
+     * digits, such as "accueil", may well have been chosen: it is a name.
+     * Mirrors `Correspondent.is_name_made_up` of the backend.
+     */
+    static isNameMadeUp(name: string | null | undefined, email: string): boolean {
+        const trimmed = (name ?? "").trim();
+        const address = email.trim();
+        if (!trimmed || this.asciiLower(trimmed) === this.asciiLower(address)) return true;
+        return trimmed === (this.splitEmail(address)?.[0] ?? "") && !/^[\p{L}\p{N}]+$/u.test(trimmed);
+    }
+
+    /**
+     * The spelling of an address shared by all the spellings `isSameAddress`
+     * deems the same: a key to look addresses up by.
+     */
+    static addressKey(email: string): string {
+        const parts = this.splitEmail(email.trim());
+        if (!parts) return this.asciiLower(email.trim());
+        return `${this.asciiLower(parts[0])}@${parts[1].toLowerCase()}`;
     }
 
     /**

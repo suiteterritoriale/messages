@@ -16,7 +16,7 @@ export type Mailbox = {
   readonly id: string;
   readonly email: string;
   /**
-   * Return the display name of the mailbox (its contact name).
+   * Return the display name of the mailbox.
    * @nullable
    */
   readonly name: string | null;

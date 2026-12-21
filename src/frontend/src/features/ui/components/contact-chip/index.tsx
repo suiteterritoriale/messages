@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { IconSize, IconType } from "@gouvfr-lasuite/ui-components";
 import { Tooltip } from "@/features/ui/components/tooltip";
-import { Contact } from "@/features/api/gen/models";
+import { Correspondent } from "@/features/api/gen/models";
 import { Icon } from "@/features/ui/components/icon";
 import { ContactPopover } from "./contact-popover";
 import { DateHelper } from "@/features/utils/date-helper";
@@ -23,7 +23,7 @@ export type ContactChipDeliveryAction = {
 };
 
 type ContactChipProps = {
-    contact: Pick<Contact, "name" | "email">;
+    contact: Pick<Correspondent, "name" | "email">;
     status?: ContactChipDeliveryStatus | ContactChipSenderStatus;
     displayOnlyEmail?: boolean;
     displayOnlyFullName?: boolean;
@@ -78,6 +78,8 @@ export const ContactChip = ({ contact, status, displayOnlyEmail = false, display
                 onOpenChange={setIsPopoverOpen}
                 deliveryStatus={deliveryStatusInfo}
                 deliveryActions={deliveryActions}
+                isUser={isUser}
+                isUntrustedSender={status === 'forged' || status === 'unverified'}
             />
         </div>
     );

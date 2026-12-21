@@ -1946,6 +1946,106 @@ describe("ComboBox leaving the input", () => {
     });
 });
 
+describe("ComboBox options changing without typing", () => {
+    const [ALICE, BOB, CAROL, DAVE] = ["alice", "bob", "carol", "dave"].map((name) => `${name}@example.com`);
+
+    const mounted: { root: Root, container: HTMLElement }[] = [];
+    afterEach(() => {
+        act(() => {
+            mounted.splice(0).forEach(({ root, container }) => {
+                root.unmount();
+                container.remove();
+            });
+        });
+    });
+
+    /** The menu open on `emails` for what is typed, and what offers others. */
+    const renderOffering = async (emails: string[]) => {
+        const onChange = vi.fn();
+        const container = document.createElement("div");
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        mounted.push({ root, container });
+        const offer = (offered: string[]) => act(async () => {
+            root.render(
+                <CunninghamProvider>
+                <ContextMenuProvider>
+                    <ComboBox
+                        label="To"
+                        options={offered.map((email) => ({ label: email, value: email }))}
+                        onChange={onChange}
+                        valueValidator={MailHelper.isValidEmail}
+                    />
+                </ContextMenuProvider>
+                </CunninghamProvider>
+            );
+        });
+        await offer(emails);
+        const input = container.querySelector<HTMLInputElement>("input:not([type=hidden])")!;
+        await act(async () => {
+            input.focus();
+        });
+        await typeInto(input, "exa");
+        return { input, onChange, offer };
+    };
+
+    const pressKey = async (input: HTMLInputElement, key: string) => {
+        await act(async () => {
+            input.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key }));
+        });
+    };
+    const highlighted = () => document.querySelector(".c__combobox__menu__item--highlight")?.textContent;
+
+    it.each(["Enter", "Tab"])("picks with %s the option highlighted on its own, another one offered before it", async (key) => {
+        const { input, onChange, offer } = await renderOffering([BOB, CAROL]);
+        expect(highlighted()).toBe(BOB);
+
+        await offer([ALICE, BOB, CAROL]);
+        expect(highlighted()).toBe(BOB);
+        await pressKey(input, key);
+
+        expect(onChange).toHaveBeenLastCalledWith([BOB]);
+    });
+
+    it("picks the option reached with the arrows, wherever it goes", async () => {
+        const { input, onChange, offer } = await renderOffering([BOB, CAROL]);
+        await pressKey(input, "ArrowDown");
+
+        await offer([ALICE, BOB, DAVE, CAROL]);
+        expect(highlighted()).toBe(CAROL);
+        await offer([CAROL, ALICE]);
+        expect(highlighted()).toBe(CAROL);
+        await pressKey(input, "Enter");
+
+        expect(onChange).toHaveBeenLastCalledWith([CAROL]);
+    });
+
+    it("picks nothing once the highlighted option is gone, until another is reached", async () => {
+        const { input, onChange, offer } = await renderOffering([ALICE, BOB]);
+
+        await offer([BOB, CAROL]);
+        expect(highlighted()).toBeUndefined();
+        await offer([DAVE, BOB, CAROL]);
+        expect(highlighted()).toBeUndefined();
+        await pressKey(input, "Enter");
+        expect(onChange).not.toHaveBeenCalled();
+
+        await pressKey(input, "ArrowDown");
+        await pressKey(input, "Enter");
+        expect(onChange).toHaveBeenLastCalledWith([DAVE]);
+    });
+
+    it("highlights the first option again on typing", async () => {
+        const { input, offer } = await renderOffering([BOB, CAROL]);
+        await pressKey(input, "ArrowDown");
+        await offer([ALICE, BOB, CAROL]);
+
+        await typeInto(input, "exam");
+
+        expect(highlighted()).toBe(ALICE);
+    });
+});
+
 describe("ComboBox announcements", () => {
     const ALICE = "alice@example.com";
     const BOB = "bob@example.com";

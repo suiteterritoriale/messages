@@ -5,6 +5,7 @@
  * This is the messages API schema.
  * OpenAPI spec version: 1.0.0 (v1.0)
  */
+import type { DraftMessageRequestRequestRecipientNames } from "./draft_message_request_request_recipient_names";
 import type { DraftMessageRequestRequestAttachmentsItem } from "./draft_message_request_request_attachments_item";
 
 export type DraftMessageRequestRequest = {
@@ -33,6 +34,8 @@ export type DraftMessageRequestRequest = {
   cc?: string[];
   /** List of BCC recipient email addresses */
   bcc?: string[];
+  /** Names known for some recipients, by email address (e.g. the address book entry they were picked from). Only given to the addresses the mailbox has no name for yet. */
+  recipientNames?: DraftMessageRequestRequestRecipientNames;
   /** List of attachment objects with blobId, partId, and name */
   attachments?: DraftMessageRequestRequestAttachmentsItem[];
   /**

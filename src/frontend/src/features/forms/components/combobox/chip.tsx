@@ -1,4 +1,4 @@
-import { Button, IconType } from "@gouvfr-lasuite/ui-components";
+import { Button, IconType, Spinner } from "@gouvfr-lasuite/ui-components";
 import { Tooltip } from "@/features/ui/components/tooltip";
 import { Icon } from "@/features/ui/components/icon";
 import clsx from "clsx";
@@ -67,3 +67,33 @@ export const Chip = ({ label, onRemove, warning, className, "aria-describedby": 
         </Tooltip>
     );
 }
+
+type PendingChipProps = {
+    label: string;
+    cancelLabel: string;
+    onCancel: () => void;
+};
+
+/**
+ * A chip of what is on its way to the field, such as the members of a
+ * group: no value of the field, so out of the chip grid, and never dragged.
+ */
+export const PendingChip = ({ label, cancelLabel, onCancel }: PendingChipProps) => (
+    <span className="c__combobox__pending-chip">
+        <Spinner size="sm" />
+        <span className="c__combobox__chip__label">{label}</span>
+        <Button
+            className="c__combobox__chip__clear"
+            onClick={(e) => {
+                e.stopPropagation();
+                onCancel();
+            }}
+            color="neutral"
+            variant="tertiary"
+            size="small"
+            icon={<Icon name="close" />}
+            aria-label={cancelLabel}
+            type="button"
+        />
+    </span>
+);

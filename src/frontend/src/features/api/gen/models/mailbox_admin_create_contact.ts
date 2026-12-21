@@ -5,9 +5,9 @@
  * This is the messages API schema.
  * OpenAPI spec version: 1.0.0 (v1.0)
  */
-import type { Contact } from "./contact";
+import type { Correspondent } from "./correspondent";
 
 /**
  * @nullable
  */
-export type MailboxAdminCreateContact = Contact | null;
+export type MailboxAdminCreateContact = Correspondent | null;
