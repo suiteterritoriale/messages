@@ -126,8 +126,21 @@ Messages uses environment variables as the primary configuration method:
 
 #### MTA-in (Inbound Email)
 - Configured via `deploy/env/production/mta-in.defaults`
-- Uses custom milter for synchronous delivery during SMTP sessions
+- Use pymta (`mta-in-py`), which delivers to the MDA during the SMTP session. The Postfix + milter image (`mta-in`) is deprecated, see [Which one to use](../src/mta-in/README.md#which-one-to-use)
 - Validates recipients via REST API before accepting messages
+- Give it a certificate: without one, pymta does not advertise STARTTLS and all inbound mail reaches your MX in clear text
+
+##### STARTTLS on the MX
+
+pymta advertises STARTTLS when it has a certificate for the MX name (`mx1.mail.yourdomain.com` above):
+
+- Set `PYMTA_TLS_CERT_FILE` to the full chain and `PYMTA_TLS_KEY_FILE` to the private key, mounted read-only. Set both or neither: pymta refuses to start with only one.
+- Set `PYMTA_SMTP_HOSTNAME` to the same name, so that the banner and the `Received` header match the certificate.
+- Renewing needs no restart. Replace the files, then send `SIGHUP` to the container (`docker kill -s HUP <container>`). If the new files do not load, pymta logs `tls_reload_rejected` and keeps the previous certificate. See [Certificate renewal](../src/mta-in/README.md#certificate-renewal).
+- Leave `PYMTA_REQUIRE_TLS` off on a public MX: it refuses every sender that cannot do TLS. Publish MTA-STS or DANE for your domains instead.
+- Check from outside: `openssl s_client -starttls smtp -connect mx1.mail.yourdomain.com:25 -verify_hostname mx1.mail.yourdomain.com -brief`
+
+TLS versions, ciphers and dual RSA + ECDSA certificates are covered in the [pymta README](../src/mta-in/README.md#dual-certificates-rsa--ecdsa).
 
 #### Outbound Email
 - Configured via `MTA_OUT_*` in `deploy/env/production/backend.defaults`
