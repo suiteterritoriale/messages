@@ -29,10 +29,10 @@ from icalendar.parser import Contentlines
 from core.mda.addresses import ascii_lower
 from core.services.calendar.answer import (
     check_invitation,
-    is_cancelled,
     merge_answer,
+    set_answer,
 )
-from core.services.calendar.attendees import attendee_key, attendees_of
+from core.services.calendar.attendees import attendee_key
 from core.services.calendar.ics_rebuild import rebuild_for_storage
 from core.services.calendar.reply import ReplyOutcome, answers_by_key, parse_reply
 from core.services.calendar.reply_order import (
@@ -784,7 +784,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         Messages first tries the address of the calendar owner. This lets
         a user answer for a shared mailbox. If the owner has no match,
         Messages tries ``attendee_email``. At least one address must match
-        an attendee on an active event.
+        an attendee on the series or the selected date.
 
         Messages updates the existing copy or creates one. Success means
         that the server accepted the write. The server controls delivery
@@ -1113,20 +1113,8 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
 
     @staticmethod
     def _update_partstat(cal, attendee_email, new_partstat):
-        """This method sets PARTSTAT and removes RSVP for each matching attendee.
-
-        It skips cancelled events. It returns True if it finds a match,
-        even if the attendee already has the requested PARTSTAT.
-        """
-        updated = False
-        for comp in cal.walk("VEVENT"):
-            if is_cancelled(comp):
-                continue
-            for att in attendees_of(comp, attendee_email):
-                att.params["PARTSTAT"] = new_partstat
-                att.params.pop("RSVP", None)
-                updated = True
-        return updated
+        """Return True if the attendee can answer this invitation."""
+        return set_answer(cal.walk("VEVENT"), attendee_email, new_partstat)
 
     def _pick_calendar(self, calendar_id):
         """Resolve ``calendar_id`` to the matching calendar dict.

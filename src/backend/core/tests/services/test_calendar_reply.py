@@ -114,6 +114,18 @@ def test_answer_for_the_series_goes_to_an_exception_without_answer():
     assert _partstat(exception, OTHER) == "NEEDS-ACTION"
 
 
+def test_answer_for_the_series_skips_a_cancelled_date():
+    stored = ICalendar.from_ical(SERIES)
+    cancelled = stored.walk("VEVENT")[1]
+    cancelled.add("STATUS", "CANCELLED")
+    before = cancelled.to_ical()
+
+    _, (series, exception) = _apply(_reply((None, "ACCEPTED", 0)), stored)
+
+    assert _partstat(series) == "ACCEPTED"
+    assert exception.to_ical() == before
+
+
 def test_answer_for_the_series_keeps_a_different_answer_for_an_exception():
     stored = ICalendar.from_ical(SERIES)
     _apply(_reply((MOVED, "DECLINED", 1)), stored)

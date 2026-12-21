@@ -1,8 +1,8 @@
-"""Messages saves an attendee's RSVP in an existing calendar copy."""
+"""Apply an attendee's answer to a calendar event."""
 
 from enum import StrEnum
 
-from core.services.calendar.attendees import attendee_key, attendees_of
+from core.services.calendar.attendees import attendee_key, attendees_of, partstat_of
 
 
 class AnswerRefusal(StrEnum):
@@ -81,17 +81,39 @@ def is_cancelled(vevent):
     return str(vevent.get("STATUS") or "").upper() == "CANCELLED"
 
 
-def _set_answer(vevent, identity, partstat):
-    """Set PARTSTAT and remove RSVP for the first matching attendee.
+def follows_series(event, identity, previous):
+    """Return True if this occurrence takes the new series answer.
 
-    Return False if the event has no matching attendee.
+    Moving a meeting gives it a separate calendar entry. That entry does
+    not say whether the attendee answered it separately. If its answer
+    matches the previous series answer, let it change with the series.
+    NEEDS-ACTION means the attendee has made no choice for this date.
+    Keep any other answer.
     """
-    attendees = attendees_of(vevent, identity)
-    if not attendees:
+    return not is_cancelled(event) and partstat_of(event, identity) in (
+        "NEEDS-ACTION",
+        previous,
+    )
+
+
+def set_answer(events, identity, partstat):
+    """Answer one event, a series with its exceptions, or one date.
+
+    Return False if the attendee cannot answer the selected event.
+    """
+    if not events:
         return False
-    params = attendees[0].params
-    params["PARTSTAT"] = partstat
-    params.pop("RSVP", None)
+    master = _master(events)
+    target = master if master is not None else events[0]
+    previous = partstat_of(target, identity)
+    if previous is None or is_cancelled(target):
+        return False
+    for event in events:
+        if event is not target and not follows_series(event, identity, previous):
+            continue
+        for attendee in attendees_of(event, identity):
+            attendee.params["PARTSTAT"] = partstat
+            attendee.params.pop("RSVP", None)
     return True
 
 
@@ -159,10 +181,9 @@ def merge_answer(stored, invitation, identity, partstat):
     an ``AnswerRefusal`` and leaves ``stored`` unchanged.
 
     The email supplies the UID. All events must also have the same organizer.
-    The RSVP applies to the series master or to one matching exception.
-
     The selected event must have the same schedule in both copies.
-    Only that event gets the answer.
+    A series answer also applies to the dates that follow the series.
+    A reply to one date changes only that date.
 
     The merge clears SCHEDULE-AGENT=CLIENT on each organizer. It removes
     SCHEDULE-FORCE-SEND from the organizer and the answering attendee.
@@ -198,7 +219,12 @@ def merge_answer(stored, invitation, identity, partstat):
     keep_recurrence_limit(invitation, stored)
     if not _same_schedule(incoming, target):
         return AnswerRefusal.SCHEDULE_CONFLICT
-    if not _set_answer(target, identity, partstat):
+    if master is None:
+        events = [target]
+    else:
+        cancelled = {_date_of(e) for e in vevents if is_cancelled(e)}
+        events = [e for e in events if _date_of(e) not in cancelled]
+    if not set_answer(events, identity, partstat):
         return AnswerRefusal.NOT_INVITED
 
     for event in _components(stored, "VEVENT"):
