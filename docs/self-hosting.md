@@ -132,13 +132,14 @@ Messages uses environment variables as the primary configuration method:
 
 ##### STARTTLS on the MX
 
-pymta advertises STARTTLS when it has a certificate for the MX name (`mx1.mail.yourdomain.com` above):
+pymta advertises STARTTLS when it has a certificate. The certificate must cover every hostname your MX records publish (`mx1.mail.yourdomain.com` above), or senders that enforce MTA-STS or DANE cannot deliver.
 
-- Set `PYMTA_TLS_CERT_FILE` to the full chain and `PYMTA_TLS_KEY_FILE` to the private key, mounted read-only. Set both or neither: pymta refuses to start with only one.
+- Set `PYMTA_TLS_CERT_FILE` to the full chain and `PYMTA_TLS_KEY_FILE` to the private key. Mount the directory that holds them read-only, not the two files one by one: a file mounted on its own keeps showing the old content once it is replaced on the host. Set both or neither: pymta refuses to start with only one.
+- Make the key readable by the container user (UID 65532 in the published image), or pymta exits at startup.
 - Set `PYMTA_SMTP_HOSTNAME` to the same name, so that the banner and the `Received` header match the certificate.
-- Renewing needs no restart. Replace the files, then send `SIGHUP` to the container (`docker kill -s HUP <container>`). If the new files do not load, pymta logs `tls_reload_rejected` and keeps the previous certificate. See [Certificate renewal](../src/mta-in/README.md#certificate-renewal).
+- Renewing needs no restart. Replace the files in the mounted directory, then send `SIGHUP` to the container (`docker kill -s HUP <container>`). If the new files do not load, pymta logs `tls_reload_rejected` and keeps the previous certificate. See [Certificate renewal](../src/mta-in/README.md#certificate-renewal).
 - Leave `PYMTA_REQUIRE_TLS` off on a public MX: it refuses every sender that cannot do TLS. Publish MTA-STS or DANE for your domains instead.
-- Check from outside: `openssl s_client -starttls smtp -connect mx1.mail.yourdomain.com:25 -verify_hostname mx1.mail.yourdomain.com -brief`
+- Check from outside: `openssl s_client -starttls smtp -connect mx1.mail.yourdomain.com:25 -verify_hostname mx1.mail.yourdomain.com -verify_return_error -brief </dev/null`
 
 TLS versions, ciphers and dual RSA + ECDSA certificates are covered in the [pymta README](../src/mta-in/README.md#dual-certificates-rsa--ecdsa).
 
