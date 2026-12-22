@@ -48,7 +48,7 @@ describe("linkifyNode", () => {
         );
     });
 
-    // What rspamd 4.3.3 extracts, probed with rspamadm: a URL is linked only
+    // What rspamd 4.3.4 extracts, probed with rspamadm: a URL is linked only
     // when rspamd extracts it with the same host.
     it.each([
         // Linked.
@@ -234,7 +234,7 @@ describe("linkifyNode with the sources", () => {
         expect(linked(source)).toEqual([]);
     });
 
-    // rspamd 4.3.3 extracts "https://a.example/x" of each.
+    // rspamd 4.3.4 extracts "https://a.example/x" of each.
     it.each([
         "<div>https://a.example/x</div><div>text</div>",
         '<div dir="ltr">https://a.example/x</div><div class="gmail_quote">On Monday</div>',
@@ -250,7 +250,7 @@ describe("linkifyNode with the sources", () => {
         expect(linked(source)).toEqual(["https://a.example/x"]);
     });
 
-    // rspamd 4.3.3 extracts "https://a.examplex.test" of each.
+    // rspamd 4.3.4 extracts "https://a.examplex.test" of each.
     it.each([
         "<b>https://a.example</b>x.test",
         "<ul><li>https://a.example</li><li>x.test</li></ul>",
@@ -274,7 +274,7 @@ describe("linkifyNode with the sources", () => {
     });
 
     it("should leave out the content of a style element", () => {
-        // rspamd 4.3.3 extracts "https://a.example/phttps://b.example".
+        // rspamd 4.3.4 extracts "https://a.example/phttps://b.example".
         const source = "https://a.example/p<style> p{color:red} </style><b>https://b.example</b><br>text";
         expect(linked(source)).toEqual([]);
         expect(linkifyHtml(source.replace("<br>", ""))).not.toContain("<a ");

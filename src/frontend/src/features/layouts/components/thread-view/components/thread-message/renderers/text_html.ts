@@ -55,14 +55,25 @@ function removeLoadedUrls(node: Element): void {
             attribute.value = blockCssUrls(value);
         }
     }
-    if (node.localName === "style") {
+}
+
+/**
+ * Take what loads a URL out of the `<style>` elements under `root`, once it is
+ * sanitized: DOMPurify moves the text of an element it drops to its parent, so
+ * a style in an SVG can gain text after the hooks saw it.
+ */
+function removeStyleUrls(root: ParentNode): void {
+    for (const style of Array.from(root.querySelectorAll("style"))) {
         // The browser reads its text nodes only, not those of an element in it.
-        const css = Array.from(node.childNodes)
+        const css = Array.from(style.childNodes)
             .filter((child) => child.nodeType === Node.TEXT_NODE || child.nodeType === Node.CDATA_SECTION_NODE)
             .map((child) => (child as Text).data)
             .join("");
         const safe = blockCssUrls(css);
-        if (safe !== css) node.textContent = safe;
+        if (safe !== css) style.textContent = safe;
+    }
+    for (const template of Array.from(root.querySelectorAll("template"))) {
+        removeStyleUrls(template.content);
     }
 }
 
@@ -193,10 +204,13 @@ export function sanitizeTextHtml(
         }
     });
 
-    return domPurify.sanitize(content, {
+    // Null when the content has no body, such as a frameset.
+    const fragment: DocumentFragment | null = domPurify.sanitize(content, {
         // <source> is forbidden so a <picture> always renders its <img> fallback,
         // whose src goes through the CID resolution and the image proxy.
         FORBID_TAGS: ["script", "object", "iframe", "embed", "audio", "video", "source"],
         RETURN_DOM_FRAGMENT: true,
     });
+    if (fragment) removeStyleUrls(fragment);
+    return fragment;
 }

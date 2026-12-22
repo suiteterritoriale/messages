@@ -409,8 +409,9 @@ indeterminate and matches **neither** verdict.
 key-record lookup that doesn't complete (timeout / SERVFAIL) is
 **indeterminate**, not a forgery. A *settled* answer (NXDOMAIN, NODATA, a name
 that cannot be formed, a selector with no key record) is not held: the seal can
-never validate, so it is `untrusted` at once. At most 8 key lookups are made
-per message; past that, lookups are refused as "no key". Because we only
+never validate, so it is `untrusted` at once. Each key is looked up once, and at
+most 8 per message, so a chain of over about 8 hops is `untrusted`: past that,
+lookups are refused as "no key". Because we only
 verify seals from a listed sealer, a `dnsfail` only ever arises for a message
 **claiming one of your trusted sealers**. Such a message is held for retry
 (`Decision.RETRY`) by the `arc` pipeline step — never delivered unverified,

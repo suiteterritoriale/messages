@@ -190,6 +190,56 @@ class TestEncodingProblem:
             # Not UTF-8 though it says so: read in the fallback charset.
             (b"Content-Type: text/plain; charset=utf-8\r\n\r\ncaf\xe9\r\n", True),
             (b"Content-Type: text/plain; charset=utf-8\r\n\r\ncaf\xc3\xa9\r\n", False),
+            # A Content-Type that does not read: the text is an attachment.
+            (b"Content-Type: text/plain;;; charset=utf-8\r\n\r\nhi\r\n", True),
+            (b"Content-Type: text/plain; Windows-1252\r\n\r\nhi\r\n", True),
+            (b"Content-Type: text/plain; charset=\r\n\r\nhi\r\n", True),
+            (b"Content-Type: application/pdf; name=a.pdf\r\n\r\n%PDF\r\n", False),
+            # A control character: so is the text.
+            (b"Content-Type: text/plain\r\n\r\nl\x19heure\r\n", True),
+            (b"Content-Type: text/html\r\n\r\n<p>l\x19heure</p>\r\n", True),
+            (b"\r\nl\x19heure\r\n", True),
+            (b"Content-Type: text/plain\r\n\r\na\tb\x0c\r\n", False),
+            # Two types: so is the text. Twice the same is one.
+            (
+                b"Content-Type: text/plain\r\nContent-Type: text/html\r\n\r\nhi\r\n",
+                True,
+            ),
+            (
+                b"Content-Type: text/plain\r\nContent-Type: text/plain\r\n\r\nhi\r\n",
+                False,
+            ),
+            # Plain text the spam filter reads as HTML: so is the text.
+            (
+                b"Content-Type: text/plain\r\n\r\n"
+                b"<html><body><p>a</p><div>b</div></body></html>\r\n",
+                True,
+            ),
+            (b"Content-Type: text/plain\r\n\r\n1 < 2, <b>hi</b>\r\n", False),
+            (
+                b"Content-Type: text/plain; name=page.txt\r\n"
+                b"Content-Disposition: attachment; filename=page.txt\r\n\r\n"
+                b"<html><body><p>a</p><div>b</div></body></html>\r\n",
+                False,
+            ),
+            # A name that does not read: so is the text, unless sent as a file.
+            (
+                b"Content-Type: text/plain\r\n"
+                b"Content-Disposition: inline; filename*=x-bogus''a.html\r\n\r\nhi\r\n",
+                True,
+            ),
+            (
+                b"Content-Type: text/plain\r\n"
+                b"Content-Disposition: attachment; filename=my notes.txt\r\n\r\nhi\r\n",
+                False,
+            ),
+            # A control character in a text file, attached as any file.
+            (
+                b"Content-Type: text/plain; name=log.txt\r\n"
+                b"Content-Disposition: attachment; filename=log.txt\r\n"
+                b"\r\nl\x19heure\r\n",
+                False,
+            ),
             # A delimiter in another case: no part is shown.
             (b"\r\nshown\r\n--B\r\n\r\nscanned apart\r\n", True),
             # A multipart shown without its parts (``_ext.withheld``).

@@ -1,6 +1,6 @@
 """Content-Disposition and attachment names (``jmap_email.dispositions``).
 A name is read only from headers every reader reads alike; each input of
-the rspamd 4.3.3 cases these tests held before is kept."""
+the rspamd cases these tests held before is kept."""
 
 import pytest
 

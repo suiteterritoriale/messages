@@ -2617,11 +2617,30 @@ class Message(BaseModel):
         read it (the parser's ``isEncodingProblem``): withheld because its
         encoding is damaged or read otherwise by other readers, or text in a
         charset that does not read it. Also when parts are left out: a
-        multipart shown without its parts, parts past the parser's limits.
+        multipart shown without its parts, parts past the parser's limits. And
+        when a part, maybe the text of the message, is an attachment without a
+        name: its ``Content-Type`` does not read or is given twice, not the
+        same, or its text holds a control character, reads as HTML or, not
+        sent as an attachment, has a name that does not read. A text file
+        attached under a name is no such part.
         """
+        unread_type = {"MalformedContentTypeDefect", "ConflictingContentTypeDefect"}
+        unread_text = {"BinaryTextDefect", "PlainTextReadAsHtmlDefect"}
+
+        def is_hidden_text(part):
+            defects = set(part.get("_ext", {}).get("defects", []))
+            if defects & unread_type:
+                return True
+            if part.get("name"):
+                return False
+            return bool(defects & unread_text) or (
+                "TextNamedAsFileDefect" in defects
+                and part.get("disposition") != "attachment"
+            )
+
         parsed = self.get_parsed_data()
         return self._structure_withheld or any(
-            part.get("isEncodingProblem")
+            part.get("isEncodingProblem") or is_hidden_text(part)
             for field in ("textBody", "htmlBody", "attachments")
             for part in parsed.get(field) or []
         )

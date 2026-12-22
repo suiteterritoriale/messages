@@ -205,8 +205,16 @@ describe("layer 1 — remote images only load through the proxy", () => {
     `<svg><style>rect{fill:url(${APP_URL})}</style><rect/></svg>`,
     `<svg><style>rect{fill:u<g>x</g>rl(${APP_URL})}</style><rect/></svg>`,
     `<svg><style>rect{fill:<foreignObject><p>url(${APP_URL})</p></foreignObject>}</style><rect/></svg>`,
+    // Elements DOMPurify drops, their text moving up into the style.
+    `<svg><style>rect{fill:<foo>url(${APP_URL})</foo>}</style><rect/></svg>`,
+    `<svg><style>rect{fill:ur<foo>l(${APP_URL})</foo>}</style><rect/></svg>`,
+    `<svg><style>rect{fill:<foo>u<bar>rl(</bar></foo>${APP_URL})}</style><rect/></svg>`,
   ])("keeps no loaded URL in %s", (html) => {
     expect(renderWithImages(`<p>before</p>${html}`)).not.toMatch(/evil\.example/i);
+  });
+
+  it("shows nothing of a content with no body", () => {
+    expect(sanitizeTextHtml("<frameset></frameset>", new Map())).toBeNull();
   });
 
   it("keeps what loads nothing", () => {

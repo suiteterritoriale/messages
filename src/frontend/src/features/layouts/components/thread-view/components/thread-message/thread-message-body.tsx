@@ -16,6 +16,7 @@ import { handle } from "@/features/utils/errors";
 import MailHelper from "@/features/utils/mail-helper";
 import { isWithheld, renderBodyPartsDocument } from "./renderers";
 import { htmlSource, linkifyNode } from "./renderers/linkify";
+import { breakLongRuns } from "./renderers/text_plain";
 import {
     copyMessageInto,
     findAnchorTarget,
@@ -207,6 +208,7 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
                     : { text: part.content, joined: part.content })
             : undefined;
         linkifyNode(doc.body, sources);
+        breakLongRuns(doc.body);
         return doc;
     }, [bodyParts, cidToBlobUrlMap, externalImageOptions, driveUrl, t]);
 

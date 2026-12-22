@@ -89,7 +89,7 @@ class TestRead:
         assert charsets.read(data, label) is None
 
 
-# What ICU 76 reads with the converter rspamd 4.3.3 takes for each label
+# What ICU 76 reads with the converter rspamd 4.3.4 takes for each label
 # (PyICU, ``icu.UnicodeString(data, converter, "replace")``).
 _ICU = [
     ("gbk", b"\x81.exe", "\N{REPLACEMENT CHARACTER}.exe"),

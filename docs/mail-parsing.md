@@ -13,7 +13,7 @@ shows within what a spam filter scanned.
    such content to the app.
 2. **Display.** The app shows what a strict RFC reading gives, which every
    reader shares, plus the leniencies a spam filter in front of us scans
-   the same way: rspamd 4.3.3 and mail-parser 1.0.6 (exav's parser), our
+   the same way: rspamd 4.3.4 and mail-parser 1.0.6 (exav's parser), our
    references, or any reasonable filter that may sit upstream of us.
    Content outside that is not shown, and the reader is told so.
 3. **Display features.** Autolinking, attachment names and extensions,

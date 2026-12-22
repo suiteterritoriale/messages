@@ -436,7 +436,7 @@ class TestHeaderAmbiguity:
         ],
     )
     def test_a_from_with_two_addresses_to_rspamd(self, sender):
-        """rspamd 4.3.3 reads two addresses in each, and checks no DMARC."""
+        """rspamd 4.3.4 reads two addresses in each, and checks no DMARC."""
         raw = b"From: " + sender + b"\nSubject: t\n\nx\n"
         assert "MultipleFromAddressesDefect" in defects_of(raw)
 
@@ -544,7 +544,7 @@ class TestStructuralAmbiguity:
                 ["AmbiguousDelimiterDefect"],
                 id="after-close",
             ),
-            # Foxmail's "…=----": alone, rspamd 4.3.3 splits it as we do.
+            # Foxmail's "…=----": alone, rspamd 4.3.4 splits it as we do.
             pytest.param(
                 b"a--",
                 b"--a--\nContent-Type: text/html\n\nx\n--a----\n",
@@ -1266,7 +1266,7 @@ class TestDataAfterAnEarlyPadding:
                 "textBody",
                 "hello\r\n",
             ),
-            # rspamd 4.3.3 reads "evil.comx.example" without the patch.
+            # rspamd 4.3.4 reads "evil.comx.example" without the patch.
             (
                 base64.b64encode(b"go https://evil.com")
                 + b"\n"
@@ -1325,7 +1325,7 @@ class TestDataAfterAnEarlyPadding:
 
 
 class TestPartsRspamdScansAsAnotherType:
-    """rspamd 4.3.3's lua_magic picks a part's type from its name and
+    """rspamd 4.3.4's lua_magic picks a part's type from its name and
     content: such a part is a file here, not text it did not scan."""
 
     @staticmethod
@@ -1380,6 +1380,22 @@ class TestPartsRspamdScansAsAnotherType:
         assert parsed["textBody"] == parsed["htmlBody"] == []
         assert len(parsed["attachments"]) == 1
         assert "PlainTextReadAsHtmlDefect" in parsed["_ext"]["defects"]
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            b"Content-Type: text/plain; name*=x-bogus''a.html\n"
+            b"Content-Disposition: inline\n",
+            b"Content-Type: text/plain\n"
+            b"Content-Disposition: inline; filename*=x-bogus''a.html\n",
+        ],
+    )
+    def test_text_with_a_name_not_read_is_a_file(self, headers):
+        """rspamd reads ``a.html``, so the text as HTML."""
+        parsed = self._parsed(headers, b"x <!-- https://evil.example/ -->")
+        assert parsed["textBody"] == parsed["htmlBody"] == []
+        assert [part["name"] for part in parsed["attachments"]] == [None]
+        assert "TextNamedAsFileDefect" in parsed["_ext"]["defects"]
 
     @pytest.mark.parametrize("name", [b"page.html", b"PAGE.HTM"])
     def test_text_named_as_html_is_a_file(self, name):

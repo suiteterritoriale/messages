@@ -1,12 +1,12 @@
 # rspamd-diff
 
-Checks that what `jmap_email` shows is what rspamd 4.3.3 scanned: each
+Checks that what `jmap_email` shows is what rspamd 4.3.4 scanned: each
 part's content, text, attachment name, the subject and the From
 addresses. Run it before a release and after an rspamd upgrade. It needs
 Docker and is not part of the test suite.
 
 - `jmapdiff.lua`: an `rspamadm` command, mounted into the
-  `rspamd/rspamd:4.3.3` image, that writes what rspamd parsed as one JSON
+  `rspamd/rspamd:4.3.4` image, that writes what rspamd parsed as one JSON
   line per message.
 - `gen.py`: writes hostile messages (damaged encodings, boundaries, names,
   charsets, subjects, From fields).

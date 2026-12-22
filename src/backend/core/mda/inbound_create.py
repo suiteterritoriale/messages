@@ -398,8 +398,9 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
     Returns the created Message on success, or None on failure.
     Callers that only need a boolean can check truthiness of the return value.
 
+    A message names the correspondents it creates, unless it is spam or forged.
     ``sender_authenticated`` tells that the From address is proven: only then
-    may the message name a correspondent the mailbox has no real name for.
+    may the message name a sender the mailbox already has, without a real name.
 
     When ``is_outbound`` is True:
     - ``is_sender`` is forced to True
@@ -524,6 +525,16 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                         "Error adding label %s from channel: %s", tag_id, e
                     )
 
+        # The name of a correspondent shows on every message of the address and
+        # goes in the To of the replies: none is taken from a spam or forged
+        # message, for its sender or its recipients. An imported spam only has
+        # the flag of its folder.
+        takes_names = not (
+            is_spam
+            or message_flags.get("is_spam")
+            or (postmark or {}).get("auth") == VERDICT_FORGED
+        )
+
         # --- 4. Get or Create Sender Correspondent --- #
         # Only a message with exactly one From address has a sender. Picking
         # one of several would show an author the others may contradict.
@@ -538,7 +549,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
             sender_name = "Unknown Sender"
         else:
             sender_email = sender["email"]
-            sender_name = sender["name"] or ""
+            sender_name = (sender["name"] or "") if takes_names else ""
 
         try:
             # Validate sender_email format before saving
@@ -561,10 +572,8 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     mailbox.id,
                 )
             # The name a correspondent signs with, unless the mailbox knows
-            # them by another one. Only from a proven sender, on a message
-            # that is not spam: the name shows on every message of the
-            # address and goes in the To of the replies.
-            elif sender_authenticated and not is_spam:
+            # them by another one. Only from a proven sender.
+            elif sender_authenticated and takes_names:
                 sender_correspondent.adopt_name(_correspondent_name(sender_name))
 
         except ValidationError as e:
@@ -731,7 +740,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
     for recipient_type, recipients_list in recipient_types_to_process:
         for recipient_data in recipients_list:
             email = recipient_data.get("email")
-            name = recipient_data.get("name")
+            name = recipient_data.get("name") if takes_names else None
             if not email:
                 logger.warning(
                     "Skipping recipient with no email address for message %s.",

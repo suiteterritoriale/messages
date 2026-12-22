@@ -1,34 +1,11 @@
-# Debian's ICU, rebuilt with the fix for ICU-23165 (icu-23165.patch), a null
-# pointer read in the ISO-2022-CN-CNS converter that trixie's libicu76 still
-# has. Built from the current trixie source, so it keeps Debian's own fixes.
-# Once Debian ships this fix, the patch no longer applies and the build fails:
-# remove this stage then.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS icu
-
-RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources && \
-    apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dpkg-dev devscripts && \
-    DEBIAN_FRONTEND=noninteractive apt-get build-dep -y --arch-only icu && \
-    rm -rf /var/lib/apt/lists/*
-
-WORKDIR /build
-COPY icu-23165.patch /build/
-RUN apt-get update && apt-get source icu && rm -rf /var/lib/apt/lists/* && \
-    cd icu-*/ && \
-    patch -p1 --forward < /build/icu-23165.patch && \
-    DEBFULLNAME="ST Messages build" DEBEMAIL="build@localhost" \
-        dch --local +stmsg --distribution trixie "Fix ICU-23165 (ISO-2022-CN-CNS null dereference)." && \
-    DEB_BUILD_OPTIONS="nocheck nodoc" dpkg-buildpackage -B -uc -us && \
-    mkdir /debs && cp ../libicu76_*.deb /debs/
-
 # rspamd, built from a pinned commit with rspamd-fallback-charset.patch and
 # rspamd-base64-padding.patch (base64 decoded up to its first "=", as the app decodes it). The
 # directories are those of rspamd.com's packages (debian/rules), which also
 # build with LuaJIT and Hyperscan (vectorscan on arm64).
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS rspamd
 
-# Tag 4.3.3
-ARG RSPAMD_COMMIT=2be07268048c6c28d9c7c1bf3a023b0d4955bd8e
+# Tag 4.3.4
+ARG RSPAMD_COMMIT=861c9d40db2fd9945d0a6fccc95fb58298419e79
 
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -82,15 +59,6 @@ RUN apt-get update && \
 COPY --from=rspamd /out/ /
 RUN adduser --system --group --home /var/lib/rspamd --no-create-home _rspamd && \
     ! ldd /usr/bin/rspamd /usr/bin/rspamadm /usr/lib/rspamd/*.so | grep 'not found'
-
-# Over Debian's libicu76, which rspamd links to (see the icu stage). Only over
-# the version it was built from: a cached icu stage must not downgrade a newer
-# Debian release (rebuild it with --no-cache).
-COPY --from=icu /debs/ /tmp/debs/
-RUN installed="$(dpkg-query -W -f='${Version}' libicu76)" && \
-    built="$(dpkg-deb -f /tmp/debs/libicu76_*.deb Version)" && \
-    test "$built" = "$installed+stmsg1" && \
-    dpkg -i /tmp/debs/libicu76_*.deb && rm -rf /tmp/debs
 
 RUN mkdir -p /var/lib/rspamd && \
     mkdir -p /var/run/rspamd && \

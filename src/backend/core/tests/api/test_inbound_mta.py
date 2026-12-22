@@ -703,7 +703,7 @@ class TestMTAInboundEmail:
                 "A delimiter line may be read otherwise",
             ),
             # Readers comparing the beginning of a line (RFC 2046 §5.1.1)
-            # split at "--a0", which neither rspamd 4.3.3 nor we do.
+            # split at "--a0", which neither rspamd 4.3.4 nor we do.
             (
                 b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
                 b"Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n"
@@ -1005,7 +1005,7 @@ class TestMTAInboundEmail:
     def test_a_boundary_ending_in_dashes_is_delivered(
         self, mock_deliver, api_client, valid_jwt_token
     ):
-        """Foxmail writes them; rspamd 4.3.3 splits them as we do."""
+        """Foxmail writes them; rspamd 4.3.4 splits them as we do."""
         mock_deliver.return_value = True
         raw = (
             b"From: a@x.example\r\nMIME-Version: 1.0\r\nContent-Type: "

@@ -61,7 +61,7 @@ _CONTENT_TYPE = re.compile(
 # limit because parsers accept long ones as they are.
 _BOUNDARY = re.compile(r"[ !#-:<-\[\]-~]*[!#-:<-\[\]-~]")
 
-# rspamd 4.3.3 looks at no more than this many lines starting with "--";
+# rspamd 4.3.4 looks at no more than this many lines starting with "--";
 # past that it stops splitting.
 MAX_DELIMITERS = 100_000
 
@@ -189,6 +189,12 @@ class Lines:
             self.by_text.setdefault(text, []).append(dash)
             self.dashes.append(dash)
             self.texts.append(text)
+
+    def count(self, start: int, end: int) -> int:
+        """How many of these lines are in ``body[start:end]``."""
+        return bisect.bisect_left(self.dashes, end) - bisect.bisect_left(
+            self.dashes, start
+        )
 
     def prefixed(self, key: bytes, start: int, end: int) -> bool:
         """Whether a line in ``body[start:end]`` begins with "--" and
@@ -439,7 +445,7 @@ def base64_after_padding(data: bytes) -> bool:
 
 
 def looks_base64(data: bytes) -> bool:
-    """Whether rspamd 4.3.3 decodes ``data`` with the base64 of the
+    """Whether rspamd 4.3.4 decodes ``data`` with the base64 of the
     multipart it is in: base64 characters, white space only at either end
     of a line, and at least one character."""
     return (

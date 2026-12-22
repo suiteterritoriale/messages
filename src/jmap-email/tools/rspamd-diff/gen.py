@@ -77,6 +77,8 @@ def encode(data, cte):
             b"x=\rY" + data,
             b"=ZZ" + data,
             data + b"=\n",
+            data + b"= \t\r\nx",
+            data + b"=4=41",
         )
     return data
 
@@ -118,6 +120,12 @@ def filename_param():
         b"filename=\"a.pdf\"; filename*=utf-8''b.exe",
         b"filename=\"a.pdf\"; filename*=utf-8''a.pdf",
         b'filename="a.txt"; filename="b.exe"',
+        b"filename=a[1].exe",
+        b"filename=a[1].html",
+        b"filename=a[1].eml",
+        b'x; filename="b.html"',
+        b"filename*=x-bogus''a.html",
+        b"filename==?utf-8?B?YS5odG1s?=",
         b'filename="a\\".exe"',
         b'filename="a.exe\x00.pdf"',
         b'filename="'
@@ -203,7 +211,10 @@ def part(depth):
         b"8bit",
         b"BASE64",
         b"base64;",
+        b"base64; x=y",
+        b"=?utf-8?Q?base64?=",
         b"x-uuencode",
+        b"uue",
         b"bas64",
         b" base64 ",
     )
@@ -223,6 +234,11 @@ def multipart(depth):
     for _ in range(rng.randint(1, 3)):
         body += b"--" + boundary + pick(b"", b"", b" ") + nl()
         body += part(depth)
+        if rng.random() < 0.05:
+            # A delimiter to some readers only, and a part after it.
+            body += pick(b"\r\n", b"\r") + b"--"
+            body += pick(boundary + b"x", boundary.swapcase(), boundary)
+            body += nl() + part(depth)
         body += nl()
     if rng.random() < 0.85:
         body += b"--" + boundary + b"--" + nl()

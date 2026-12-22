@@ -452,7 +452,7 @@ typecheck-jmap-email: build-python-base ## type-check the jmap-email library wit
 	@$(COMPOSE) run --build --rm --entrypoint ty jmap-email-test check
 .PHONY: typecheck-jmap-email
 
-rspamd-diff-jmap-email: ## compare jmap-email with rspamd 4.3.3 on the .eml files of MSGDIR (PYTHON: one with jmap-email installed)
+rspamd-diff-jmap-email: ## compare jmap-email with rspamd 4.3.4 on the .eml files of MSGDIR (PYTHON: one with jmap-email installed)
 	@test -n "$(MSGDIR)" || { echo "usage: make rspamd-diff-jmap-email MSGDIR=dir"; exit 1; }
 	@src/jmap-email/tools/rspamd-diff/run.sh "$(MSGDIR)"
 .PHONY: rspamd-diff-jmap-email

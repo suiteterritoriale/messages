@@ -15,6 +15,8 @@ const TAGS = [
     "style", "template", "noscript", "noembed", "noframes", "xmp", "textarea", "iframe", "script", "object",
     "embed", "img", "image", "use", "animate", "set", "font", "frameset", "base", "meta", "link", "plaintext",
     "blockquote", "details", "summary", "area", "map", "picture", "source", "video", "audio", "input",
+    // Unknown: dropped, its content kept.
+    "foo",
 ];
 const ATTRIBUTES = [
     'href="javascript:alert(1)"', 'href="  jav&#x09;ascript:alert(1)"', 'href="java\nscript:alert(1)"',

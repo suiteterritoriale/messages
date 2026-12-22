@@ -3,13 +3,13 @@
 Only words written as RFC 2047 writes them are decoded:
 ``=?charset?B?base64?=`` with complete base64 groups, or
 ``=?charset?Q?text?=`` with the characters §4.2 allows, and spaces, which
-it forbids: some senders write them, and rspamd 4.3.3, mail-parser 1.0.6,
+it forbids: some senders write them, and rspamd 4.3.4, mail-parser 1.0.6,
 SpamAssassin and the stdlib all decode them as spaces. A Q word with a tab
 is not read: rspamd leaves it as written. A line break in a word is unfolded
 into a space before (``parser.decode_rfc2047_header``), as rspamd does.
 If a ``=?`` appears anywhere outside such words, readers
 may not agree on where the words are, so the value is left as written,
-without its words: rspamd 4.3.3 loses the words that a ``=?`` it cannot
+without its words: rspamd 4.3.4 loses the words that a ``=?`` it cannot
 close follows (``a =?utf-8?Q?secret?= =?utf-8?Q??= c`` is
 ``a =?utf-8?Q??= c`` to it).
 

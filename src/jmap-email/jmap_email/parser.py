@@ -133,7 +133,7 @@ class _Part(Message):
         # of a leaf part as sent.
         self.transfer_encoding: str | None = None
         self.raw_body = b""
-        # Where that body is in the body of ``tree``, which a message's
+        # Where the part's body is in the body of ``tree``, which a message's
         # root part holds.
         self.span = (0, 0)
         self.tree: _Tree | None = None
@@ -290,9 +290,9 @@ def _fill(
             "base64": "InvalidMultipartContentTransferEncodingDefect",
         }.get(part.transfer_encoding)
     media = part.media = _content_type(part) if part.media is None else part.media
+    part.span = (start, end)
     if media is None or media.type != "multipart":
         data = part.raw_body = tree.body[start:end]
-        part.span = (start, end)
         part.set_payload(data.decode("ascii", "surrogateescape"))
         encoded = bool(not encodings and inherited and multipart.looks_base64(data))
         if encoded:
@@ -927,7 +927,7 @@ _QUOTED_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*(?:"|\\?\Z)', re.DOTALL)
 
 def _address_count(value: str) -> int:
     """How many addresses the address list *value* holds, counted close to
-    rspamd 4.3.3: in each entry, outside quoted-strings and comments, one
+    rspamd 4.3.4: in each entry, outside quoted-strings and comments, one
     per ``<…>`` pair (``John <j@x.test> <k@y.test>`` is two), else one if it
     holds an ``@`` or a ``<``, whether they give a mailbox or not
     (``a@x.test, <>`` is two). rspamd counts ``<ceo@bank.test> x@evil.test``
@@ -1564,7 +1564,7 @@ _HTML_WEIGHT = 40
 def _scanned_as_other_type(
     part: _Part, part_type: str, body: bytes | None
 ) -> str | None:
-    """The defect of a leaf rspamd 4.3.3 scans as another type than the one
+    """The defect of a leaf rspamd 4.3.4 scans as another type than the one
     shown (lua_magic's ``detect_mime_part``), or None:
 
     - a part named ``*.eml`` (other than message/rfc822) is parsed as a
@@ -1573,9 +1573,10 @@ def _scanned_as_other_type(
       parsed as HTML: the text of its comments and attributes is not
       scanned;
     - text/plain or text/html named with another extension than txt,
-      htm or html is a file: rspamd reads no text in a part named as the
-      format it starts with (``%PDF-``, ``BEGIN:VCALENDAR``...), nor in one
-      named ``*.zip`` where it finds an archive;
+      htm or html, or with a name not read here, is a file: rspamd reads no
+      text in a part named as the format it starts with (``%PDF-``,
+      ``BEGIN:VCALENDAR``...), nor in one named ``*.zip`` where it finds an
+      archive;
     - so is one holding a control byte: rspamd reads no text in binary
       data, nor in a part where it finds an archive (one starting with
       ``PK\\x03\\x04``, or with ``MZ`` and ending with a zip), and every
@@ -1593,7 +1594,9 @@ def _scanned_as_other_type(
         dispositions.checked_extension(name)
         for name in dispositions.names(_disposition_fields(part), _type_fields(part))
     }
-    if extensions - {None, b"txt", b"htm", b"html"}:
+    if extensions - {None, b"txt", b"htm", b"html"} or dispositions.has_unread_name(
+        _disposition_fields(part), _type_fields(part)
+    ):
         return "TextNamedAsFileDefect"
     if _is_binary(body or b""):
         return "BinaryTextDefect"
@@ -1618,6 +1621,24 @@ def _named_as_message(part: _Part) -> bool:
 # rspamd's max_mime_parts and max_nested (mime_parser.c).
 _RSPAMD_MAX_PARTS = 10000
 _RSPAMD_MAX_NESTED = 64
+# How many times it may parse the same content: once, then as other readers
+# delimit it (max_extra_views).
+_RSPAMD_MAX_VIEWS = 17
+
+_MIME_FIELD = re.compile(rb"(?i)content-")
+# What makes a message of a part, and an encoding that hides its parts.
+_NAMES_MESSAGE = re.compile(rb"(?i)message\s*[/(]|digest|\.eml|name\*|=\?")
+_NAMES_ENCODING = re.compile(
+    rb"(?i)content-transfer-encoding[ \t]*:(?![ \t]*(?:7bit|8bit|binary)[ \t]*[\r\n])"
+)
+# Header sections rspamd reads fields in that we do not.
+_HEADER_READ_OTHERWISE = frozenset(
+    {
+        "FirstHeaderLineIsContinuationDefect",
+        "LoneCarriageReturnInHeaderDefect",
+        "TooManyHeaderFieldsDefect",
+    }
+)
 
 
 class _Count:
@@ -1631,8 +1652,8 @@ class _Count:
 
 
 def _rspamd_part_limit_reached(message: _Part) -> bool:
-    """Whether rspamd 4.3.3 reads ``_RSPAMD_MAX_PARTS`` parts in ``message``:
-    past them, it scans none of the next ones.
+    """Whether rspamd 4.3.4 may read ``_RSPAMD_MAX_PARTS`` parts in
+    ``message``: past them, it scans none of the next ones.
 
     It parses the decoded body of a ``message/*`` part, or of one named
     ``*.eml``, as a message, and counts its parts with the others (the
@@ -1643,11 +1664,53 @@ def _rspamd_part_limit_reached(message: _Part) -> bool:
     ``message``, or ``Content-*`` values past what ``message`` left of
     ``max_mime_header_bytes``, counts as reaching the limit. Base64 shrinks
     by a quarter, so carried messages in base64 decode to less than that,
-    however nested."""
+    however nested. What rspamd may split otherwise than we do counts for
+    the most parts it can hold (``_most_parts``)."""
     tree = cast(_Tree, message.tree)
     left = _Count(_RSPAMD_MAX_PARTS, 3 * len(tree.body), tree.mime_header_bytes)
     _count_parts(message, tree, left, 0, owned=False)
     return left.parts <= 0
+
+
+def _most_parts(tree: _Tree, start: int, end: int) -> int:
+    """The most parts rspamd may read in ``tree.body[start:end]``, however
+    it splits it. It may be a message, and so may each part in it: one
+    starts at a "--" line, or is in a part with a ``Content-*`` field.
+    ``_RSPAMD_MAX_PARTS`` when it may hold an encoded message."""
+    if tree.lines is None:
+        tree.lines = multipart.Lines(tree.body)
+    if tree.lines.overflow or (
+        _NAMES_ENCODING.search(tree.body, start, end)
+        and _NAMES_MESSAGE.search(tree.body, start, end)
+    ):
+        return _RSPAMD_MAX_PARTS
+    lines = tree.lines.count(start, end)
+    fields = sum(1 for _ in _MIME_FIELD.finditer(tree.body, start, end))
+    return 2 * (1 + lines + fields) * (_RSPAMD_MAX_VIEWS if lines else 1)
+
+
+def _split_otherwise(part: _Part, owned: bool) -> bool:
+    """Whether rspamd may read parts in ``part`` that we do not. With
+    ambiguous delimiters in the message shown (not ``owned``), none of its
+    parts is shown: there is nothing to count."""
+    return (
+        part.parts_left_out
+        or part.media is multipart.OPAQUE
+        or (owned and "AmbiguousDelimiterDefect" in part.structure_defects)
+    )
+
+
+def _may_be_message(part: _Part) -> bool:
+    """Whether rspamd may parse the leaf ``part`` as a message."""
+    return (
+        _part_type(part).startswith("message/")
+        or _named_as_message(part)
+        or dispositions.has_unread_name(_disposition_fields(part), _type_fields(part))
+        or (
+            part.media is multipart.OPAQUE
+            and any("message" in value.lower() for value in _type_fields(part))
+        )
+    )
 
 
 def _count_parts(
@@ -1659,11 +1722,15 @@ def _count_parts(
     if depth > _RSPAMD_MAX_NESTED or left.parts <= 0:
         return
     left.parts -= 1
+    split_otherwise = _split_otherwise(part, owned)
+    if split_otherwise:
+        left.parts -= _most_parts(tree, *part.span)
     if part.is_multipart():
-        for child in cast(list[_Part], part.get_payload()):
-            _count_parts(child, tree, left, depth + 1, owned)
+        if not split_otherwise:
+            for child in cast(list[_Part], part.get_payload()):
+                _count_parts(child, tree, left, depth + 1, owned)
         return
-    if not (_part_type(part).startswith("message/") or _named_as_message(part)):
+    if not _may_be_message(part):
         return
     if part.undecodable:
         # rspamd may decode it (uuencode, "base64;"): its parts are unknown.
@@ -1699,9 +1766,12 @@ def _count_parts(
     cut = end if lf < 0 else lf + 2
     crlf = tree.body.find(b"\n\r\n", start, cut)
     cut = cut if crlf < 0 else crlf + 3
-    fields, rest, _ = read_header_section(
+    fields, rest, defects = read_header_section(
         tree.body[start:cut], tree.options.max_header_fields
     )
+    if not _HEADER_READ_OTHERWISE.isdisjoint(defects):
+        left.parts -= _most_parts(tree, start, end)
+        return
     if tree.lines is None:
         tree.lines = multipart.Lines(tree.body)
     inner = _part_with_fields(fields)

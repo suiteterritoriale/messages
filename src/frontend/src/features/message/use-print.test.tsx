@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Message } from "@/features/api/gen/models";
+import { renderBodyPartsDocument } from "@/features/layouts/components/thread-view/components/thread-message/renderers";
+import { copyMessageInto } from "@/features/layouts/components/thread-view/components/thread-message/renderers/utils";
 import { MESSAGE_IMG_SRC } from "@/features/layouts/components/thread-view/components/thread-message/thread-message-body";
 import usePrint from "./use-print";
 
@@ -76,7 +78,7 @@ describe("usePrint", () => {
 
         renderPrint()(MESSAGE);
 
-        const body = printed.querySelector(".body")!;
+        const body = printed.querySelector(".message > div")!.shadowRoot!.querySelector("body")!;
         expect(body.childNodes.length).toBe(shown.body.childNodes.length);
         body.childNodes.forEach((node, index) => expect(node.isEqualNode(shown.body.childNodes[index])).toBe(true));
         expect(body.querySelector("table > p")!.textContent).toBe("in a table");
@@ -89,6 +91,42 @@ describe("usePrint", () => {
         expect(csp).toContain(MESSAGE_IMG_SRC);
         expect(csp).not.toContain("https:;");
         expect(printed.body.textContent).toContain("Hello");
+    });
+
+    it("keeps the styles of the message away from the headers", () => {
+        const shown = frame.contentDocument!;
+        shown.body.innerHTML = "<style>table{display:none}</style><p>Body</p>";
+        const { printed, window: printWindow } = fakeWindow();
+        vi.spyOn(window, "open").mockReturnValue(printWindow as unknown as Window);
+
+        renderPrint()(MESSAGE);
+
+        // None in the document of the headers, which a shadow root shuts out.
+        const styles = Array.from(printed.querySelectorAll("style"), (style) => style.textContent);
+        expect(styles.join()).not.toContain("display:none");
+        expect(printed.querySelector(".headers table")!.textContent).toContain("Ann <ann@a.example>");
+        const root = printed.querySelector(".message > div")!.shadowRoot!;
+        expect(root.querySelector("body style")!.textContent).toBe("table{display:none}");
+        expect(root.querySelector("body > p")!.textContent).toBe("Body");
+    });
+
+    it("keeps the line breaks of a plain text message", () => {
+        const shown = frame.contentDocument!;
+        const options = { canDisplayExternalImages: false, displayExternalImages: false, onExternalImageDetected: () => {}, getProxiedUrl: () => null };
+        const text = "one\ntwo\n\nfour";
+        copyMessageInto(shown.body, renderBodyPartsDocument([{ partId: "1", type: "text/plain", content: text }], new Map(), options, ""));
+        const { printed, window: printWindow } = fakeWindow();
+        vi.spyOn(window, "open").mockReturnValue(printWindow as unknown as Window);
+
+        renderPrint()(MESSAGE);
+
+        const root = printed.querySelector(".message > div")!.shadowRoot!;
+        // Attached to a document with a window, for its styles to be read.
+        const host = document.body.appendChild(document.createElement("div"));
+        host.append(...Array.from(root.childNodes, (node) => document.importNode(node, true)));
+        const paragraph = host.querySelector("p")!;
+        expect(paragraph.textContent).toBe(text);
+        expect(getComputedStyle(paragraph).whiteSpace).toBe("pre-wrap");
     });
 
     it("prints nothing for an empty message", () => {

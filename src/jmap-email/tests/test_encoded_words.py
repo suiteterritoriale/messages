@@ -110,7 +110,7 @@ class TestDecode:
         ("value", "text"),
         [
             # A "=?" starting no word: a reader may read up to the next "?="
-            # as one, and rspamd 4.3.3 loses the words before one it cannot
+            # as one, and rspamd 4.3.4 loses the words before one it cannot
             # close ("a =? c", "a =?utf-8?Q??= c" to it), and the white
             # space after them.
             (b"a =?utf-8?Q?b?= =? c", "a =? c"),

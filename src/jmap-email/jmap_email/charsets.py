@@ -1,6 +1,6 @@
 """The charsets we decode text in.
 
-rspamd 4.3.3 decodes text with ICU 76, we decode it with Python's codecs.
+rspamd 4.3.4 decodes text with ICU 76, we decode it with Python's codecs.
 The two can disagree on some bytes. ``CHARSETS`` maps a lowercased charset
 label to a Python codec that never produces an ASCII character where ICU
 does not, so a filter keyword or a file extension cannot appear in our

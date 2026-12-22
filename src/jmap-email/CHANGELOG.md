@@ -89,7 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 100% line and branch coverage, enforced.
 - `tools/rspamd-diff` and `tools/mailparser-diff` compare what is shown
-  with what rspamd 4.3.3 and mail-parser 1.0.6 scanned. On the
+  with what rspamd 4.3.4 and mail-parser 1.0.6 scanned. On the
   SpamAssassin public corpus, Apache mailing lists and 30000 generated
   hostile messages, no accepted message shows a part, a word or an
   attachment name rspamd did not scan.

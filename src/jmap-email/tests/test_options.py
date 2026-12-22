@@ -20,6 +20,10 @@ import pytest
 
 from jmap_email import DEFAULT_PARSE_OPTIONS, ParseOptions, parse_addresses, parse_email
 
+# The start of a carried message, and a multipart of the parts put in "%s".
+MESSAGE = b"Content-Type: message/rfc822\n\n"
+MANY = b"Content-Type: multipart/mixed; boundary=in\n\n%s"
+
 
 class TestParseOptionsShape:
     """The dataclass is the public contract."""
@@ -212,13 +216,14 @@ class TestCustomOptionsOnParseEmail:
         assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == dropped
 
     @staticmethod
-    def _carrying(leaves: int, layers: list[bytes]) -> bytes:
+    def _carrying(leaves: int, layers: list[bytes], epilogue: bytes = b"") -> bytes:
         """A text part after a message carrying ``leaves`` parts, wrapped
         in each of ``layers``, a part's header section, the last outside."""
         body = (
             b"Content-Type: multipart/mixed; boundary=in\n\n"
             + b"--in\n\nx\n" * leaves
             + b"--in--\n"
+            + epilogue
         )
         for layer in layers:
             if b"base64" in layer:
@@ -264,10 +269,12 @@ class TestCustomOptionsOnParseEmail:
         raw = self._carrying(
             leaves,
             [b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n"],
+            # Not a delimiter cut short, which is ambiguous.
+            epilogue=b"the end\n",
         )
         head, _, tail = raw.partition(b"\n\n--out\nContent-Type: text/plain")
-        damaged = head.rstrip(b"=\n") + b"\n\n--out\nContent-Type: text/plain" + tail
-        assert damaged != raw
+        cut = head.rstrip(b"=\n")[:-1]
+        damaged = cut + b"\n\n--out\nContent-Type: text/plain" + tail
         parsed = parse_email(damaged, extensions=True)
         assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == hidden
 
@@ -332,6 +339,83 @@ class TestCustomOptionsOnParseEmail:
         )
         parsed = parse_email(raw, extensions=True)
         assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == reached
+
+    @pytest.mark.parametrize(
+        "part",
+        [
+            # Read by 4.3.4 as other readers delimit it, 17 times at most.
+            MESSAGE + b"Content-Type: multipart/mixed; boundary=z\n\n"
+            b"--z\n\nhi\n--zx\n" + MANY,
+            MESSAGE + b"Content-Type: multipart/mixed; boundary=IN\n\n--IN\n\nx\n%s",
+            # A boundary not read here.
+            MESSAGE + b"Content-Type: multipart/mixed\n\n%s",
+            MESSAGE + b"Content-Type: multipart/mixed; boundary*=us-ascii''in\n\n%s",
+            MESSAGE + b'Content-Type: multipart/mixed; boundary="=?utf-8?Q?in?="\n\n%s',
+            # A Content-Type, or a header section, not read here.
+            b"Content-Type: multipart/mixed; boundary=in;;\n\n%s",
+            b"Content-Type: multipart/mixed; boundary=in\nno field\n\n%s",
+            b"Content-Type: message/rfc822;;\n\n" + MANY,
+            MESSAGE + b"X: a\rContent-Type: multipart/mixed; boundary=in\n\n%s",
+            MESSAGE + b" X: a\nContent-Type: multipart/mixed; boundary=in\n\n%s",
+            MESSAGE + b"X: a\n" * 1000 + MANY,
+            # A name ending in .eml not read here.
+            b"Content-Disposition: attachment; filename=a[1].eml\n\n" + MANY,
+            b"Content-Disposition: attachment; x; filename=a.eml\n\n" + MANY,
+            b"Content-Disposition: attachment; filename*=x-bogus''a.eml\n\n" + MANY,
+        ],
+    )
+    def test_parts_rspamd_may_read_otherwise_count(self, part):
+        """rspamd 4.3.4 reads 10000 parts in each (checked with rspamadm), and
+        none after them; we show the text part after it."""
+        flags = []
+        for leaves in (12000, 5):
+            body = part.replace(b"%s", b"--in\n\nx\n" * leaves + b"--in--\n")
+            raw = (
+                b"From: a@x.test\nContent-Type: multipart/mixed; boundary=OUT\n\n"
+                b"--OUT\n" + body + b"\n--OUT\n\nhttp://evil.test/\n--OUT--\n"
+            )
+            parsed = parse_email(raw, extensions=True, body_values=False)
+            assert parsed["textBody"][-1]["content"] == "http://evil.test/"
+            flags.append("MimePartLimitDefect" in parsed["_ext"]["defects"])
+        assert flags == [True, False]
+
+    @pytest.mark.parametrize(("leaves", "reached"), [(5000, True), (500, False)])
+    def test_parts_not_read_of_a_digest_are_messages(self, leaves, reached):
+        """rspamd reads two parts in each: 5000 are 10000."""
+        raw = (
+            b"From: a@x.test\n" + MESSAGE + b"Content-Type: multipart/digest;"
+            b" boundary=in\n\n" + b"--in\nno field\n\nx\n" * leaves + b"--in--\n"
+        )
+        parsed = parse_email(raw, extensions=True)
+        assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == reached
+
+    @pytest.mark.parametrize(
+        ("inner", "reached"),
+        [
+            (b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64", True),
+            (b"Content-Type: message/rfc822\nContent-Transfer-Encoding: 7bit", False),
+            (b"Content-Type: image/png\nContent-Transfer-Encoding: base64", False),
+        ],
+    )
+    def test_an_encoded_message_in_what_is_split_otherwise(self, inner, reached):
+        """The parts it holds cannot be counted."""
+        raw = (
+            b"From: a@x.test\nContent-Type: message/rfc822\n\n"
+            b"Content-Type: multipart/mixed\n\n--in\n" + inner + b"\n\neA==\n--in--\n"
+        )
+        parsed = parse_email(raw, extensions=True)
+        assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == reached
+
+    def test_a_file_whose_name_is_not_read_is_no_message(self):
+        """It may be one named ``*.eml``: its content tells how many parts."""
+        data = b"%PDF-1.7\r\n" + bytes(range(256)) * 4000 + b"\n--a\n\n--b\n"
+        raw = (
+            b"From: a@x.test\nContent-Type: application/pdf\n"
+            b"Content-Disposition: attachment; filename=my report.pdf\n"
+            b"Content-Transfer-Encoding: base64\n\n" + base64.encodebytes(data)
+        )
+        parsed = parse_email(raw, extensions=True)
+        assert "MimePartLimitDefect" not in parsed["_ext"]["defects"]
 
     def test_parts_past_5000_are_the_callers_choice(self):
         raw = self._flat_multipart(6000)

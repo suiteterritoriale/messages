@@ -596,7 +596,8 @@ class TestDeliverInboundMessage:
         assert message.thread == thread
         assert message.subject == sample_parsed_email["subject"]
         assert message.sender.email == "sender@test.com"
-        assert message.sender.name == "Test Sender"
+        # A forged message names no one.
+        assert message.sender.name is None
         assert message.sender.mailbox == target_mailbox
         assert message.blob.get_content() == raw_email_data
         assert message.mime_id == sample_parsed_email["messageId"][0]
@@ -608,7 +609,7 @@ class TestDeliverInboundMessage:
         msg_recipient = message.recipients.first()
         assert msg_recipient.type == models.MessageRecipientTypeChoices.TO
         assert msg_recipient.correspondent.email == "recipient@deliver.test"
-        assert msg_recipient.correspondent.name == "Recipient Name"
+        assert msg_recipient.correspondent.name is None
         assert msg_recipient.correspondent.mailbox == target_mailbox
 
     def test_divergent_envelope_rcpt_recorded_in_postmark(self, target_mailbox):

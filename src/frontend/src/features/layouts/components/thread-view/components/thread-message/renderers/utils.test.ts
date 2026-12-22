@@ -72,6 +72,16 @@ describe("copyMessageInto", () => {
     expect(target.querySelector("mi")!.namespaceURI).toBe("http://www.w3.org/1998/Math/MathML");
   });
 
+  it("copies more nodes than a function call takes arguments", () => {
+    const message = document.implementation.createHTMLDocument("");
+    for (let i = 0; i < 200_000; i += 1) message.body.append(message.createElement("br"));
+    const target = document.createElement("div");
+
+    copyMessageInto(target, message);
+
+    expect(target.childNodes.length).toBe(200_000);
+  });
+
   it("empties the target for no message", () => {
     const target = document.createElement("div");
     target.innerHTML = "<b>old</b>";

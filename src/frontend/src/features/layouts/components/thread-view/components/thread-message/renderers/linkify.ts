@@ -6,7 +6,7 @@
  * It must run AFTER sanitization: it only ever adds anchors whose href comes
  * from an http(s) URL matched in plain text.
  *
- * Only URLs rspamd 4.3.3 extracts with the same host are linked, so every
+ * Only URLs rspamd 4.3.4 extracts with the same host are linked, so every
  * host a reader can follow was checked by the spam filter. Where unsure,
  * the URL stays text: rspamd drops a URL followed by a lone ">" and reads
  * text in the next element as part of it (``<b>https://a.example</b>x.test``
@@ -39,7 +39,7 @@ const BEFORE_WWW = /[ \t\n\r\f\v ("'<[]/;
 // when a "<" opens the URL.
 const AFTER_URL = /[ \t\n\r\f\v"']/;
 
-// The tags rspamd 4.3.3 ends the text at, when not displayed inline. Not
+// The tags rspamd 4.3.4 ends the text at, when not displayed inline. Not
 // <li>, <dt> or <dd>: it joins the text around those. Attributes it could
 // read otherwise ("<", ">", "&" or a backslash in a value) do not match.
 const BREAK_PATTERN = /^<(?:[bh]r|(\/?)(p|div|ul|ol|dl|blockquote|h[1-6]|table|tbody|thead|tfoot|tr|td|th|pre|center|section|article|header|footer|main|address))(?:[ \t\r\n]+[a-z-]+(?:=(?:"[^"<>&\\]*"|'[^'<>&\\]*'|[^\s"'<>&\\=`/]+))?)*[ \t\r\n]*\/?>$/i;

@@ -398,12 +398,11 @@ class TestSplit:
         assert _split(body).ambiguous
 
     def test_a_boundary_ending_in_dashes_alone_is_no_ambiguity(self):
-        """rspamd 4.3.3 splits it as we do (checked with rspamadm)."""
+        """rspamd 4.3.4 splits it as we do (checked with rspamadm)."""
         assert not _split(b"--b--\r\none\r\n--b----\r\n", "b--").ambiguous
 
     def test_text_after_the_boundary_is_no_delimiter(self):
-        """rspamd takes the whole line, but trailing white space, as the
-        boundary, so it does not split there either."""
+        """rspamd reads the text whole, as we do, and split there too."""
         body = b"--b\r\none\r\n--b x\r\ntwo\r\n--b--\r\n"
         assert _parts(body) == [b"one\r\n--b x\r\ntwo"]
         assert not _split(b"--b--x\r\n").closed
@@ -813,7 +812,7 @@ class TestDecodeBase64:
 
 
 class TestLooksBase64:
-    """As ``rspamd_mime_data_looks_base64`` in rspamd 4.3.3."""
+    """As ``rspamd_mime_data_looks_base64`` in rspamd 4.3.4."""
 
     @pytest.mark.parametrize(
         ("data", "looks"),

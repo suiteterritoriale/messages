@@ -307,6 +307,70 @@ class TestInboundNames:
         correspondent.refresh_from_db()
         assert correspondent.name == "jean.dupont"
 
+    @pytest.mark.parametrize(
+        ("kwargs", "named"),
+        [
+            ({"is_spam": True}, False),
+            ({"postmark": {"auth": VERDICT_FORGED}}, False),
+            # The folder of an imported message.
+            ({"is_import": True, "imap_labels": ["Spam"]}, False),
+            ({"is_import": True, "imap_labels": ["INBOX"]}, True),
+            ({"postmark": {"auth": VERDICT_UNVERIFIED}}, True),
+            ({}, True),
+        ],
+    )
+    def test_spam_or_forged_names_no_new_correspondent(self, mailbox, kwargs, named):
+        """Neither its sender nor its recipients, whose names it chose too."""
+        raw = _raw("Support Banque <jean.dupont@brigny.example>", mailbox).replace(
+            b"Subject:", b"Cc: Votre Banque <partner@example.com>\r\nSubject:"
+        )
+
+        message = _create_message_from_inbound(
+            recipient_email=str(mailbox),
+            parsed_email=parse_email(raw),
+            raw_data=raw,
+            mailbox=mailbox,
+            **kwargs,
+        )
+
+        partner = models.Correspondent.objects.get(email="partner@example.com")
+        assert (message.sender.name, partner.name) == (
+            ("Support Banque", "Votre Banque") if named else (None, None)
+        )
+
+    @pytest.mark.usefixtures("proven")
+    def test_proven_sender_is_named_after_a_spam(self, mailbox):
+        """A spam sent from their address does not keep their name out."""
+        raw = _raw("Support Banque <jean.dupont@brigny.example>", mailbox).replace(
+            b"names-test@", b"spam@"
+        )
+        assert _create_message_from_inbound(
+            recipient_email=str(mailbox),
+            parsed_email=parse_email(raw),
+            raw_data=raw,
+            mailbox=mailbox,
+            is_spam=True,
+        )
+
+        _deliver(mailbox, "Jean Dupont <jean.dupont@brigny.example>")
+
+        sender = models.Correspondent.objects.get(email="jean.dupont@brigny.example")
+        assert sender.name == "Jean Dupont"
+
+    def test_spam_without_a_single_from_keeps_the_placeholder_name(self, mailbox):
+        """The name of the placeholder sender is ours, not the message's."""
+        raw = _raw("a@example.com, b@example.com", mailbox)
+
+        message = _create_message_from_inbound(
+            recipient_email=str(mailbox),
+            parsed_email=parse_email(raw),
+            raw_data=raw,
+            mailbox=mailbox,
+            is_spam=True,
+        )
+
+        assert message.sender.name == "Unknown Sender"
+
     @pytest.mark.usefixtures("proven")
     def test_sender_name_never_replaces_a_real_name(self, mailbox):
         """A message cannot rename a correspondent the mailbox knows."""

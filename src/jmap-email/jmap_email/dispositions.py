@@ -231,6 +231,24 @@ def names(disposition_fields: list[str], type_fields: list[str]) -> set[str]:
     return {name for name in out if name}
 
 
+def has_unread_name(disposition_fields: list[str], type_fields: list[str]) -> bool:
+    """Whether a field gives a name ``names`` leaves out: it is malformed and
+    mentions one, or a value in it cannot be decoded. A lenient reader may
+    still read it (rspamd takes ``filename=a[1].eml``)."""
+    for fields, grammar, base in (
+        (disposition_fields, _DISPOSITION, b"filename"),
+        (type_fields, _CONTENT_TYPE, b"name"),
+    ):
+        for value in fields:
+            field = _field([value], grammar)
+            if field is None:
+                if _MENTIONS_NAME.search(value):
+                    return True
+            elif None in _readings(field.params, base)[0]:
+                return True
+    return False
+
+
 def served_name(filename: str) -> str | None:
     """``filename`` sanitized (``sanitize_filename``). If sanitizing changed
     the extension away from the one rspamd checked (``mime_types.lua``),

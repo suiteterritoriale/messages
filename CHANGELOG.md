@@ -69,7 +69,9 @@ and this project adheres to
 - Tell when part of a message is not shown because it could not be read as
   the spam filter read it: a banner, a notice in place of the part, and an
   attachment marked not available and not forwarded. The API flags them
-  with `isEncodingProblem`
+  with `isEncodingProblem`. The banner also tells of a text left as an
+  attachment for a control character, HTML markup in plain text, or a
+  malformed or contradictory `Content-Type`
 - Warn about an attachment that may be cut short (base64 data after its
   padding is left out), under its name and when forwarding it. It can still be
   opened. The API flags it with `isTruncated`
@@ -299,8 +301,11 @@ and this project adheres to
   forged, unverified or signed with a weak key
 - A file whose name has no extension downloads as
   `application/octet-stream`, and the app warns about it
+- A spam or forged message no longer names the contacts it creates, its sender
+  or its recipients
 - The message frame and its print show the nodes DOMPurify checked, never
-  their HTML parsed again
+  their HTML parsed again. A printed message can no longer hide or cover the
+  From, To and Subject above it
 - A link with no scheme (`//host`, a path) is shown as text: rspamd checks
   none. A URL written as text becomes a link only when rspamd extracts it with
   the same host: not with a non-ASCII host, an `_` or a user name, nor followed
@@ -313,14 +318,15 @@ and this project adheres to
   is left, run `reparse_messages --apply --limit 0`
 - Read headers written with white space before the colon (`Subject : x`):
   the app ended the headers there
-- Show only what rspamd 4.3.3 scanned: a part, name, charset or link
+- Show only what rspamd 4.3.4 scanned: a part, name, charset or link
   readers may read otherwise is shown as an unnamed attachment, or not at
   all. Subjects and display names are on one line, without bidi controls.
   `reparse_messages --apply --limit 0` applies this to stored mail, the
   subjects of sent mail aside. See `docs/mail-parsing.md`
-- The MPA image rebuilds ICU 76 with the fix for ICU-23165, and patches
-  rspamd 4.3.3 to read invalid UTF-8 and base64 as the app does. A stock
-  rspamd still works: see `docs/mail-parsing.md`
+- The MPA image builds rspamd 4.3.4, patched to read invalid UTF-8 and
+  base64 as the app does. A stock rspamd still works: see
+  `docs/mail-parsing.md`. Use 4.3.4 or later: a message in ISO-2022-CN
+  can crash older ones (ICU-23165)
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML
   redirect binding signature bypass) and CVE-2026-107889 (stored XSS on the
   login page)
@@ -374,6 +380,11 @@ and this project adheres to
   From-domain signatures past the cap of 5 are `permerror`, both instead of
   `temperror`. An aligned SPF `permerror` is a DMARC fail, not undecided
   (RFC 7489 6.6.2): the void-lookup limit depends on the client IP
+- An ARC chain of more than 4 hops can be trusted: each key is looked up once,
+  still at most 8 per message, and the body is hashed once
+- A printed plain text message keeps its line breaks
+- A plain text message made of one long run of digits or Arabic letters no
+  longer freezes the browser tab
 - ARC trust is decided on the outermost `ARC-Seal` `d=`, which must equal the
   `ARC-Message-Signature` `d=`. A valid AMS from a trusted sealer under
   someone else's seal no longer lets a rewritten `ARC-Authentication-Results`

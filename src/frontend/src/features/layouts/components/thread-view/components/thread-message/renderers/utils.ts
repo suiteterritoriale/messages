@@ -115,9 +115,11 @@ const removeViewportHeightRules = (rules: CSSRuleList) => {
  */
 export const copyMessageInto = (target: Element, message: Document | null): void => {
     const doc = target.ownerDocument;
-    target.replaceChildren(
-        ...Array.from(message?.body.childNodes ?? [], (node) => doc.importNode(node, true)),
-    );
+    target.replaceChildren();
+    // One by one: a call takes a limited number of arguments.
+    for (let node = message?.body.firstChild; node; node = node.nextSibling) {
+        target.append(doc.importNode(node, true));
+    }
 };
 
 /**
