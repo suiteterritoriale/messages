@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, type ReactNode } from "react";
+import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { CunninghamProvider } from "@gouvfr-lasuite/ui-components";
@@ -70,7 +70,7 @@ const settle = () => act(async () => {
 /** Renders the chip of *contact*, and opens its popover unless told not to. */
 const renderChip = async (
     contact: { name: string | null, email: string },
-    { isUser = false, open = true, status }: { isUser?: boolean, open?: boolean, status?: "forged" | "unverified" } = {},
+    { isUser = false, open = true, status }: Pick<ComponentProps<typeof ContactChip>, "isUser" | "status"> & { open?: boolean } = {},
 ) => {
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -278,6 +278,13 @@ describe("ContactPopover, the address book of the user", () => {
         expect(inContacts()).not.toBeNull();
     });
 
+    it("shows the contact of a recipient whose delivery failed", async () => {
+        answerLookup = async () => json(200, { contact: { ...JEAN_CONTACT, name: "Jean (DSI)" } });
+        await renderChip(JEAN, { status: { status: "undelivered", timestamp: null, message: null } });
+
+        expect(shownName()).toBe("Jean (DSI)");
+    });
+
     it("opens the full card of the contact in Contacts, in another tab", async () => {
         contactsFrontendUrl = "https://contacts.example/";
         answerLookup = async () => json(200, { contact: JEAN_CONTACT });
@@ -352,7 +359,7 @@ describe("ContactPopover, the address book of the user", () => {
         expect(actionButton("Add to contacts")).not.toBeNull();
     });
 
-    it.each(["forged", "unverified"] as const)("is not looked up for a %s sender, which it would vouch for", async (status) => {
+    it.each(["forged", "unverified", "weak"] as const)("is not looked up for a %s sender, which it would vouch for", async (status) => {
         answerLookup = async () => json(200, { contact: { ...JEAN_CONTACT, photo_url: "https://contacts.example/photo.jpg" } });
         await renderChip(JEAN, { status });
 

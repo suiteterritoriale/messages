@@ -21,6 +21,7 @@ Rules applied for every backend:
     key (``native``), return ``"weak"``.
   - Else, if DMARC is ``temperror`` or ``permerror``, return ``"none"``.
   - If DMARC is absent or passes, DKIM alone decides.
+  - A message without exactly one From address is never verified.
 
 The backend is picked by ``SPAM_CONFIG["inbound_auth"]``:
   - ``"native"``: full local evaluation. DKIM verified locally, SPF
@@ -55,7 +56,7 @@ from typing import Any
 
 from django.conf import settings
 
-from jmap_email import first_address_email
+from jmap_email import first_address_email, single_from_address
 from jmap_email.types import JmapEmail
 from sentry_sdk import capture_exception
 
@@ -74,6 +75,7 @@ from core.mda.dmarc import (
     evaluate_dmarc,
     identifiers_aligned,
 )
+from core.mda.refusal import distinct_field_values
 from core.mda.signing import DKIM_PASS, DKIM_POLICY, verify_dkim_signatures
 from core.mda.spf import SPFCheck, evaluate_spf, spf_identity
 from core.mda.utils import headers_blocks
@@ -308,6 +310,10 @@ def _ar_dkim_outcome(ar_values: list[str], from_domain: str | None) -> str | Non
 def _from_header_domain(parsed_email: JmapEmail) -> str | None:
     """Return the canonical domain of the RFC5322 From address, or ``None``.
 
+    The first address's: authors on that one domain still have its DMARC
+    policy applied (see ``_authenticatable_from_domain``), so a forgery stays
+    one. Only ``check_inbound_authentication`` requires a single author.
+
     ASCII-folded, never ``str.lower()``: this domain is compared against a
     DKIM ``d=`` for alignment, and Unicode folding would let two different
     domains compare equal.
@@ -356,7 +362,10 @@ def _repeated_single_headers(parsed_email: JmapEmail) -> set[str]:
 
     The parser shows the first, while a DKIM signature covers the last, so a
     From, Subject or Content-Type added above a validly signed one would
-    display unauthenticated.
+    display unauthenticated. To, Cc and Bcc are shown merged (and accepted,
+    see ``refusal.py``): a recipient added above the signed field would be
+    shown as verified. Reply-To copies that are the same are not counted:
+    the one shown is the one signed.
     """
     counts: dict[str, int] = {}
     for header in parsed_email.get("headers") or []:
@@ -364,7 +373,15 @@ def _repeated_single_headers(parsed_email: JmapEmail) -> set[str]:
             name = str(header.get("name", "")).lower()
             if name in _SINGLE_HEADERS:
                 counts[name] = counts.get(name, 0) + 1
-    return {name for name, count in counts.items() if count > 1}
+    return {
+        name
+        for name, count in counts.items()
+        if count > 1
+        and (
+            name != "reply-to"
+            or len(distinct_field_values(parsed_email, "reply-to")) > 1
+        )
+    }
 
 
 def _authenticatable_from_domain(parsed_email: JmapEmail) -> str | None:
@@ -799,5 +816,10 @@ def check_inbound_authentication(
     if dkim == _WEAK:
         return VERDICT_WEAK
     if dkim != _PASS or dmarc == _UNDECIDED:
+        return VERDICT_UNVERIFIED
+    # The checks vouch for one domain. Without exactly one From address there
+    # is no author they vouch for: with ``a@x.com, b@y.com`` a relay may have
+    # checked x.com only (OpenDMARC reads the first address). RFC 9989 §11.5.
+    if single_from_address(parsed_email) is None:
         return VERDICT_UNVERIFIED
     return None

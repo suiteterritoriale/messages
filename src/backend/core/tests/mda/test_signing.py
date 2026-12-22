@@ -5,6 +5,7 @@
 import base64
 import email
 import re
+import time
 from collections import Counter
 from unittest.mock import patch
 
@@ -15,11 +16,12 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from dkim import sign as dkim_sign
 from dkim import verify as dkim_verify
+from dkim.canonicalization import Relaxed
 from dkim.util import parse_tag_value
 
 from core.enums import DKIMAlgorithmChoices
 from core.mda import signing
-from core.mda.raw_mime import remove_mime_headers
+from core.mda.raw_mime import remove_return_path
 from core.mda.signing import generate_dkim_key, sign_message_dkim, verify_message_dkim
 from core.models import DKIMKey, Mailbox, MailDomain
 from core.services.dns.resolver import (
@@ -823,6 +825,52 @@ def test_preferred_signatures_past_the_cap_are_permerror(_keys):
     assert [r.result for r in results] == expected
 
 
+@pytest.mark.parametrize("canonicalize", [b"relaxed", b"simple"])
+def test_white_space_runs_in_the_body_are_verified_in_linear_time(_keys, canonicalize):
+    """dkimpy's own regex takes 7 s for each run below."""
+    (private, public), _ = _keys
+    body = (b" " * 65_000 + b"x \t\r\n") * 10
+    signature = dkim_sign(
+        _MESSAGE + body,
+        b"sel",
+        b"example.com",
+        private.encode(),
+        canonicalize=(b"relaxed", canonicalize),
+    )
+    start = time.process_time()
+    with patch(
+        "core.mda.signing.dkim_dns_txt",
+        side_effect=lambda fqdn, **_: txt_answer(f"v=DKIM1; k=rsa; p={public}"),
+    ):
+        results = signing.verify_dkim_signatures(signature + _MESSAGE + body)
+    assert time.process_time() - start < 5.0
+    assert results == [signing.DKIMSignatureResult("example.com", "pass")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"\r\n",
+        b" \r\n",
+        b"a \t \r\n b\t\tc \r\n\r\n \r\n",
+        b"a \r b \n c \r\r\n \t",
+        b" \t\r\n \t\r\n\tx",
+    ],
+)
+def test_the_relaxed_body_is_that_of_rfc_6376(body):
+    """RFC 6376 3.4.4, read naively."""
+    lines = [
+        re.sub(rb"[ \t]+", b" ", line.rstrip(b" \t") if index else line)
+        for index, line in enumerate(reversed(body.split(b"\r\n")))
+    ]
+    expected = b"\r\n".join(reversed(lines))
+    while expected.endswith(b"\r\n"):
+        expected = expected[:-2]
+    expected = expected + b"\r\n" if expected else b""
+    assert Relaxed.canonicalize_body(body) == expected
+
+
 def test_oversized_signature_header_is_refused_unchecked(_keys):
     """dkimpy's tag regexes are quadratic in whitespace runs."""
     (private, _), _ = _keys
@@ -1404,13 +1452,16 @@ def test_present_sender_is_signed_without_the_extra_entry(signing_domain):
 
 @pytest.mark.django_db
 def test_signature_survives_our_inbound_header_stripping(signing_domain):
-    """The inbound MTA endpoint strips X-StMsg-* and Return-Path, and prepends
-    Return-Path and Received: our signature must still verify after that."""
+    """The inbound MTA endpoint strips Return-Path and prepends Return-Path
+    and Received, instances up to 0.10.0 also strip X-StMsg-*: our signature
+    must still verify after that."""
     mail_domain, record = signing_domain
     signed = sign_message_dkim(_RAW_TO_SIGN, mail_domain) + b"\r\n" + _RAW_TO_SIGN
-    received = (
+    trace = (
         b"Return-Path: <test@example.com>\r\nReceived: from mx by mx.example.com\r\n"
-        + remove_mime_headers(signed, prefixes=["x-stmsg-"], names=["return-path"])
     )
+    received = trace + remove_return_path(b"Return-Path: <a@b>\r\n" + signed)
+    by_old_instance = trace + signed.replace(b"X-StMsg-Sender-Auth: none\r\n", b"")
 
     assert _verify(received, record) == "example.com"
+    assert _verify(by_old_instance, record) == "example.com"

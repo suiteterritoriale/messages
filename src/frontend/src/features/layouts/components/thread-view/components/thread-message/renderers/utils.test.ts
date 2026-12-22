@@ -1,5 +1,6 @@
 import { afterEach, describe, it, expect } from "vitest";
 import {
+  copyMessageInto,
   findAnchorTarget,
   findFollowedLink,
   getFirstSrcsetUrl,
@@ -20,6 +21,72 @@ describe("getFirstSrcsetUrl", () => {
 
   it.each(["", "   ", " , , "])("returns null for an empty srcset %j", (srcset) => {
     expect(getFirstSrcsetUrl(srcset)).toBeNull();
+  });
+
+  it("reads a long run of commas in linear time", () => {
+    const url = `a${",".repeat(80_000)}x`;
+    const start = performance.now();
+    expect(getFirstSrcsetUrl(`${url},, b`)).toBe(url);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});
+
+describe("copyMessageInto", () => {
+  it("replaces the children of the target by copies of the message, as they are", () => {
+    const message = document.implementation.createHTMLDocument("");
+    const table = message.createElement("table");
+    const paragraph = message.createElement("p");
+    paragraph.textContent = "x";
+    // A tree no HTML parses to: a p child of a table.
+    table.append(paragraph);
+    message.body.append(table, "tail");
+    const target = document.createElement("div");
+    target.innerHTML = "<b>old</b>";
+
+    copyMessageInto(target, message);
+    copyMessageInto(target, message);
+
+    expect(target.firstElementChild!.localName).toBe("table");
+    expect(target.querySelector("table > p")!.textContent).toBe("x");
+    expect(target.firstElementChild).not.toBe(table);
+    expect(target.firstElementChild!.ownerDocument).toBe(document);
+    expect(target.childNodes.length).toBe(2);
+    // The message keeps its nodes, to fill another target.
+    expect(message.body.firstChild).toBe(table);
+  });
+
+  it("copies template contents, namespaces, namespaced attributes and comments", () => {
+    const message = document.implementation.createHTMLDocument("");
+    message.body.innerHTML =
+      '<template><p>t</p></template><!--c--><svg><a xlink:href="#x"><text>s</text></a></svg><math><mi>m</mi></math>';
+    const target = document.implementation.createHTMLDocument("").body;
+
+    copyMessageInto(target, message);
+
+    expect(target.isEqualNode(message.body)).toBe(true);
+    expect(target.querySelector("template")!.content.querySelector("p")!.textContent).toBe("t");
+    expect(target.childNodes[1].nodeType).toBe(Node.COMMENT_NODE);
+    const link = target.querySelector("svg a")!;
+    expect(link.namespaceURI).toBe("http://www.w3.org/2000/svg");
+    expect(link.getAttributeNS("http://www.w3.org/1999/xlink", "href")).toBe("#x");
+    expect(target.querySelector("mi")!.namespaceURI).toBe("http://www.w3.org/1998/Math/MathML");
+  });
+
+  it("copies more nodes than a function call takes arguments", () => {
+    const message = document.implementation.createHTMLDocument("");
+    for (let i = 0; i < 200_000; i += 1) message.body.append(message.createElement("br"));
+    const target = document.createElement("div");
+
+    copyMessageInto(target, message);
+
+    expect(target.childNodes.length).toBe(200_000);
+  });
+
+  it("empties the target for no message", () => {
+    const target = document.createElement("div");
+    target.innerHTML = "<b>old</b>";
+    copyMessageInto(target, null);
+    expect(target.childNodes.length).toBe(0);
   });
 });
 
@@ -110,6 +177,28 @@ describe("removeViewportHeightLengths", () => {
 
     expect(ruleText(".image")).toContain("100vh.png");
     expect(ruleText(".label::before")).toContain("100vh");
+  });
+
+  it.each(["1.5vh", ".5vh", "+.5vh", "-10.25dvh"])("drops a custom property of %s", (length) => {
+    document.body.innerHTML = `<p style="--x: ${length}; --y: 1.vh"></p>`;
+    removeViewportHeightLengths(document);
+    const { style } = document.querySelector("p")!;
+    expect(style.getPropertyValue("--x")).toBe("");
+    expect(style.getPropertyValue("--y")).toBe("1.vh");
+  });
+
+  it.each([
+    ["digits", "1".repeat(100_000)],
+    ["unclosed urls", `'${"url(".repeat(60_000)}'`],
+    ["escaped quotes", `'${'\\"'.repeat(80_000)}'`],
+  ])("reads a long run of %s in linear time", (_, value) => {
+    document.body.innerHTML = "<p></p>";
+    const { style } = document.querySelector("p")!;
+    style.setProperty("--x", value);
+    expect(style.getPropertyValue("--x")).toBe(value);
+    const start = performance.now();
+    removeViewportHeightLengths(document);
+    expect(performance.now() - start).toBeLessThan(1000);
   });
 });
 

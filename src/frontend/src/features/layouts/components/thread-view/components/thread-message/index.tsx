@@ -5,7 +5,7 @@ import { IconType, Spinner, useResponsive } from "@gouvfr-lasuite/ui-components"
 import { Icon } from "@/features/ui/components/icon";
 import { useMailboxContext } from "@/features/providers/mailbox";
 import { useConfig } from "@/features/providers/config";
-import { MessageDeliveryStatusChoices } from "@/features/api/gen/models";
+import { Attachment, MessageDeliveryStatusChoices } from "@/features/api/gen/models";
 import { useMessagesDeliveryStatusesPartialUpdate } from "@/features/api/gen/messages/messages";
 import { MessageFormMode } from "@/features/forms/components/message-form";
 import MailHelper from "@/features/utils/mail-helper";
@@ -96,18 +96,20 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
             if (message.htmlBody.length === 0) {
                 return [[], []] as const;
             }
-            // Process each HTML body part for drive attachments
-            const allDriveAttachments: ReturnType<typeof MailHelper.extractDriveAttachmentsFromHtmlBody>[1] = [];
+            // The drive attachment list stays in the content: the body
+            // renderer removes its nodes.
+            const allDriveAttachments: DriveFile[] = [];
             const processedParts = message.htmlBody.map(part => {
-                const partContent = part?.content || "";
+                const content = part?.content || "";
                 const partType = part?.type || "text/html";
                 const partId = part?.partId || "";
-                const [content, attachments] = MailHelper.extractDriveAttachmentsFromHtmlBody(partContent);
-                allDriveAttachments.push(...attachments);
-                return { partId, type: partType, content };
+                if (partType === "text/html") {
+                    allDriveAttachments.push(...MailHelper.getDriveAttachmentsFromHtmlBody(content, config.DRIVE.file_url));
+                }
+                return { partId, type: partType, content, isEncodingProblem: part?.isEncodingProblem };
             });
             return [processedParts, allDriveAttachments] as const;
-        }, [message.htmlBody]);
+        }, [message.htmlBody, config.DRIVE.file_url]);
 
         // Process text body parts
         const processedTextBody = useMemo(() => {
@@ -119,10 +121,10 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
                 const partType = part?.type || "text/plain";
                 const partId = part?.partId || "";
                 // Extract and process drive attachment URLs from text content
-                const [content] = MailHelper.extractDriveAttachmentsFromTextBody(partContent);
-                return { partId, type: partType, content };
+                const [content] = MailHelper.extractDriveAttachmentsFromTextBody(partContent, config.DRIVE.file_url);
+                return { partId, type: partType, content, isEncodingProblem: part?.isEncodingProblem };
             });
-        }, [message.textBody]);
+        }, [message.textBody, config.DRIVE.file_url]);
 
         // Determine which body parts to render (prefer HTML if available)
         const bodyPartsToRender = processedHtmlBody.length > 0 ? processedHtmlBody : processedTextBody;
@@ -131,8 +133,12 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
         // from regular attachments (rendered in the footer). Google Calendar
         // sends the same ICS as both inline and attachment, so dedupe by SHA256.
         const { calendarAttachments, regularAttachments } = useMemo(() => {
-            const calendar = message.attachments.filter((att) => isCalendarMime(att.type));
-            const regular = message.attachments.filter((att) => !isCalendarMime(att.type));
+            // A withheld invite is empty: it is listed with the other
+            // attachments, marked as not available.
+            const isInvite = (att: Attachment) => isCalendarMime(att.type) && !att.isEncodingProblem;
+            const calendar = message.attachments.filter(isInvite);
+            // One cut short is listed too, for its notice.
+            const regular = message.attachments.filter((att) => !isInvite(att) || att.isTruncated);
             // Dedupe by sha256 when available; fall back to a name+size key
             // so distinct files with missing/empty hashes don't collapse.
             const seenKeys = new Set<string>();

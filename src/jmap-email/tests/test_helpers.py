@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import jmap_email.helpers as helpers_module
 from jmap_email.helpers import (
     body_part_text,
     body_text_joined,
@@ -22,8 +23,101 @@ from jmap_email.helpers import (
     first_msgid,
     has_header,
     msgid_chain,
+    now_sent_at,
+    repeated_once_only_headers,
     sent_at_to_datetime,
+    single_from_address,
 )
+from jmap_email.options import ParseOptions
+from jmap_email.parser import parse_email
+
+
+def _parsed(*from_values: str) -> dict:
+    head = "".join(f"From: {value}\r\n" for value in from_values)
+    parsed = parse_email(f"{head}Subject: t\r\n\r\nbody\r\n".encode())
+    assert parsed is not None
+    return dict(parsed)
+
+
+class TestSingleFromAddress:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("Alice <alice@x.com>", {"name": "Alice", "email": "alice@x.com"}),
+            ("alice@x.com", {"name": None, "email": "alice@x.com"}),
+            (
+                "victim@bank.com <attacker@evil.co>",
+                {"name": None, "email": "attacker@evil.co"},
+            ),
+        ],
+    )
+    def test_one_mailbox(self, value, expected):
+        assert single_from_address(_parsed(value)) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "a@x.com, b@y.com",
+            "a@x.com; b@y.com",
+            "attacker@evil.co; victim@bank.com",
+            # One entry is not a mailbox: the list that is left looks
+            # like one author, but the field named two.
+            "victim@bank.com, <attacker@evil.co",
+            "Team: a@x.com;",
+            "<a@x.com> <b@y.com>",
+            "John <a@x.com> <b@y.com>",
+            "a@x.com, b@",
+            # One address to rspamd, two entries to the stdlib.
+            "Doe, John <j@x.com>",
+            "a@x.com, garbage",
+            "",
+            # A domain rspamd reads otherwise (MalformedFromAddressDefect).
+            "ceo@bank .test",
+            "ceo@bank(x).test",
+            "<@relay.test:ceo@bank.test>",
+            "ceo@banK.test",
+        ],
+    )
+    def test_anything_but_one_mailbox(self, value):
+        assert single_from_address(_parsed(value)) is None
+
+    def test_two_from_fields(self):
+        assert single_from_address(_parsed("a@x.com", "a@x.com")) is None
+
+    def test_no_from_field(self):
+        parsed = parse_email(b"Subject: t\r\n\r\nbody\r\n")
+        assert single_from_address(parsed) is None
+
+    def test_built_message_without_headers(self):
+        """A JMAP dict built by a caller has no ``headers``: its ``from``
+        must hold exactly one entry."""
+        alice = {"name": "Alice", "email": "alice@x.com"}
+        assert single_from_address({"from": [alice]}) == alice
+        assert single_from_address({"from": [alice, alice]}) is None
+        assert single_from_address({"from": [{"name": "x"}]}) is None
+        assert single_from_address({"from": None}) is None
+        assert single_from_address({"from": [{"email": "not-an-email"}]}) is None
+        assert single_from_address({"from": [{"email": "a@x.com, b@y.com"}]}) is None
+
+    @pytest.mark.parametrize("name", [5, ["x"], {"x": 1}, None])
+    def test_built_message_name_that_is_no_string(self, name):
+        assert single_from_address({"from": [{"name": name, "email": "a@x.com"}]}) == {
+            "name": None,
+            "email": "a@x.com",
+        }
+
+    def test_parse_options_are_applied(self):
+        """The From field is read again under the caller's options: an
+        address the parse dropped for being over the cap is no author."""
+        tight = ParseOptions(max_address_list_bytes=8)
+        parsed = parse_email(b"From: a@example.com\r\n\r\nbody\r\n", options=tight)
+        assert parsed["from"] == []
+        assert single_from_address(parsed, options=tight) is None
+        assert single_from_address(parsed) == {"name": None, "email": "a@example.com"}
+
+    @pytest.mark.parametrize("value", [None, 5, "a@x.com", [], {"headers": "x"}])
+    def test_never_raises(self, value):
+        assert single_from_address(value) is None
 
 
 class TestFirstAddress:
@@ -131,6 +225,53 @@ class TestHeaderLookup:
         assert has_header(parsed, "Received") is True
         assert has_header(parsed, "DKIM-Signature") is False
         assert has_header({}, "Subject") is False
+
+
+class TestRepeatedOnceOnlyHeaders:
+    def test_names_every_repeated_field_of_rfc5322_3_6_shown_once(self):
+        """To, Cc and Bcc are read as one list, Reply-To fields shown only
+        when they agree."""
+        once_only = [
+            "From",
+            "Sender",
+            "Reply-To",
+            "To",
+            "Cc",
+            "Bcc",
+            "Message-ID",
+            "In-Reply-To",
+            "References",
+            "Subject",
+            "Date",
+        ]
+        merged = {"reply-to", "to", "cc", "bcc"}
+        raw = "".join(f"{n}: x\r\n{n.upper()}: y\r\n" for n in once_only).encode()
+        assert repeated_once_only_headers(parse_email(raw + b"\r\nb\r\n")) == sorted(
+            n.lower() for n in once_only if n.lower() not in merged
+        )
+
+    def test_fields_allowed_more_than_once_are_not_named(self):
+        raw = (
+            b"From: a@x.example\r\nSubject: s\r\n"
+            b"Received: one\r\nReceived: two\r\nComments: c\r\nComments: d\r\n"
+            b"Keywords: k\r\nKeywords: l\r\nX-Foo: 1\r\nX-Foo: 2\r\n\r\nb\r\n"
+        )
+        assert repeated_once_only_headers(parse_email(raw)) == []
+
+    def test_headers_of_an_attached_message_do_not_count(self):
+        raw = (
+            b"From: a@x.example\r\nSubject: s\r\nMIME-Version: 1.0\r\n"
+            b"Content-Type: message/rfc822\r\n\r\n"
+            b"From: b@x.example\r\nSubject: t\r\n\r\ninner\r\n"
+        )
+        assert repeated_once_only_headers(parse_email(raw)) == []
+
+    @pytest.mark.parametrize(
+        "value",
+        [None, {}, {"headers": 5}, {"headers": [1, {"name": 5}, {"name": "From"}]}],
+    )
+    def test_wrong_shapes(self, value):
+        assert repeated_once_only_headers(value) == []
 
 
 class TestBodyAccess:
@@ -365,3 +506,60 @@ class TestSentAtToDatetimeIsAlwaysAware:
     def test_unparseable_still_returns_none(self):
         assert sent_at_to_datetime("not a date") is None
         assert sent_at_to_datetime(None) is None
+
+
+class TestNowSentAt:
+    def test_formats_current_utc_time(self, monkeypatch):
+        class _Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+
+        monkeypatch.setattr(helpers_module, "datetime", _Frozen)
+        assert now_sent_at() == "2026-01-02T03:04:05+00:00"
+
+    def test_real_clock_is_aware_utc(self):
+        """The value itself is checked on a frozen clock above."""
+        value = datetime.fromisoformat(now_sent_at())
+        assert value.utcoffset() == timedelta(0)
+
+
+class TestMsgidChain:
+    @pytest.mark.parametrize("ids", [None, [], "a@example.com", ("a@example.com",)])
+    def test_non_list_or_empty_gives_empty_chain(self, ids):
+        assert msgid_chain(ids) == ""
+
+    def test_entry_empty_after_unwrapping_is_dropped(self):
+        assert msgid_chain(["<>", "   ", "a@example.com"]) == "<a@example.com>"
+
+
+class TestNonDictHeaderEntries:
+    _EMAIL = {
+        "headers": [
+            "Subject: raw string",
+            None,
+            ["Subject", "list"],
+            {"name": "Subject", "value": "kept"},
+        ]
+    }
+
+    def test_find_header_skips_non_dict_entries(self):
+        assert find_header(self._EMAIL, "subject") == "kept"
+
+    def test_find_headers_skips_non_dict_entries(self):
+        assert find_headers(self._EMAIL, "SUBJECT") == ["kept"]
+
+    def test_has_header_is_false_when_only_non_dicts_match(self):
+        assert has_header({"headers": ["Subject: x", 3]}, "subject") is False
+
+
+class TestBodyPartTextMalformedBodyValues:
+    @pytest.mark.parametrize("body_values", [["v"], "v", 5, None])
+    def test_body_values_not_a_dict(self, body_values):
+        email = {"bodyValues": body_values}
+        assert body_part_text(email, {"partId": "1"}) == ""
+
+    @pytest.mark.parametrize("entry", ["text", ["text"], None, 5])
+    def test_entry_not_a_dict(self, entry):
+        email = {"bodyValues": {"1": entry}}
+        assert body_part_text(email, {"partId": "1"}) == ""

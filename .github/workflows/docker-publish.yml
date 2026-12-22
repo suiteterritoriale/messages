@@ -35,7 +35,12 @@ name: Build and Push Container Image
         type: string
         required: false
         default: ""
-        description: "Path to the Dockerfile (defaults to <context>/Dockerfile). E.g. src/mta-in/Dockerfile.pymta."
+        description: "Path to the Dockerfile (defaults to <context>/Dockerfile)."
+      build_contexts:
+        type: string
+        required: false
+        default: ""
+        description: "Newline-separated name=path additional build contexts (e.g. jmap-email=src/jmap-email)."
     outputs:
       image_ref:
         description: "registry/name@sha256:digest of the published multi-arch image (for downstream `FROM`)."
@@ -112,6 +117,7 @@ jobs:
           tags: ${{ steps.platform-tags.outputs.amd64 }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: ${{ inputs.build_args }}
+          build-contexts: ${{ inputs.build_contexts }}
       - name: Build and push (arm64)
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
@@ -125,6 +131,7 @@ jobs:
           outputs: type=image,oci-mediatypes=false
           tags: ${{ steps.platform-tags.outputs.arm64 }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-contexts: ${{ inputs.build_contexts }}
           build-args: |
             ${{ inputs.build_args }}
             ${{ inputs.arm64_reuse_amd64_build_arg && format('{0}={1}', inputs.arm64_reuse_amd64_build_arg, steps.platform-tags.outputs.amd64_first) || '' }}

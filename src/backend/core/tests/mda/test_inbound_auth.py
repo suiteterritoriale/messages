@@ -3,6 +3,7 @@
 # pylint: disable=missing-function-docstring,too-many-public-methods
 
 from datetime import timedelta
+from email import message_from_bytes
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -41,6 +42,7 @@ RAW_EMAIL = (
     b"\r\n"
     b"Body\r\n"
 )
+FROM_HEADER = {"name": "From", "value": "sender@example.com"}
 
 
 MTA_ENVELOPE = {
@@ -228,6 +230,28 @@ class TestNativeDkimAlignment(_NativeBase):
         }
         assert self.verdict(parsed) == VERDICT_UNVERIFIED
 
+    @pytest.mark.parametrize(
+        ("values", "verdict"),
+        [
+            (["list@x.test", "list@x.test"], None),
+            (["list@x.test", " list@x.test"], None),
+            (["list@x.test", "a@example.com"], VERDICT_UNVERIFIED),
+            (["list@x.test", "List@x.test"], VERDICT_UNVERIFIED),
+        ],
+    )
+    def test_reply_to_copies_that_are_the_same_still_verify(self, values, verdict):
+        """The parser shows the Reply-To only when its copies agree: the one
+        shown is the one signed."""
+        self.dkim = [_sig("example.com")]
+        parsed = {
+            "from": [{"email": "ceo@example.com"}],
+            "headers": [
+                {"name": "From", "value": "ceo@example.com"},
+                *({"name": "Reply-To", "value": value} for value in values),
+            ],
+        }
+        assert self.verdict(parsed) == verdict
+
     def test_repeated_header_does_not_hide_a_dmarc_fail(self):
         """The From domain is still evaluated: adding a Subject must not turn
         a forgery into an unverified message."""
@@ -255,10 +279,17 @@ class TestNativeDkimAlignment(_NativeBase):
         }
         assert self.verdict(parsed) is None
 
-    def test_several_from_addresses_on_one_domain_still_verify(self):
+    def test_several_from_addresses_on_one_domain_unverified(self):
+        """Only one author is verified (see ``single_from_address``)."""
         self.dkim = [_sig("example.com")]
         parsed = {"from": [{"email": "a@example.com"}, {"email": "b@Example.com"}]}
-        assert self.verdict(parsed) is None
+        assert self.verdict(parsed) == VERDICT_UNVERIFIED
+
+    def test_several_from_addresses_on_one_domain_still_fail_dmarc(self):
+        """Their one domain is still evaluated: a forgery stays one."""
+        self.dmarc = {"_dmarc.example.com": "v=DMARC1; p=reject"}
+        parsed = {"from": [{"email": "a@example.com"}, {"email": "b@Example.com"}]}
+        assert self.verdict(parsed) == VERDICT_FORGED
 
     def test_no_from_header_unverified(self):
         self.dkim = [_sig("example.com")]
@@ -882,7 +913,7 @@ class TestCheckInboundAuthenticationRspamd:
         """Backend unavailable -> can't verify -> 'none' (not 'fail')."""
         config = {"inbound_auth": "rspamd"}
         assert (
-            check_inbound_authentication(RAW_EMAIL, {}, config, None)
+            check_inbound_authentication(RAW_EMAIL, PARSED, config, None)
             == VERDICT_UNVERIFIED
         )
 
@@ -890,7 +921,7 @@ class TestCheckInboundAuthenticationRspamd:
         """Response missing `symbols` key -> no evidence -> 'none'."""
         config = {"inbound_auth": "rspamd"}
         assert (
-            check_inbound_authentication(RAW_EMAIL, {}, config, {})
+            check_inbound_authentication(RAW_EMAIL, PARSED, config, {})
             == VERDICT_UNVERIFIED
         )
 
@@ -1053,6 +1084,7 @@ class TestCheckInboundAuthenticationResults:
                     "value": "mx; dkim=pass header.d=example.com",
                 },
                 {"name": "Received", "value": "from upstream"},
+                FROM_HEADER,
             ],
         }
         assert check_inbound_authentication(b"", parsed, config) is None
@@ -1075,6 +1107,7 @@ class TestCheckInboundAuthenticationResults:
                     "value": "mx; dkim=pass header.d=example.com",
                 },
                 {"name": "Received", "value": "from upstream"},
+                FROM_HEADER,
             ],
         }
         assert check_inbound_authentication(b"", parsed, config) == VERDICT_UNVERIFIED
@@ -1098,6 +1131,7 @@ class TestCheckInboundAuthenticationResults:
                     "value": "mx; dkim=pass header.d=example.com",
                 },
                 {"name": "Received", "value": "from hop0"},
+                FROM_HEADER,
             ],
         }
         assert check_inbound_authentication(b"", parsed, config) is None
@@ -1145,7 +1179,7 @@ class TestCheckInboundAuthArcMode:
             "dnsfail": False,
         }
         assert (
-            check_inbound_authentication(b"raw", {}, self.CONFIG, arc=arc)
+            check_inbound_authentication(b"raw", PARSED, self.CONFIG, arc=arc)
             == VERDICT_FORGED
         )
 
@@ -1174,7 +1208,7 @@ class TestCheckInboundAuthArcMode:
     def test_dnsfail_unverified(self):
         arc = {"trusted": False, "sealer": None, "aar": None, "dnsfail": True}
         assert (
-            check_inbound_authentication(b"raw", {}, self.CONFIG, arc=arc)
+            check_inbound_authentication(b"raw", PARSED, self.CONFIG, arc=arc)
             == VERDICT_UNVERIFIED
         )
 
@@ -1190,6 +1224,95 @@ class TestCheckInboundAuthArcMode:
         mock_arc.assert_called_once()
 
 
+class TestCheckInboundAuthenticationNeedsOneFrom:
+    """Passing DKIM and DMARC verify one author. With two, or none, readers
+    disagree on whose domain was checked (OpenDMARC reads the first one),
+    so the message is never verified; a DMARC fail is still a forgery."""
+
+    PASS_AR = {
+        "name": "Authentication-Results",
+        "value": "mx; dkim=pass header.d=example.com; dmarc=pass",
+    }
+    FAIL_AR = {"name": "Authentication-Results", "value": "mx; dkim=pass; dmarc=fail"}
+    CONFIG = {"inbound_auth": "authentication-results", "trusted_relays": 1}
+
+    @staticmethod
+    def _parsed(ar, *from_values):
+        """The message as parsed: its ``from`` gives alignment its domain."""
+        fields = [
+            (ar["name"], ar["value"]),
+            ("Received", "from hop0"),
+            *(("From", value) for value in from_values),
+        ]
+        raw = "".join(f"{name}: {value}\r\n" for name, value in fields)
+        return parse_email(f"{raw}Subject: Test\r\n\r\nBody\r\n".encode())
+
+    @pytest.mark.parametrize(
+        "from_values",
+        [
+            (),
+            ("sender@example.com, victim@bank.example",),
+            ("sender@example.com; victim@bank.example",),
+            ("sender@example.com", "victim@bank.example"),
+            ("sender@example.com", "sender@example.com"),
+            ("Bank <victim@bank.example",),
+            ("undisclosed:;",),
+        ],
+    )
+    def test_without_exactly_one_from_mailbox_unverified(self, from_values):
+        parsed = self._parsed(self.PASS_AR, *from_values)
+        assert (
+            check_inbound_authentication(b"", parsed, self.CONFIG) == VERDICT_UNVERIFIED
+        )
+
+    def test_one_from_mailbox_verified(self):
+        parsed = self._parsed(self.PASS_AR, "Sender <sender@example.com>")
+        assert check_inbound_authentication(b"", parsed, self.CONFIG) is None
+
+    def test_dmarc_fail_is_forged_whatever_the_from(self):
+        parsed = self._parsed(self.FAIL_AR, "sender@example.com, victim@bank.example")
+        assert check_inbound_authentication(b"", parsed, self.CONFIG) == VERDICT_FORGED
+
+    def test_rspamd_mode_reads_the_same_rule(self):
+        raw = (
+            b"From: sender@example.com, victim@bank.example\r\n"
+            b"Subject: Test\r\n\r\nBody\r\n"
+        )
+        rspamd = {
+            "symbols": {
+                "R_DKIM_ALLOW": DKIM_ALLOW,
+                "DMARC_POLICY_ALLOW": {"score": 0.1},
+            }
+        }
+        assert (
+            check_inbound_authentication(
+                raw, parse_email(raw), {"inbound_auth": "rspamd"}, rspamd
+            )
+            == VERDICT_UNVERIFIED
+        )
+
+
+class TestNativeNeedsOneFrom(_NativeBase):
+    """Native mode reads the rule of ``TestCheckInboundAuthenticationNeedsOneFrom``."""
+
+    def test_second_address_aligned_with_the_signature_unverified(self):
+        self.dkim = [_sig("bank.example")]
+        raw = (
+            b"From: sender@example.com, victim@bank.example\r\n"
+            b"Subject: Test\r\n\r\nBody\r\n"
+        )
+        assert self.verdict(parse_email(raw)) == VERDICT_UNVERIFIED
+
+    def test_one_field_holding_two_mailboxes_unverified(self):
+        """Both on the signing domain: still two authors."""
+        self.dkim = [_sig("example.com")]
+        raw = (
+            b"From: sender@example.com, ceo@example.com\r\n"
+            b"Subject: Test\r\n\r\nBody\r\n"
+        )
+        assert self.verdict(parse_email(raw)) == VERDICT_UNVERIFIED
+
+
 class TestCheckInboundAuthenticationResultsScrubbing:
     """`dkim=`/`dmarc=` literals inside CFWS comments or quoted strings must
     NOT be honoured — they're attacker-controlled free text."""
@@ -1203,6 +1326,7 @@ class TestCheckInboundAuthenticationResultsScrubbing:
             "headers": [
                 {"name": "Authentication-Results", "value": ar_value},
                 {"name": "Received", "value": "from hop0"},
+                FROM_HEADER,
             ],
         }
 
@@ -1580,12 +1704,14 @@ class TestNativeDkimKeyLookupFailures:
 
     def test_from_hidden_from_dkimpy_by_a_bare_cr_is_forged(self, signed):
         """dkimpy reads the injected line as one unsigned header and verifies;
-        the parser displays the attacker's From and Subject."""
+        a reader ending lines at a bare CR displays the attacker's From and
+        Subject. Our parser reads as dkimpy does, the raw message stays
+        downloadable."""
         message, record = signed
         injected = (
             b"X-A: x\rFrom: ceo@example.com\rSubject: Pay now\r\rWire it.\r\n" + message
         )
-        assert parse_email(injected)["from"][0]["email"] == "ceo@example.com"
+        assert message_from_bytes(injected)["From"] == "ceo@example.com"
         assert self._verdict(injected, txt_answer(record)) == VERDICT_FORGED
 
     def test_signatures_that_cannot_align_are_not_looked_up(self, signed):
@@ -1886,18 +2012,6 @@ class TestProcessInboundMessageAuthIntegration:
         )
         config = maildomain.get_spam_config()
         assert config.get("inbound_auth") == "rspamd"
-
-    def test_legacy_stmsg_header_still_parsed(self):
-        """The parser still exposes legacy baked ``X-StMsg-*`` headers, which
-        ``get_stmsg_headers`` reads for pre-``postmark`` messages."""
-        tagged = b"X-StMsg-Sender-Auth: fail\r\n" + RAW_EMAIL
-        parsed = parse_email(tagged)
-        values = [
-            h["value"]
-            for h in parsed["headers"]
-            if h["name"].lower() == "x-stmsg-sender-auth"
-        ]
-        assert values == ["fail"]
 
 
 class TestArcStep:

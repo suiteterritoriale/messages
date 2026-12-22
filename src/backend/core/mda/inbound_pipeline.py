@@ -33,7 +33,7 @@ from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
 
-from jmap_email import first_address_email
+from jmap_email import single_from_address
 from jmap_email.types import JmapEmail
 
 from core import enums, models
@@ -89,9 +89,8 @@ class InboundContext:  # pylint: disable=too-many-instance-attributes
     is_spam: Optional[bool] = None
 
     # Sparse pipeline record written to ``Message.postmark`` at finalize time.
-    # Steps add flat keys ("auth", "processing", ...) rather than prepending
-    # X-StMsg-* to the bytes, so the ingest blob is reused untouched. Empty on
-    # the happy path (finalize stores NULL, not {}).
+    # Steps add flat keys ("auth", "processing", ...), so the ingest blob is
+    # reused untouched. Empty on the happy path (finalize stores NULL, not {}).
     postmark: Dict[str, Any] = field(default_factory=dict)
 
     # Labels webhook receivers have asked us to attach to the thread.
@@ -599,13 +598,10 @@ def _lookup_sender_trust(
     ensure_inbound_auth(ctx, spam_config)
     if not ctx.from_authenticated:
         return SenderTrust.UNKNOWN
-    from_addresses = ctx.parsed_email.get("from") or []
-    # Several From addresses leave no single identity to trust.
-    if len(from_addresses) != 1:
+    sender = single_from_address(ctx.parsed_email)
+    if sender is None:
         return SenderTrust.UNKNOWN
-    sender_email = normalize_address(first_address_email(from_addresses))
-    if not sender_email:
-        return SenderTrust.UNKNOWN
+    sender_email = normalize_address(sender["email"])
     try:
         return LocalSenderTrustBackend().get_sender_trust(ctx.mailbox, sender_email)
     except Exception as exc:
@@ -629,17 +625,17 @@ def build_inbound_pipeline(ctx: InboundContext) -> List[Step]:
     """Standard pipeline for an inbound message.
 
     Order matters:
-      1. Before-spam user webhooks — may DROP, RETRY, or set is_spam.
-      2. ``arc`` — holds (RETRY) a message whose *trusted* ARC seal couldn't
+      1. Before-spam user webhooks: may DROP, RETRY, or set is_spam.
+      2. ``arc``: holds (RETRY) a message whose *trusted* ARC seal couldn't
          be verified due to a DNS failure (only when an allowlist is set).
-      3. ``hardcoded_rules`` — header-match, ``arc`` and ``sender_trust``
+      3. ``hardcoded_rules``: header-match, ``arc`` and ``sender_trust``
          rules per config.
-      4. ``rspamd`` — fills the gap if nothing decided spam yet, and
+      4. ``rspamd``: fills the gap if nothing decided spam yet, and
          caches symbols for the next step. An ``inbox`` rule keeps the
          message out of Junk, unless the antivirus flagged it.
-      5. ``inbound_auth`` — DKIM / DMARC verdict, recorded in the postmark
+      5. ``inbound_auth``: DKIM / DMARC verdict, recorded in the postmark
          (unless a ``sender_trust`` rule already needed it).
-      6. After-spam user webhooks — see the verdict, may override it,
+      6. After-spam user webhooks: see the verdict, may override it,
          may add labels, may DROP/RETRY.
     """
     # Imported here to avoid the inbound_pipeline ↔ dispatch_webhooks

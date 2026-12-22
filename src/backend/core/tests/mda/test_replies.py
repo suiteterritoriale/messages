@@ -10,6 +10,7 @@ incomplete output dicts the outbound flow finishes).
 import pytest
 
 from core.mda.replies import (
+    WITHHELD_QUOTE,
     compute_reply_threading,
     forward_subject,
     is_forward_subject,
@@ -211,6 +212,31 @@ class TestMakeReply:
         reply = make_reply({"subject": "Hi", "messageId": ["bad id@example.com"]}, "x")
         assert reply.get("inReplyTo") is None
         assert reply.get("references") is None
+
+    @pytest.mark.parametrize("make", [make_reply, make_forward])
+    def test_a_withheld_part_is_quoted_as_such(self, make):
+        """The parser withheld it (``isEncodingProblem``, no content): the
+        quote says so instead of showing nothing."""
+        withheld = {"partId": "1", "content": "", "isEncodingProblem": True}
+        original = {
+            "subject": "Original",
+            "from": [{"name": "Bob", "email": "bob@example.com"}],
+            "textBody": [withheld],
+            "htmlBody": [withheld],
+        }
+        result = make(original, "Reply", "<p>Reply</p>")
+        assert WITHHELD_QUOTE in result["textBody"][0]["content"]
+        assert f"<p>{WITHHELD_QUOTE}</p>" in result["htmlBody"][0]["content"]
+
+    def test_text_read_in_the_fallback_charset_is_quoted(self):
+        """Shown to the user, so quoted as shown."""
+        original = {
+            "subject": "Original",
+            "textBody": [{"partId": "1", "content": "café", "isEncodingProblem": True}],
+        }
+        text = make_reply(original, "Reply")["textBody"][0]["content"]
+        assert "> café" in text
+        assert WITHHELD_QUOTE not in text
 
     def test_include_original_false_drops_the_quote(self):
         """When ``include_original=False`` the quote block is omitted."""

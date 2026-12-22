@@ -7,21 +7,19 @@ are NOT added to attachments (unlike the spec example).
 """
 
 import base64
-import email
-from email import policy as email_policy
 
 import pytest
 
 from jmap_email.parser import (
     _is_inline_media_type,
     _parse_message_content,
+    _read_message,
 )
 
 
 def _stdlib_message(raw_bytes: bytes):
-    """Parse raw email bytes into a stdlib ``email.message.Message`` —
-    same lenient ``compat32`` policy the parser uses internally."""
-    return email.message_from_bytes(raw_bytes, policy=email_policy.compat32)
+    """The MIME tree the parser builds for ``raw_bytes``."""
+    return _read_message(raw_bytes)[0]
 
 
 class TestIsInlineMediaType:
@@ -415,27 +413,27 @@ Content-Type: multipart/mixed; boundary="inner-mixed"
 Content-Type: multipart/alternative; boundary="alt"
 
 --alt
-Content-Type: multipart/mixed; boundary="alt-mixed"
+Content-Type: multipart/mixed; boundary="mixed-in-alt"
 
---alt-mixed
+--mixed-in-alt
 Content-Type: text/plain
 Content-Disposition: inline
 
 B: Text in alternative
 
---alt-mixed
+--mixed-in-alt
 Content-Type: image/jpeg
 Content-Disposition: inline
 
 C: Inline image data
 
---alt-mixed
+--mixed-in-alt
 Content-Type: text/plain
 Content-Disposition: inline
 
 D: More text after image
 
---alt-mixed--
+--mixed-in-alt--
 
 --alt
 Content-Type: multipart/related; boundary="rel"
@@ -772,7 +770,8 @@ class TestRfc8621Conformance:
         from jmap_email import parse_email
 
         # ``form-data`` (or any other non-``inline``) must still flip
-        # hasAttachment per RFC 8621 §4.1.4.
+        # hasAttachment per RFC 8621 §4.1.4. A type not known is an
+        # attachment (RFC 2183 §2.8), as rspamd reads it.
         raw = (
             b"From: a@b.c\r\nTo: d@e.f\r\nSubject: s\r\n"
             b'Content-Type: multipart/mixed; boundary="X"\r\n'
@@ -789,32 +788,119 @@ class TestRfc8621Conformance:
             b"--X--\r\n"
         )
         parsed = parse_email(raw)
-        assert parsed["attachments"][0]["disposition"] == "form-data"
+        assert parsed["attachments"][0]["disposition"] == "attachment"
         assert parsed["hasAttachment"] is True
 
 
 class TestBoundaryReuseDefence:
-    """Mailsploit-class defence: when a child multipart re-declares a
-    boundary that an ancestor already uses, the inner delimiters are
-    ambiguous with the ancestor's and strict / lenient receivers will
-    split the tree differently. The parser must refuse to recurse into
-    such a subtree — surfacing its content as body parts would let an
-    attacker hide payloads that some receivers process and others don't.
+    """Mailsploit-class defence: a child multipart that re-declares a
+    boundary an ancestor uses has no delimiter of its own, as rspamd splits
+    it: they all end the ancestor's parts. Readers that nest the next parts
+    into the child show another tree, so the whole tree is dropped.
 
     Reference: RFC 2046 §5.1.1 ("The boundary value cannot appear in any
     of the encapsulated parts").
     """
 
-    def test_same_boundary_at_two_levels_yields_no_body_parts(self):
-        """Outer and inner both declare ``boundary="a"``: the inner
-        re-declaration is invalid, so its child text/plain part must
-        not be surfaced."""
-        raw_email = (
+    @pytest.mark.parametrize(
+        "raw_email",
+        [
+            # The line break before a delimiter is the delimiter's, so the
+            # child's header line has no empty line after it: not read here,
+            # a multipart of "a" to mail-parser.
             b'Content-Type: multipart/mixed; boundary="a"\r\n'
             b"\r\n"
             b"--a\r\n"
             b'Content-Type: multipart/mixed; boundary="a"\r\n'
             b"\r\n"
+            b"--a\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"\r\n"
+            b"smuggled body\r\n",
+            # A Content-Type not read here (a comment after the type), the
+            # boundary of the grandparent.
+            b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: multipart/digest; boundary=b\r\n\r\n"
+            b"--b\r\n"
+            b"Content-Type: multipart/alternative (c); boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: text/plain\r\n\r\n"
+            b"smuggled body\r\n"
+            b"--b--\r\n",
+            # The grandparent's, cut by the parent's delimiter.
+            b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+            b"--b\r\n"
+            b"Content-Type: multipart/alternative; boundary=a\r\n\r\n"
+            b"--b\r\n"
+            b"Content-Type: text/plain\r\n\r\n"
+            b"smuggled body\r\n"
+            b"--a--\r\n",
+            # In a multipart not read here (an unquoted "="), split by
+            # mail-parser.
+            b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: multipart/digest; boundary==b\r\n\r\n"
+            b"--=b\r\n"
+            b"Content-Type: multipart/alternative; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: text/plain\r\n\r\n"
+            b"smuggled body\r\n"
+            b"--=b--\r\n",
+        ],
+        ids=["no-empty-line", "malformed-content-type", "grandparent", "in-opaque"],
+    )
+    def test_a_child_not_read_that_names_an_enclosing_boundary(self, raw_email):
+        """Readers that take it for the multipart it names take the
+        delimiters around it for its own: no part is shown."""
+        defects: list[str] = []
+        content = _parse_message_content(_stdlib_message(raw_email), defects=defects)
+        assert (content["textBody"], content["attachments"]) == ([], [])
+        message = _stdlib_message(raw_email)
+        assert "BoundaryReuseAmbiguousStructure" in [
+            d for p in message.walk() for d in p.structure_defects
+        ]
+
+    def test_a_child_read_that_mentions_the_boundary_is_shown(self):
+        raw_email = (
+            b"Content-Type: multipart/mixed; boundary=a\r\n\r\n"
+            b"--a\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"X-Note: multipart; boundary=a\r\n\r\n"
+            b"body\r\n"
+            b"--a--\r\n"
+        )
+        content = _parse_message_content(_stdlib_message(raw_email))
+        assert [p["content"] for p in content["textBody"]] == ["body"]
+
+    def test_a_child_not_read_that_names_another_boundary_is_opaque(self):
+        raw_email = (
+            b'Content-Type: multipart/mixed; boundary="a"\r\n'
+            b"\r\n"
+            b"--a\r\n"
+            b'Content-Type: multipart/mixed; boundary="b"\r\n'
+            b"\r\n"
+            b"--a\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"\r\n"
+            b"body\r\n"
+        )
+        content = _parse_message_content(_stdlib_message(raw_email))
+        assert [p["content"] for p in content["textBody"]] == ["body\r\n"]
+        assert [(p["type"], p["content"]) for p in content["attachments"]] == [
+            ("application/octet-stream", b"")
+        ]
+
+    def test_same_boundary_at_two_levels_yields_no_body_parts(self):
+        raw_email = (
+            b'Content-Type: multipart/mixed; boundary="a"\r\n'
+            b"\r\n"
+            b"--a\r\n"
+            b'Content-Type: multipart/mixed; boundary="A"\r\n'
+            b"\r\n"
+            b"preamble\r\n"
             b"--a\r\n"
             b"Content-Type: text/plain\r\n"
             b"\r\n"
@@ -826,23 +912,22 @@ class TestBoundaryReuseDefence:
         assert not content["attachments"]
 
     def test_same_boundary_three_levels_deep_drops_all_inner_bodies(self):
-        """Three levels of ``boundary="1"`` reuse: even a strict parser
-        can only safely surface what the OUTERMOST level allows, which
-        is zero parts (the outer's first child is itself a multipart
-        with the same boundary)."""
         raw_email = (
             b'Content-Type: multipart/mixed; boundary="1"\r\n'
             b"\r\n"
             b"--1\r\n"
+            b'Content-Type: multipart/mixed; boundary="2"\r\n'
+            b"\r\n"
+            b"--2\r\n"
             b'Content-Type: multipart/mixed; boundary="1"\r\n'
             b"\r\n"
-            b"--1\r\n"
-            b'Content-Type: multipart/mixed; boundary="1"\r\n'
-            b"\r\n"
-            b"--1\r\n"
+            b"preamble\r\n"
+            b"--2\r\n"
             b"Content-Type: text/plain\r\n"
             b"\r\n"
             b"hidden body\r\n"
+            b"--2--\r\n"
+            b"--1--\r\n"
         )
         content = _parse_message_content(_stdlib_message(raw_email))
         assert not content["textBody"]
@@ -870,18 +955,16 @@ class TestBoundaryReuseDefence:
         assert "legitimate body" in content["textBody"][0]["content"]
 
     def test_outer_siblings_after_reuse_are_also_dropped(self):
-        """When the OUTER's first child re-declares the outer boundary,
-        every subsequent ``--X`` on the wire is ambiguous (outer-next
-        vs. inner-sep). Strict and lenient receivers will disagree on
-        which siblings belong to the outer vs. the inner — so the
-        defence drops the whole tree, not just the inner subtree.
-        Sibling salvage would re-open the smuggling vector."""
+        """Readers disagree on which siblings belong to the outer and which
+        to the inner, so the defence drops the whole tree, not just the
+        inner subtree. Sibling salvage would re-open the smuggling vector."""
         raw_email = (
             b'Content-Type: multipart/mixed; boundary="X"\r\n'
             b"\r\n"
             b"--X\r\n"
             b'Content-Type: multipart/mixed; boundary="X"\r\n'
             b"\r\n"
+            b"preamble\r\n"
             b"--X\r\n"
             b"Content-Type: text/plain\r\n"
             b"\r\n"
@@ -907,6 +990,7 @@ class TestBoundaryReuseDefence:
             b"--X\r\n"
             b'Content-Type: multipart/mixed; boundary="X"\r\n'
             b"\r\n"
+            b"preamble\r\n"
             b"--X\r\n"
             b"Content-Type: text/plain\r\n"
             b"\r\n"

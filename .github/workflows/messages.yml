@@ -154,18 +154,6 @@ jobs:
       - name: Run Keycloak theme tests
         run: make test-keycloak-theme-ci
 
-  test-mta-in:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Create env files
-        run: make create-env-files
-      - name: Run mta-in (Postfix milter) tests
-        run: make test-mta-in
-
   test-mta-in-py:
     runs-on: ubuntu-latest
     steps:
@@ -176,7 +164,7 @@ jobs:
       - name: Create env files
         run: make create-env-files
       - name: Run mta-in pymta tests
-        run: make test-mta-in-py
+        run: make test-mta-in
 
   test-mta-in-py-e2e:
     runs-on: ubuntu-latest
@@ -188,7 +176,7 @@ jobs:
       - name: Create env files
         run: make create-env-files
       - name: Run pymta and the backend end to end
-        run: make test-mta-in-py-e2e
+        run: make test-mta-in-e2e
 
   fuzz-mta-in-py:
     runs-on: ubuntu-latest
@@ -231,7 +219,7 @@ jobs:
         run: make create-env-files
       - name: Run the pymta Hypothesis fuzz suite
         if: steps.changes.outputs.run == 'true'
-        run: make fuzz-mta-in-py
+        run: make fuzz-mta-in
 
   lint-front:
     runs-on: ubuntu-latest

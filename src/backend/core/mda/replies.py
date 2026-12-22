@@ -149,9 +149,18 @@ def compute_reply_threading(
 # ────────────────────────────────────────────────────────────────────
 
 
-def _body_content(part: dict[str, Any]) -> str:
-    """Read the ``content`` of a JMAP ``EmailBodyPart``."""
-    return part.get("content", "") if isinstance(part, dict) else ""
+WITHHELD_QUOTE = "[This part of the message could not be read safely.]"
+
+
+def _body_content(part: dict[str, Any], *, is_html: bool = False) -> str:
+    """Read the ``content`` of a JMAP ``EmailBodyPart``. A part the parser
+    withheld is quoted as ``WITHHELD_QUOTE``, not as nothing."""
+    if not isinstance(part, dict):
+        return ""
+    content = part.get("content", "")
+    if not content and part.get("isEncodingProblem"):
+        return f"<p>{WITHHELD_QUOTE}</p>" if is_html else WITHHELD_QUOTE
+    return content
 
 
 def _attach_utc_if_naive(dt: datetime) -> datetime:
@@ -305,7 +314,7 @@ def _embed_original_message(
         if original_message.get("htmlBody"):
             html_body_list = original_message["htmlBody"]
             first_html = html_body_list[0] if html_body_list else None
-            orig_html = _body_content(first_html) if first_html else ""
+            orig_html = _body_content(first_html, is_html=True) if first_html else ""
 
         nested_html = f"""
         <blockquote data-type="quote-separator">

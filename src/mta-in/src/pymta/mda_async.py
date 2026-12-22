@@ -1,17 +1,16 @@
 """Async HTTP client for the MDA inbound API.
 
-The Postfix milter uses ``requests`` (sync, see ``src/api/mda.py``). pymta
-runs in an asyncio event loop, where a blocking call would freeze the whole
-server, so the same JWT contract is implemented here on httpx.
+pymta runs in an asyncio event loop, where a blocking call would freeze the
+whole server, hence httpx.
 
 * ``POST /inbound/mta/check/``: ``application/json`` body
   ``{"addresses": [...]}`` plus the SMTP context (sender, client address,
   HELO), answered with ``{addr: bool}``.
 * ``POST /inbound/mta/deliver/``: an ``ENVELOPED_CONTENT_TYPE`` body, the
   envelope (sender, recipients, client info, size) as one line of JSON, a
-  newline, then the message. The milter still sends the older form,
-  ``message/rfc822`` with the envelope as JWT claims, which the MDA accepts
-  too; that one is capped by the size of an HTTP header.
+  newline, then the message. Not ``message/rfc822`` with the envelope as
+  JWT claims, the older form the MDA still accepts: that one is capped by
+  the size of an HTTP header.
 
 Every request carries a short-lived HS256 JWT whose ``body_hash`` claim binds
 it to the bytes posted.

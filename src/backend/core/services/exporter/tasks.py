@@ -245,9 +245,14 @@ MAX_HEADER_LINE_LENGTH = 998
 # Label names per label header, before encoding (see _build_labels_header)
 MAX_LABELS_HEADER_BYTES = 8 * 1024
 
-# The empty line ending the header block. A line break is CRLF, LF, or a lone
-# CR, which the message parser also takes as one.
-LINE_BREAK = rb"(?:\r\n|\r(?!\n)|\n)"
+# Lines as the message parser reads them on re-import: they end at CRLF or
+# LF, and a lone CR is text.
+LINE_BREAK = rb"\r?\n"
+LINE_PATTERN = re.compile(rb"[^\n]*\n|[^\n]+\Z")
+LONE_CR_PATTERN = re.compile(rb"\r(?!\n)")
+# A field name, as jmap_email's read_header_section reads one.
+FIELD_PATTERN = re.compile(rb"([\x21-\x39\x3b-\x7e]+)[ \t]*:")
+# The empty line ending the header block.
 HEADER_END_PATTERN = re.compile(rb"(" + LINE_BREAK + rb")" + LINE_BREAK)
 
 # Thunderbird message flags, from mailnews/base/public/nsMsgMessageFlags.idl.
@@ -523,8 +528,15 @@ def _strip_stale_headers(raw_content: bytes) -> bytes:
     # would land in the body of an LF message that has a CRLF pair further down.
     # The last header keeps its own line ending, so dropping that header does
     # not leave it behind as an extra empty line at the top of the body.
-    if raw_content.startswith((b"\n", b"\r")):
+    if raw_content.startswith((b"\n", b"\r\n")):
         return raw_content  # No header block at all
+    # Lines ending in a lone CR (classic Mac OS): to the parser the whole
+    # message is one header, and stripping it would drop the body too. One we
+    # regenerate is renamed instead, so its stale value is not read again.
+    lines = raw_content.rstrip(b"\r\n")
+    if b"\n" not in lines and LONE_CR_PATTERN.search(lines):
+        name = raw_content.split(b":", 1)[0].strip().lower()
+        return b"X-Stale-" + raw_content if name in STRIPPED_HEADERS else raw_content
     blank_line = HEADER_END_PATTERN.search(raw_content)
     header_end = blank_line.end(1) if blank_line else len(raw_content)
 
@@ -532,17 +544,31 @@ def _strip_stale_headers(raw_content: bytes) -> bytes:
     # A continuation line before any header belongs to none (the parser skips
     # it), and would otherwise become a fold of the headers we prepend.
     dropping = True
-    # splitlines() breaks on a lone CR too, as the message parser does
-    for line in raw_content[:header_end].splitlines(keepends=True):
-        if line[:1] in (b" ", b"\t"):
-            # Folded continuation line: belongs to the header above it.
+    has_field = False
+    section = LINE_PATTERN.findall(raw_content[:header_end])
+    for index, line in enumerate(section):
+        # The parser reads a lone CR as a space (``read_header_section``).
+        read = LONE_CR_PATTERN.sub(b" ", line)
+        field = FIELD_PATTERN.match(read)
+        if read[:1] in (b" ", b"\t"):
+            # Folded continuation line: belongs to the line above it.
             if dropping:
                 continue
+        elif field is not None:
+            has_field = True
+            dropping = field.group(1).lower() in STRIPPED_HEADERS
+            if dropping:
+                continue
+        elif not (has_field or blank_line or read.startswith(b"From ")):
+            # With no empty line, the parser reads the message from here as
+            # body. An empty line keeps it so under the headers we prepend.
+            kept.append(line[len(line.rstrip(b"\r\n")) :] or b"\n")
+            kept.extend(section[index:])
+            break
         else:
-            name = line.split(b":", 1)[0].strip().lower()
-            dropping = name in STRIPPED_HEADERS
-            if dropping:
-                continue
+            # A line the parser skips with the folds under it: an mbox "From "
+            # line or one that is no field.
+            dropping = False
         kept.append(line)
 
     return b"".join(kept) + raw_content[header_end:]

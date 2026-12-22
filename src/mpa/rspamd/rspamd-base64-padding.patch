@@ -1,0 +1,38 @@
+Base64 parts decoded up to their first "=", the end of the data (RFC 2045
+section 6.8). Mailing lists append their footer after it, encoded apart,
+and decoders read what follows each their own way: Perl's MIME::Base64
+(so SpamAssassin) stops, Python and rspamd read on. An application can
+then show what was scanned. Base64 with nothing after its padding decodes
+to the same bytes as before.
+
+diff --git a/src/libmime/mime_parser.c b/src/libmime/mime_parser.c
+--- a/src/libmime/mime_parser.c
++++ b/src/libmime/mime_parser.c
+@@ -1109,10 +1109,17 @@
+ 										  (rspamd_mempool_destruct_t) rspamd_fstring_free, parsed);
+ 		}
+ 		break;
+-	case RSPAMD_CTE_B64:
++	case RSPAMD_CTE_B64: {
++		/*
++		 * Up to the first "=", the end of the data (RFC 2045 section 6.8):
++		 * the same bytes as the whole data
++		 * when nothing follows the padding
++		 */
++		const char *pad = part->raw_data.len ? memchr(part->raw_data.begin, '=', part->raw_data.len) : NULL;
++
+ 		parsed = rspamd_fstring_sized_new(part->raw_data.len / 4 * 3 + 12);
+ 		rspamd_cryptobox_base64_decode(part->raw_data.begin,
+-									   part->raw_data.len,
++									   pad ? (gsize) (pad - part->raw_data.begin) : part->raw_data.len,
+ 									   parsed->str, &parsed->len);
+ 		part->parsed_data.begin = parsed->str;
+ 		part->parsed_data.len = parsed->len;
+@@ -1120,6 +1127,7 @@
+ 		rspamd_mempool_add_destructor(task->task_pool,
+ 									  (rspamd_mempool_destruct_t) rspamd_fstring_free, parsed);
+ 		break;
++	}
+ 	case RSPAMD_CTE_UUE:
+ 		/* Room for the raw data too: data that does not decode is kept whole */
+ 		parsed = rspamd_fstring_sized_new(MAX(part->raw_data.len,

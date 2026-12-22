@@ -17,6 +17,7 @@ from jmap_email import parse_email
 from kombu.exceptions import OperationalError as BrokerError
 
 from core import enums, factories, models
+from core.mda.addresses import UNKNOWN_SENDER
 from core.mda.inbound import DeliveryUnavailable, deliver_inbound_message
 from core.mda.inbound_create import (
     _SUBJECT_NOISE_RE,
@@ -595,7 +596,8 @@ class TestDeliverInboundMessage:
         assert message.thread == thread
         assert message.subject == sample_parsed_email["subject"]
         assert message.sender.email == "sender@test.com"
-        assert message.sender.name == "Test Sender"
+        # A forged message names no one.
+        assert message.sender.name is None
         assert message.sender.mailbox == target_mailbox
         assert message.blob.get_content() == raw_email_data
         assert message.mime_id == sample_parsed_email["messageId"][0]
@@ -607,7 +609,7 @@ class TestDeliverInboundMessage:
         msg_recipient = message.recipients.first()
         assert msg_recipient.type == models.MessageRecipientTypeChoices.TO
         assert msg_recipient.correspondent.email == "recipient@deliver.test"
-        assert msg_recipient.correspondent.name == "Recipient Name"
+        assert msg_recipient.correspondent.name is None
         assert msg_recipient.correspondent.mailbox == target_mailbox
 
     def test_divergent_envelope_rcpt_recorded_in_postmark(self, target_mailbox):
@@ -809,17 +811,34 @@ class TestDeliverInboundMessage:
         assert success is True  # Should still succeed using fallback
         message = models.Message.objects.first()
         assert message is not None
-        fallback_sender_email = f"invalid-sender@{target_mailbox.domain.name}"
-        assert message.sender.email == fallback_sender_email
-        assert message.sender.name == "Invalid Sender Address"
+        assert message.sender.email == UNKNOWN_SENDER
+        assert message.sender.name == "Unknown Sender"
         assert models.Correspondent.objects.filter(
-            email=fallback_sender_email, mailbox=target_mailbox
+            email=UNKNOWN_SENDER, mailbox=target_mailbox
         ).exists()
 
-    def test_no_sender_email(self, target_mailbox, sample_parsed_email, raw_email_data):
-        """Test delivery uses fallback sender if From header is missing."""
+    @pytest.mark.parametrize(
+        "from_value",
+        [
+            None,
+            [],
+            [
+                {"name": "Test Sender", "email": "sender@test.com"},
+                {"name": "Bank", "email": "victim@bank.example"},
+            ],
+        ],
+    )
+    def test_no_single_sender_email(
+        self, target_mailbox, sample_parsed_email, raw_email_data, from_value
+    ):
+        """Without exactly one From address, the sender is nobody's address,
+        never one picked among several, nor one in our own domain (which the
+        correspondent suggestions would offer as a colleague)."""
         recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
-        del sample_parsed_email["from"]  # Remove From header
+        if from_value is None:
+            del sample_parsed_email["from"]
+        else:
+            sample_parsed_email["from"] = from_value
 
         success = deliver_inbound_message(
             recipient_addr, sample_parsed_email, raw_email_data, is_import=True
@@ -828,12 +847,67 @@ class TestDeliverInboundMessage:
         assert success is True
         message = models.Message.objects.first()
         assert message is not None
-        fallback_sender_email = f"unknown-sender@{target_mailbox.domain.name}"
-        assert message.sender.email == fallback_sender_email
+        assert message.sender.email == UNKNOWN_SENDER
         assert message.sender.name == "Unknown Sender"
         assert models.Correspondent.objects.filter(
-            email=fallback_sender_email, mailbox=target_mailbox
+            email=UNKNOWN_SENDER, mailbox=target_mailbox
         ).exists()
+        assert not models.Correspondent.objects.filter(
+            email__in=["sender@test.com", "victim@bank.example"]
+        ).exists()
+
+    def test_long_sender_name_is_cut(
+        self, target_mailbox, sample_parsed_email, raw_email_data
+    ):
+        """A display name longer than the column keeps its sender, cut."""
+        recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
+        sample_parsed_email["from"] = [{"name": "A" * 300, "email": "sender@test.com"}]
+
+        assert deliver_inbound_message(
+            recipient_addr, sample_parsed_email, raw_email_data, is_import=True
+        )
+
+        sender = models.Message.objects.get().sender
+        assert sender.email == "sender@test.com"
+        assert sender.name == "A" * 255
+
+    def test_long_recipient_name_is_cut(
+        self, target_mailbox, sample_parsed_email, raw_email_data
+    ):
+        """A display name longer than the column keeps its recipient, cut."""
+        recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
+        sample_parsed_email["cc"] = [{"name": "B" * 300, "email": "cc@test.com"}]
+
+        assert deliver_inbound_message(
+            recipient_addr, sample_parsed_email, raw_email_data, is_import=True
+        )
+
+        recipient = models.MessageRecipient.objects.get(
+            correspondent__email="cc@test.com"
+        )
+        assert recipient.type == models.MessageRecipientTypeChoices.CC
+        assert recipient.correspondent.name == "B" * 255
+
+    def test_message_id_longer_than_a_line_is_stored_without_it(self, target_mailbox):
+        """A Message-ID no line can hold (RFC 5322 §2.1.1) is not kept, so
+        the message is stored instead of failing on the column."""
+        recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
+        raw = (
+            b"From: Test Sender <sender@test.com>\r\n"
+            b"To: recipient@deliver.test\r\n"
+            b"Subject: Long id\r\n"
+            b"Message-ID: <" + b"m" * 1200 + b"@example.com>\r\n"
+            b"\r\n"
+            b"Body."
+        )
+
+        assert deliver_inbound_message(
+            recipient_addr, parse_email(raw), raw, is_import=True
+        )
+
+        message = models.Message.objects.get()
+        assert message.subject == "Long id"
+        assert message.mime_id is None
 
     def test_invalid_recipient_email_skipped(
         self, target_mailbox, sample_parsed_email, raw_email_data

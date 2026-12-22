@@ -490,6 +490,14 @@ class TestPreviewParserQuirks:
         # must still mark a word boundary.
         assert preview_text("a<blockquote/>b") == "a b"
 
+    def test_charref_decoding_to_nothing_keeps_pending_space(self):
+        """``&#1;`` decodes to "" (a disallowed code point), so the parser
+        hands the extractor an empty chunk. It must not consume the pending
+        word-boundary space: here that space would otherwise be emitted twice,
+        giving four leading spaces before ``#`` and no longer an ATX header.
+        """
+        assert preview_text("a\n  <b>&#1;</b># h") == "a h"
+
 
 class TestPreviewComplexity:
     """Wall-clock guards against quadratic matching returning.

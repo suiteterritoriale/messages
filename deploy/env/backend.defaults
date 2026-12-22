@@ -142,7 +142,7 @@ FEATURE_AI_AUTOLABELS=False
 FEATURE_MAILBOX_ADMIN_CHANNELS=api_key,widget,webhook
 
 # Thread list preview line. On in dev so the feature is exercised locally;
-# ships off by default because it needs backfill_thread_snippets to have run.
+# ships off by default because it needs `reparse_messages --apply --limit 0` to have run.
 FEATURE_THREAD_SNIPPET=True
 
 # Third-party services

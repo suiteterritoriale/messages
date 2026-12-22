@@ -1214,6 +1214,79 @@ Content-ID: <cid123@example.com>
         assert response["Content-Disposition"] == 'attachment; filename="unnamed.gif"'
         assert response.content == image_content
 
+    def test_withheld_parts_are_flagged(self, api_client, user_mailbox):
+        """A part withheld by the parser is flagged, so the UI shows a notice
+        instead of a blank body or an empty file."""
+        client, _ = api_client
+        raw = (
+            b"From: sender@example.com\r\nTo: user@example.com\r\n"
+            b"Subject: Withheld\r\nMIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\nContent-Type: text/html\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\n"
+            b"<a href=https://evil.test>pay</a>\r\n"
+            b"--b\r\nContent-Type: application/pdf; name=a.pdf\r\n"
+            b"Content-Transfer-Encoding: base64;\r\n\r\nJVBERi0=\r\n"
+            b"--b\r\nContent-Type: application/pdf; name=b.pdf\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n"
+            b"--b--\r\n"
+        )
+        message = self._store_received_message(user_mailbox, raw)
+
+        response = client.get(
+            reverse("messages-detail", kwargs={"id": str(message.id)})
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert [
+            (p["content"], p.get("isEncodingProblem"))
+            for p in response.data["htmlBody"]
+        ] == [("", True)]
+        assert [
+            (a["name"], a["size"], a["isEncodingProblem"])
+            for a in response.data["attachments"]
+        ] == [("a.pdf", 0, True), ("b.pdf", 5, False)]
+        assert response.data["stmsg_headers"]["encoding-problem"] == "true"
+
+    def test_forwarding_skips_a_withheld_attachment(self, api_client, user_mailbox):
+        """A withheld attachment has no content to store: the draft is saved
+        with the readable ones only."""
+        client, _ = api_client
+        raw = (
+            b"From: sender@example.com\r\nTo: user@example.com\r\n"
+            b"Subject: Withheld\r\nMIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n"
+            b"--b\r\nContent-Type: application/pdf; name=a.pdf\r\n"
+            b"Content-Transfer-Encoding: base64;\r\n\r\nJVBERi0=\r\n"
+            b"--b\r\nContent-Type: application/pdf; name=b.pdf\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n"
+            b"--b--\r\n"
+        )
+        message = self._store_received_message(user_mailbox, raw)
+        exposed = client.get(
+            reverse("messages-detail", kwargs={"id": str(message.id)})
+        ).data["attachments"]
+
+        response = client.post(
+            reverse("draft-message"),
+            {
+                "senderId": str(user_mailbox.id),
+                "parentId": str(message.id),
+                "subject": "Fwd: Withheld",
+                "draftBody": json.dumps({"text": "Forwarding this message"}),
+                "to": ["recipient@example.com"],
+                "attachments": [
+                    {"blobId": a["blobId"], "name": a["name"]} for a in exposed
+                ],
+            },
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_201_CREATED
+        draft = models.Message.objects.get(id=response.data["id"])
+        assert [a.name for a in draft.attachments.all()] == ["b.pdf"]
+
     def test_draft_create_with_forwarded_attachment_actually_named_unnamed(
         self, api_client, user_mailbox, make_received_message_with_attachment
     ):

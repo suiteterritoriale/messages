@@ -813,6 +813,86 @@ Old content
                 </div>"
       `);
     });
+
+    it("should keep the body when removing every quote", () => {
+      const html = '<div class="gmail_quote"><blockquote class="gmail_quote">Quoted</blockquote></div>';
+      const result = new UnquoteMessage(html, "", { mode: "remove" }).getHtml();
+      expect(result).toEqual({ content: "", hadQuotes: true, detectionMethod: "handlers" });
+    });
+
+    it("should wrap the quotes of a document in place", () => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML =
+        '<div>New message</div><div class="gmail_quote"><blockquote class="gmail_quote">Quoted</blockquote></div>';
+      const message = doc.body.firstChild;
+      const quote = doc.querySelector("div.gmail_quote");
+
+      expect(new UnquoteMessage("", "", { mode: "wrap" }).unquoteDocument(doc)).toBe(true);
+
+      // The same nodes, moved: not parsed again.
+      expect(doc.body.firstChild).toBe(message);
+      expect(quote!.parentElement!.matches("details.email-quoted-content")).toBe(true);
+      const plain = document.implementation.createHTMLDocument("");
+      plain.body.innerHTML = "<p>No quote</p>";
+      expect(new UnquoteMessage("", "", { mode: "wrap" }).unquoteDocument(plain)).toBe(false);
+    });
+
+    it("should keep the order of the message when wrapping quotes apart", () => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML =
+        '<div class="protonmail_quote">One</div>Between<p>Text</p> <div class="yahoo_quoted">Two</div>' +
+        '\n<div class="fernand_quote">Three</div>';
+
+      new UnquoteMessage("", "", { mode: "wrap" }).unquoteDocument(doc);
+
+      // The last two follow each other: one group, the white space between
+      // them after it.
+      expect(doc.body.textContent!.replace(/…/g, "")).toBe("OneBetweenText TwoThree\n");
+      expect(Array.from(doc.querySelectorAll("details"), (d) => d.textContent!.replace(/…/g, "")))
+        .toEqual(["One", "TwoThree"]);
+    });
+
+    it("should order many quotes without comparing each to its siblings", () => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML = '<div class="protonmail_quote">One</div>text'.repeat(200);
+      const compare = vi.spyOn(Node.prototype, "compareDocumentPosition");
+
+      new UnquoteMessage("", "", { mode: "wrap" }).unquoteDocument(doc);
+
+      expect(doc.querySelectorAll("details")).toHaveLength(200);
+      expect(compare).not.toHaveBeenCalled();
+      compare.mockRestore();
+    });
+
+    const OUTLOOK_WEB = '<div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm"><p class="MsoNormal"><b>From:</b> a <b>Sent:</b> b</p></div>';
+    it.each([
+      ["Ymail", '<div class="ymail_android_signature">s</div>'],
+      ["Zoho", '<div title="beforequote:::">s</div>'],
+      ["Outlook Web", OUTLOOK_WEB],
+      ["Outlook Desktop", '<hr><div id="divRplyFwdMsg">s</div>'],
+    ])("should visit each element after a quote header once: %s", (_, header) => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML = `<p>New</p>${`${header}<p>Old</p>`.repeat(200)}`;
+      const next = vi.spyOn(Element.prototype, "nextElementSibling", "get");
+
+      new UnquoteMessage("", "").unquoteDocument(doc);
+
+      expect(doc.body.innerHTML).toBe("<p>New</p>");
+      // Those of the DOM implementation included. From each header: over 40,000.
+      expect(next.mock.calls.length).toBeLessThan(8000);
+      next.mockRestore();
+    });
+
+    it("should look for the separator of an Outlook header up to the one before", () => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML = '<div id="divRplyFwdMsg">s</div><p>Text</p>'.repeat(200);
+      const previous = vi.spyOn(Element.prototype, "previousElementSibling", "get");
+
+      expect(new UnquoteMessage("", "").unquoteDocument(doc)).toBe(false);
+
+      expect(previous.mock.calls.length).toBeLessThan(1000);
+      previous.mockRestore();
+    });
   });
 
   describe("Options - depth", () => {

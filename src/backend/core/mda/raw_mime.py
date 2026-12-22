@@ -1,69 +1,49 @@
-"""Raw-byte manipulation of RFC 5322 message head sections.
+"""Removal of a sender's ``Return-Path`` from received bytes, byte for byte,
+so that a DKIM signature over what is kept still verifies."""
 
-Used by the inbound MTA path to strip Messages-internal ``X-StMsg-*``
-hint headers from received bytes before re-processing, without going
-through the stdlib ``email`` parser/serialiser round-trip (which would
-re-fold every retained header and break the DKIM body hash on signed
-input).
-"""
+import re
 
-import typing
+# A field name, then the colon (RFC 5322 §4.5 allows white space before it).
+_FIELD = re.compile(rb"([\x21-\x39\x3b-\x7e]+)[ \t]*:")
 
 
-def remove_mime_headers(
-    raw_email: bytes,
-    *,
-    prefixes: typing.Iterable[str] = (),
-    names: typing.Iterable[str] = (),
-) -> bytes:
-    """Remove headers from the head section of a raw MIME message.
+def remove_return_path(raw_email: bytes) -> bytes:
+    """Remove the ``Return-Path`` fields of ``raw_email``, their folded lines
+    included: only the delivering MTA writes one (RFC 5321 §4.4), and Postfix
+    and Exim remove a sender's.
 
-    A header is dropped when its name (case-insensitive, ASCII) either
-    equals one of *names* or starts with one of *prefixes*. RFC 5322
-    §2.2.3 folded continuation lines (lines beginning with SP or HTAB)
-    are dropped along with the header they continue.
+    The header section is read as ``jmap_email`` reads it under the fields
+    we add on top: a lone CR is a space, an empty line ends it, and any
+    other line that is no field (an mbox ``From `` line included) is skipped
+    with the folded lines under it. Nothing is removed when a bare LF ends a
+    line of it: a field read otherwise stays, and two Return-Path fields are
+    refused (``header_refusal``). No line of the body is ever removed.
 
-    Operates on the head as raw bytes split at the first blank line;
-    the body and the bytes of every retained header are left byte-
-    identical. DKIM body hashing is unaffected, and signed headers we
-    keep are not refolded or re-encoded.
-
-    Returns the input unchanged when nothing matched.
+    Returns the input unchanged when nothing is removed.
     """
-    name_set = {n.lower().encode("ascii") for n in names}
-    prefix_tuple = tuple(p.lower().encode("ascii") for p in prefixes)
-    if not name_set and not prefix_tuple:
-        return raw_email
-
-    split = raw_email.find(b"\r\n\r\n")
-    if split < 0:
-        split = raw_email.find(b"\n\n")
-    if split < 0:
-        head, body = raw_email, b""
-    else:
-        head, body = raw_email[:split], raw_email[split:]
-
-    out: list[bytes] = []
+    parts: list[bytes] = []
+    # Start of the bytes kept since the last removed line.
+    start = pos = 0
     dropping = False
-    for line in head.splitlines(keepends=True):
-        if line[:1] in (b" ", b"\t"):
-            if not dropping:
-                out.append(line)
-            continue
-        name, sep, _ = line.partition(b":")
-        if not sep:
-            # Malformed line — preserve and stop any in-progress drop.
-            dropping = False
-            out.append(line)
-            continue
-        name_lc = name.lower()
-        if name_lc in name_set or (prefix_tuple and name_lc.startswith(prefix_tuple)):
-            dropping = True
-            continue
-        dropping = False
-        out.append(line)
-
-    cleaned = b"".join(out)
-    if cleaned == head:
+    while pos < len(raw_email):
+        eol = raw_email.find(b"\r\n", pos)
+        end = len(raw_email) if eol < 0 else eol + 2
+        content = raw_email[pos:end].removesuffix(b"\r\n").replace(b"\r", b" ")
+        if b"\n" in content:
+            return raw_email
+        if not content:
+            break
+        if content[:1] in (b" ", b"\t"):
+            drop = dropping
+        elif (field := _FIELD.match(content)) is not None:
+            drop = dropping = field[1].lower() == b"return-path"
+        else:
+            drop = dropping = False
+        if drop:
+            parts.append(raw_email[start:pos])
+            start = end
+        pos = end
+    if not parts:
         return raw_email
-    return cleaned + body
+    parts.append(raw_email[start:])
+    return b"".join(parts)

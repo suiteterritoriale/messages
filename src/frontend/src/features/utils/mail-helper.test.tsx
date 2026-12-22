@@ -6,6 +6,18 @@ import { getApiOrigin } from '@/features/api/utils';
 
 vi.mock('./errors', () => ({ handle: vi.fn() }));
 
+const DRIVE_URL = 'https://example.com/explorer/items/files';
+
+// The body once its drive attachment list is removed, and the attachments.
+const extractFromHtml = (html?: string, driveUrl = DRIVE_URL): [string, ReturnType<typeof MailHelper.getDriveAttachmentsFromHtmlBody>] => {
+  const doc = new DOMParser().parseFromString(html ?? '', 'text/html');
+  MailHelper.removeDriveAttachmentList(doc.body, driveUrl);
+  return [doc.body.innerHTML.trim(), MailHelper.getDriveAttachmentsFromHtmlBody(html, driveUrl)];
+};
+
+const extractFromText = (text?: string, driveUrl = DRIVE_URL) =>
+  MailHelper.extractDriveAttachmentsFromTextBody(text, driveUrl);
+
 const withLanguage = (lng: string, fn: () => void) => {
   const previous = i18n.language;
   i18n.language = lng;
@@ -553,10 +565,30 @@ describe('MailHelper', () => {
       expect(result).toEqual(['', []]);
     });
 
-    it('should handle draft with invalid JSON attachments', () => {
-      const draft = 'Hello, how are you today?---------- Drive attachments ----------invalid json';
-      const result = MailHelper.extractDriveAttachmentsFromDraft(draft);
-      expect(result).toEqual(['Hello, how are you today?', []]);
+    // The separator in the text of a draft, or of a message it quotes.
+    it.each([
+      'a---------- Drive attachments ----------b',
+      'a---------- Drive attachments ----------[1]',
+      'a---------- Fichiers joints ----------',
+    ])('should keep the text of a draft holding %j', (text) => {
+      const body = JSON.stringify([{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }]);
+      const attachments = [{ id: '1', name: 'x---------- Drive attachments ----------[].pdf', url: 'https://example.com/f', type: 'application/pdf', size: 1, created_at: '' }];
+
+      expect(MailHelper.extractDriveAttachmentsFromDraft(body)).toEqual([body, []]);
+      expect(MailHelper.extractDriveAttachmentsFromDraft(MailHelper.attachDriveAttachmentsToDraft(body, attachments)))
+        .toEqual([body, attachments]);
+    });
+
+    it.each(['2026', '{}', '"a"', 'null'])('should keep %j after a separator, which is no list', (json) => {
+      const draft = `a---------- Drive attachments ----------${json}`;
+      expect(MailHelper.extractDriveAttachmentsFromDraft(draft)).toEqual([draft, []]);
+    });
+
+    it('should read a long run of separators in linear time', () => {
+      const draft = JSON.stringify('---------- Drive attachments ----------[[1,'.repeat(20_000));
+      const start = performance.now();
+      expect(MailHelper.extractDriveAttachmentsFromDraft(draft)).toEqual([draft, []]);
+      expect(performance.now() - start).toBeLessThan(1000);
     });
 
     it('should handle draft with legacy separator', () => {
@@ -586,7 +618,7 @@ describe('MailHelper', () => {
           { id: '2', name: 'test.docx', url: 'https://example.com/test.docx', type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size: 200, created_at: '2021-01-02' }
         ]
       );
-      const result = MailHelper.extractDriveAttachmentsFromTextBody(text);
+      const result = extractFromText(text);
       expect(result).toEqual(
         ['Hello, how are you today?',
           [
@@ -596,19 +628,70 @@ describe('MailHelper', () => {
         ]);
     });
 
+    it('should keep what follows the list', () => {
+      const text = MailHelper.attachDriveAttachmentsToTextBody('Hello', [
+        { id: '1', name: 'a.pdf', url: 'https://example.com/a', type: 'application/pdf', size: 1, created_at: '' },
+      ]) + '-- \nSignature\n\n> ---------- Drive attachments ----------\n> - [b.pdf](https://example.com/b)\n';
+
+      const result = extractFromText(text);
+
+      expect(result).toEqual([
+        'Hello\n\n-- \nSignature\n\n> ---------- Drive attachments ----------\n> - [b.pdf](https://example.com/b)',
+        [{ name: 'a.pdf', url: 'https://example.com/a' }],
+      ]);
+    });
+
+    it.each([
+      'Hello\n---------- Drive attachments ----------\nThe rest\n- [a](https://example.com/b)',
+      'Hello\n---------- Drive attachments ----------',
+      '---------- Drive attachments ----------\n- [a](https://example.com/b)',
+      'Hello\nx---------- Drive attachments ----------\n- [a](https://example.com/b)',
+      // Not on the Drive.
+      'Hello\n---------- Drive attachments ----------\n- [a](https://evil.example/b)',
+      'Hello\n---------- Drive attachments ----------\n- [a](https://example.com/a)\n- [b](https://evil.example/b)',
+    ])('should leave %j as it is', (text) => {
+      expect(extractFromText(text)).toEqual([text, []]);
+    });
+
+    it('should find a list after separators without one', () => {
+      const separator = '---------- Drive attachments ----------';
+      expect(extractFromText(
+        `Hello\n${separator}\n${separator}\n- [no](list)\ntext\n${separator}\n- [a](https://example.com/b)\n- [c](d)](https://example.com/e)`
+      )).toEqual([
+        `Hello\n${separator}\n${separator}\n- [no](list)\ntext`,
+        [{ name: 'a', url: 'https://example.com/b' }, { name: 'c](d)', url: 'https://example.com/e' }],
+      ]);
+    });
+
+    it.each([
+      ['separators', '\n---------- Drive attachments ----------'.repeat(8_000) + '\nx'],
+      ['a line of brackets', '\n---------- Drive attachments ----------\n- [' + ']('.repeat(60_000)],
+      ['a line of brackets with a CR', '\n---------- Drive attachments ----------\n- [' + ']('.repeat(60_000) + '\r)'],
+    ])('should read a long run of %s in linear time', (_, text) => {
+      const start = performance.now();
+      expect(extractFromText(text)).toEqual([text, []]);
+      expect(performance.now() - start).toBeLessThan(1000);
+    });
+
+    it('should read CRLF lines', () => {
+      expect(extractFromText(
+        'Hello\r\n---------- Drive attachments ----------\r\n- [a](https://example.com/b)\r\n\r\nBye\r\n'
+      )).toEqual(['Hello\r\n\r\nBye', [{ name: 'a', url: 'https://example.com/b' }]]);
+    });
+
     it('should handle text body without attachments', () => {
       const text = 'Hello, how are you today?';
-      const result = MailHelper.extractDriveAttachmentsFromTextBody(text);
+      const result = extractFromText(text);
       expect(result).toEqual(['Hello, how are you today?', []]);
     });
 
     it('should handle empty text body', () => {
-      const result = MailHelper.extractDriveAttachmentsFromTextBody('');
+      const result = extractFromText('');
       expect(result).toEqual(['', []]);
     });
 
     it('should handle undefined text body', () => {
-      const result = MailHelper.extractDriveAttachmentsFromTextBody(undefined);
+      const result = extractFromText(undefined);
       expect(result).toEqual(['', []]);
     });
 
@@ -622,7 +705,7 @@ describe('MailHelper', () => {
 - [test.docx](https://example.com/test.docx)
 
 `;
-        const result = MailHelper.extractDriveAttachmentsFromTextBody(text);
+        const result = extractFromText(text);
         expect(result).toEqual([
           'Hello, how are you today?',
           [
@@ -643,14 +726,9 @@ describe('MailHelper', () => {
 - [test.docx](https://example.com/test.docx)
 
 `;
-      const result = MailHelper.extractDriveAttachmentsFromTextBody(text);
-      expect(result).toEqual([
-        'Hello, how are you today?',
-        [
-          { name: 'test.pdf', url: 'https://example.com/test.pdf' },
-          { name: 'test.docx', url: 'https://example.com/test.docx' }
-        ]
-      ]);
+      // Not a drive attachment list: all of it is shown.
+      const result = extractFromText(text);
+      expect(result).toEqual([text, []]);
     });
 
     it('should handle empty attachment section', () => {
@@ -659,8 +737,8 @@ describe('MailHelper', () => {
 
 
 `;
-      const result = MailHelper.extractDriveAttachmentsFromTextBody(text);
-      expect(result).toEqual(['Hello, how are you today?', []]);
+      const result = extractFromText(text);
+      expect(result).toEqual([text, []]);
     });
 
     it('should handle single attachment', () => {
@@ -669,7 +747,7 @@ describe('MailHelper', () => {
 - [single.pdf](https://example.com/single.pdf)
 
 `;
-      const result = MailHelper.extractDriveAttachmentsFromTextBody(text);
+      const result = extractFromText(text);
       expect(result).toEqual([
         'Hello, how are you today?',
         [
@@ -685,7 +763,7 @@ describe('MailHelper', () => {
 - [document-with-dash.docx](https://example.com/document-with-dash.docx)
 
 `;
-      const result = MailHelper.extractDriveAttachmentsFromTextBody(text);
+      const result = extractFromText(text);
       expect(result).toEqual([
         'Hello, how are you today?',
         [
@@ -696,7 +774,75 @@ describe('MailHelper', () => {
     });
   });
 
-  describe('MailHelper.extractDriveAttachmentsFromHtmlBody', () => {
+  describe('MailHelper drive attachments of an html body', () => {
+    const LIST = '<ul><li><a class="drive-attachment" href="https://example.com/f" data-id="1" data-name="f.pdf">f.pdf</a></li></ul>';
+
+    it.each([
+      // Neither text nor an attribute is joined across what is removed.
+      ['<p>https://ev\n---------- Drive attachments ----------\n' + LIST + 'il.com/login</p>'],
+      ['<p>https://ev---------- Drive attachments ----------' + LIST + 'il.com/login</p>'],
+      ['<a href="https://bank.example\n---------- Drive attachments ----------\n' + LIST + '.evil.com/">x</a>'],
+      // A list holding anything else than drive links is shown.
+      ['<p>a</p>\n---------- Drive attachments ----------\n<ul><li><a class="drive-attachment" href="https://example.com/f" data-id="1" data-name="f.pdf">f.pdf</a> hidden</li></ul>'],
+      ['<p>a</p>\n---------- Drive attachments ----------\n<ul><li><a class="drive-attachment" href="https://example.com/f" data-id="1" data-name="f.pdf"><b>hidden</b></a></li></ul>'],
+      ['<p>a</p>\n---------- Drive attachments ----------\n<ul><li><a class="drive-attachment" href="https://example.com/f" data-id="1" data-name="f.pdf">f.pdf</a></li><p>hidden</p></ul>'],
+      ['<p>a</p>\n---------- Drive attachments ----------\n<ul>hidden<li><a class="drive-attachment" href="https://example.com/f" data-id="1" data-name="f.pdf">f.pdf</a></li></ul>'],
+      // Not on the Drive, or with a card that would lack something.
+      ...['https://evil.example/f', 'https://example.com@evil.example/f', 'https://example.com.evil.example/f', '//example.com/f', '/f', 'data:text/html,x', 'javascript:x'].map(
+        url => ['<p>a</p>\n---------- Drive attachments ----------\n' + LIST.replace('https://example.com/f', url)]),
+      ['<p>a</p>\n---------- Drive attachments ----------\n' + LIST.replace('</ul>', LIST.slice(4).replace('example.com', 'evil.example'))],
+      ['<p>a</p>\n---------- Drive attachments ----------\n' + LIST.replace(' data-id="1"', '')],
+      ['<p>a</p>\n---------- Drive attachments ----------\n' + LIST.replace(' data-name="f.pdf"', '')],
+      ['<p>a</p>\n---------- Drive attachments ----------\n' + LIST.replace(' href="https://example.com/f"', '')],
+      // Not after the separator.
+      ['<p>a</p>\n---------- Drive attachments ----------\n<p>b</p>' + LIST],
+    ])('should leave %s as it is', (html) => {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const before = doc.body.innerHTML;
+      MailHelper.removeDriveAttachmentList(doc.body, DRIVE_URL);
+      expect(doc.body.innerHTML).toBe(before);
+      expect(MailHelper.getDriveAttachmentsFromHtmlBody(html, DRIVE_URL)).toEqual([]);
+    });
+
+    it.each([
+      '<div>https://ev---------- Drive attachments ----------' + LIST + 'il.com/login</div>',
+      '<div>https://ev\n---------- Drive attachments ----------\n' + LIST + 'il.com/login</div>',
+      '<div>https://ev \t---------- Drive attachments ---------- ' + LIST + 'il.com/login</div>',
+    ])('should never join the text around the list of %s', (html) => {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      MailHelper.removeDriveAttachmentList(doc.body, DRIVE_URL);
+      expect(doc.body.textContent).not.toContain('evil.com');
+    });
+
+    it('should read a long run of spaces before the separator in linear time', () => {
+      const html = '<div>' + ' '.repeat(80_000) + 'x---------- Drive attachments ----------' + LIST + '</div>';
+      const start = performance.now();
+      expect(MailHelper.getDriveAttachmentsFromHtmlBody(html, DRIVE_URL)).toEqual([]);
+      expect(performance.now() - start).toBeLessThan(1000);
+    });
+
+    it('should read a separator indented on its line', () => {
+      const [body, attachments] = extractFromHtml('Hello\n \t---------- Drive attachments ----------\n' + LIST);
+      expect(body).toBe('Hello');
+      expect(attachments).toHaveLength(1);
+    });
+
+    it('should remove only the first list, before a signature and a quote', () => {
+      const html = MailHelper.attachDriveAttachmentsToHtmlBody('<p>Hi</p>', [
+        { id: '1', name: 'f.pdf', url: 'https://example.com/f', type: 'application/pdf', size: 1, created_at: '' },
+      ]) + '<p>Signature</p><blockquote>\n---------- Drive attachments ----------\n' + LIST + '</blockquote>';
+
+      const [body, attachments] = extractFromHtml(html);
+
+      expect(body).toBe('<p>Hi</p>\n\n\n<p>Signature</p><blockquote>\n---------- Drive attachments ----------\n' + LIST + '</blockquote>');
+      expect(attachments.map(a => a.url)).toEqual(['https://example.com/f']);
+    });
+
+    it('should keep the text before the separator in its text node', () => {
+      const [body] = extractFromHtml('Hello\n---------- Drive attachments ----------\n' + LIST + '\nBye');
+      expect(body).toBe('Hello\n\nBye');
+    });
+
     it('should extract drive attachments from html body', () => {
       const html = MailHelper.attachDriveAttachmentsToHtmlBody(
         '<h1>Hello, how are you today?</h1>',
@@ -705,7 +851,7 @@ describe('MailHelper', () => {
           { id: '2', name: 'test.docx', url: 'https://example.com/test.docx', type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size: 200, created_at: '2021-01-02' }
         ]
       );
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+      const result = extractFromHtml(html);
       expect(result).toEqual(
         ['<h1>Hello, how are you today?</h1>',
           [
@@ -717,17 +863,17 @@ describe('MailHelper', () => {
 
     it('should handle html body without attachments', () => {
       const html = '<h1>Hello, how are you today?</h1>';
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+      const result = extractFromHtml(html);
       expect(result).toEqual(['<h1>Hello, how are you today?</h1>', []]);
     });
 
     it('should handle empty html body', () => {
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody('');
+      const result = extractFromHtml('');
       expect(result).toEqual(['', []]);
     });
 
     it('should handle undefined html body', () => {
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody(undefined);
+      const result = extractFromHtml(undefined);
       expect(result).toEqual(['', []]);
     });
 
@@ -744,7 +890,7 @@ describe('MailHelper', () => {
 </ul>
 
 `;
-        const result = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+        const result = extractFromHtml(html);
         expect(result).toEqual([
           '<h1>Hello, how are you today?</h1>',
           [
@@ -766,7 +912,7 @@ describe('MailHelper', () => {
 </ul>
 
 `;
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+      const result = extractFromHtml(html);
       expect(result).toEqual([
         '<h1>Hello, how are you today?</h1>',
         [
@@ -785,7 +931,7 @@ describe('MailHelper', () => {
 </ul>
 
 `;
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+      const result = extractFromHtml(html);
       expect(result).toEqual([
         '<h1>Hello, how are you today?</h1>',
         [
@@ -810,14 +956,10 @@ describe('MailHelper', () => {
 </ul>
 
 `;
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
-      expect(result).toEqual([
-        '<h1>Hello, how are you today?</h1>',
-        [
-          { id: '1', name: 'test.pdf', url: 'https://example.com/test.pdf', type: 'application/pdf', size: 100, created_at: '2021-01-01' },
-          { id: '2', name: 'valid.docx', url: 'https://example.com/valid.docx', type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size: 200, created_at: '2021-01-02' }
-        ]
-      ]);
+      const [body, attachments] = extractFromHtml(html);
+      // Another link: no drive attachment list, all of it is shown.
+      expect(body).toBe(new DOMParser().parseFromString(html, 'text/html').body.innerHTML.trim());
+      expect(attachments).toEqual([]);
     });
 
     it('should handle empty attachment section', () => {
@@ -829,7 +971,7 @@ describe('MailHelper', () => {
 
 
 `;
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+      const result = extractFromHtml(html);
       expect(result).toEqual(['<h1>Hello, how are you today?</h1>', []]);
     });
 
@@ -843,7 +985,7 @@ describe('MailHelper', () => {
 </ul>
 
 `;
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+      const result = extractFromHtml(html);
       expect(result).toEqual([
         '<h1>Hello, how are you today?</h1>',
         [
@@ -858,7 +1000,7 @@ describe('MailHelper', () => {
         { id: '1', name: 'report&summary.pdf', url: 'https://example.com/file?a=1&b=2', type: 'application/pdf', size: 100, created_at: '2021-01-01' }
       ];
       const html = MailHelper.attachDriveAttachmentsToHtmlBody(htmlBody, attachments);
-      const [body, extracted] = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+      const [body, extracted] = extractFromHtml(html);
       expect(body).toBe('<h1>Hello</h1>');
       expect(extracted).toHaveLength(1);
       expect(extracted[0].name).toBe('report&summary.pdf');
@@ -871,36 +1013,22 @@ describe('MailHelper', () => {
         { id: '1', name: 'file<2>.pdf', url: 'https://example.com/file?q="test"&x=1', type: 'text/plain', size: 50, created_at: '2021-06-15' }
       ];
       const html = MailHelper.attachDriveAttachmentsToHtmlBody(htmlBody, attachments);
-      const [body, extracted] = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+      const [body, extracted] = extractFromHtml(html);
       expect(body).toBe('<h1>Hello</h1>');
       expect(extracted).toHaveLength(1);
       expect(extracted[0].name).toBe('file<2>.pdf');
       expect(extracted[0].type).toBe('text/plain');
     });
 
-    it('should handle anchor elements with missing required attributes', () => {
-      const html = `<h1>Hello, how are you today?</h1>
----------- Drive attachments ----------
-<ul>
-<li>
-<a class="drive-attachment" href="https://example.com/test.pdf">test.pdf</a>
-</li>
-<li>
-<a class="drive-attachment" data-id="1" data-name="test2.pdf">test2.pdf</a>
-</li>
-<li>
-<a class="drive-attachment" href="https://example.com/valid.pdf" data-id="1" data-name="valid.pdf" data-type="application/pdf" data-size="100" data-created_at="2021-01-01">valid.pdf</a>
-</li>
-</ul>
-
-`;
-      const result = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
-      expect(result).toEqual([
-        '<h1>Hello, how are you today?</h1>',
-        [
-          { id: '1', name: 'valid.pdf', url: 'https://example.com/valid.pdf', type: 'application/pdf', size: 100, created_at: '2021-01-01' }
-        ]
-      ]);
+    it.each([
+      ['the Drive over HTTP', 'http://example.com/f', DRIVE_URL, 1],
+      ['the port of the Drive', 'https://example.com:8443/f', 'https://example.com:8443/files', 1],
+      ['another port', 'https://example.com:8443/f', DRIVE_URL, 0],
+      ['no Drive', 'https://example.com/f', '', 0],
+    ])('should compare the host of a link: %s', (_, url, driveUrl, count) => {
+      const [, attachments] = extractFromHtml(
+        '<p>a</p>\n---------- Drive attachments ----------\n' + LIST.replace('https://example.com/f', url), driveUrl);
+      expect(attachments).toHaveLength(count);
     });
   });
 
@@ -1084,7 +1212,7 @@ describe('MailHelper', () => {
       expect(text).toContain('---------- Fichiers joints ----------');
 
       withLanguage('en-US', () => {
-        const result = MailHelper.extractDriveAttachmentsFromTextBody(text);
+        const result = extractFromText(text);
         expect(result).toEqual([
           'Bonjour',
           [{ name: 'test.pdf', url: 'https://example.com/test.pdf' }]
@@ -1100,7 +1228,7 @@ describe('MailHelper', () => {
       expect(html).toContain('---------- Drive-bijlagen ----------');
 
       withLanguage('fr-FR', () => {
-        const [body, extracted] = MailHelper.extractDriveAttachmentsFromHtmlBody(html);
+        const [body, extracted] = extractFromHtml(html);
         expect(body).toBe('<h1>Hallo</h1>');
         expect(extracted).toHaveLength(1);
         expect(extracted[0].name).toBe('test.pdf');
@@ -1178,6 +1306,27 @@ describe('MailHelper', () => {
 
     it('should leave a value with no domain untouched', () => {
       expect(MailHelper.normalizeEmailDomain('not-an-email')).toBe('not-an-email');
+    });
+  });
+
+  describe('displayName', () => {
+    it('should keep a plain name, trimmed', () => {
+      expect(MailHelper.displayName('  Alice Martin ')).toBe('Alice Martin');
+    });
+
+    it.each([null, undefined, '', '   '])('should give null for an empty name (%j)', (name) => {
+      expect(MailHelper.displayName(name)).toBeNull();
+    });
+
+    it.each([
+      'support@bank.test',
+      'Support (support@bank.test)',
+      'Bob @ work',
+      '@',
+      'support＠bank.test',
+      'support﹫bank.test',
+    ])('should never show a name holding an at sign (%s)', (name) => {
+      expect(MailHelper.displayName(name)).toBeNull();
     });
   });
 

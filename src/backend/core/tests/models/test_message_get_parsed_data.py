@@ -168,24 +168,155 @@ class TestUnreadableContent:
             assert "unreadable" not in message.get_stmsg_headers()
 
 
+@pytest.mark.django_db
+class TestEncodingProblem:
+    """A part the parser does not show as the spam filter read it (empty, or
+    text read in the fallback charset) takes a banner, not a blank."""
+
+    @pytest.mark.parametrize(
+        ("part", "flagged"),
+        [
+            # Damaged base64: rspamd decodes it to garbage, the part is empty.
+            (
+                b"Content-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n"
+                b"\r\n<a href=https://evil.test>pay</a>\r\n",
+                True,
+            ),
+            (
+                b"Content-Type: application/pdf; name=a.pdf\r\n"
+                b"Content-Transfer-Encoding: base64;\r\n\r\nJVBERi0=\r\n",
+                True,
+            ),
+            # Not UTF-8 though it says so: read in the fallback charset.
+            (b"Content-Type: text/plain; charset=utf-8\r\n\r\ncaf\xe9\r\n", True),
+            (b"Content-Type: text/plain; charset=utf-8\r\n\r\ncaf\xc3\xa9\r\n", False),
+            # A Content-Type that does not read: the text is an attachment.
+            (b"Content-Type: text/plain;;; charset=utf-8\r\n\r\nhi\r\n", True),
+            (b"Content-Type: text/plain; Windows-1252\r\n\r\nhi\r\n", True),
+            (b"Content-Type: text/plain; charset=\r\n\r\nhi\r\n", True),
+            (b"Content-Type: application/pdf; name=a.pdf\r\n\r\n%PDF\r\n", False),
+            # A control character: so is the text.
+            (b"Content-Type: text/plain\r\n\r\nl\x19heure\r\n", True),
+            (b"Content-Type: text/html\r\n\r\n<p>l\x19heure</p>\r\n", True),
+            (b"\r\nl\x19heure\r\n", True),
+            (b"Content-Type: text/plain\r\n\r\na\tb\x0c\r\n", False),
+            # Two types: so is the text. Twice the same is one.
+            (
+                b"Content-Type: text/plain\r\nContent-Type: text/html\r\n\r\nhi\r\n",
+                True,
+            ),
+            (
+                b"Content-Type: text/plain\r\nContent-Type: text/plain\r\n\r\nhi\r\n",
+                False,
+            ),
+            # Plain text the spam filter reads as HTML: so is the text.
+            (
+                b"Content-Type: text/plain\r\n\r\n"
+                b"<html><body><p>a</p><div>b</div></body></html>\r\n",
+                True,
+            ),
+            (b"Content-Type: text/plain\r\n\r\n1 < 2, <b>hi</b>\r\n", False),
+            (
+                b"Content-Type: text/plain; name=page.txt\r\n"
+                b"Content-Disposition: attachment; filename=page.txt\r\n\r\n"
+                b"<html><body><p>a</p><div>b</div></body></html>\r\n",
+                False,
+            ),
+            # A name that does not read: so is the text, unless sent as a file.
+            (
+                b"Content-Type: text/plain\r\n"
+                b"Content-Disposition: inline; filename*=x-bogus''a.html\r\n\r\nhi\r\n",
+                True,
+            ),
+            (
+                b"Content-Type: text/plain\r\n"
+                b"Content-Disposition: attachment; filename=my notes.txt\r\n\r\nhi\r\n",
+                False,
+            ),
+            # A control character in a text file, attached as any file.
+            (
+                b"Content-Type: text/plain; name=log.txt\r\n"
+                b"Content-Disposition: attachment; filename=log.txt\r\n"
+                b"\r\nl\x19heure\r\n",
+                False,
+            ),
+            # A delimiter in another case: no part is shown.
+            (b"\r\nshown\r\n--B\r\n\r\nscanned apart\r\n", True),
+            # A multipart shown without its parts (``_ext.withheld``).
+            (
+                b'Content-Type: multipart/mixed; boundary="x"; boundary="y"\r\n'
+                b"\r\n--x\r\n\r\nhi\r\n--x--\r\n",
+                True,
+            ),
+            (
+                b'Content-Type: multipart/mixed; boundary="x"\r\n\r\nno delimiter\r\n',
+                True,
+            ),
+            # Parts past the limit are left out.
+            (
+                b'Content-Type: multipart/mixed; boundary="x"\r\n\r\n'
+                + b"--x\r\n\r\np\r\n" * 1001
+                + b"--x--\r\n",
+                True,
+            ),
+            (
+                b'Content-Type: multipart/mixed; boundary="x"\r\n\r\n'
+                b"--x\r\n\r\nhi\r\n--x--\r\n",
+                False,
+            ),
+        ],
+    )
+    def test_marker(self, part, flagged):
+        """The marker rides ``stmsg_headers``, apart from ``unreadable``."""
+        raw = (
+            b"From: a@example.com\r\nSubject: hi\r\nMIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\n" + part + b"--b--\r\n"
+        )
+        fake_blob = MagicMock()
+        fake_blob.get_content.return_value = raw
+        message = models.Message()
+        message.id = "test-id"
+        message.postmark = None
+        with patch.object(
+            models.Message, "blob", new_callable=PropertyMock, return_value=fake_blob
+        ):
+            assert message.has_encoding_problem() is flagged
+            headers = message.get_stmsg_headers()
+            assert headers.get("encoding-problem") == ("true" if flagged else None)
+            assert "unreadable" not in headers
+
+    def test_blobless_message_is_not_flagged(self):
+        """A draft skeleton has no part to flag."""
+        message = models.Message()
+        message.postmark = None
+        with patch.object(
+            models.Message, "blob", new_callable=PropertyMock, return_value=None
+        ):
+            assert not message.has_encoding_problem()
+
+
 class TestGetStmsgHeaders:
-    """``get_stmsg_headers`` unions legacy baked ``X-StMsg-*`` bytes with the
-    structured ``postmark``; the structured value wins on overlap."""
+    """``get_stmsg_headers`` projects ``postmark`` for the API."""
 
     def _headers(self, parsed_headers):
         return patch.object(
             models.Message, "get_parsed_data", return_value={"headers": parsed_headers}
         )
 
-    def test_legacy_bytes_only(self):
-        """Pre-postmark message: verdicts come from the baked X-StMsg headers."""
+    def test_stmsg_headers_in_the_bytes_are_ignored(self):
+        """A sender can write them."""
         message = models.Message()
         message.postmark = None
-        with self._headers([{"name": "X-StMsg-Sender-Auth", "value": "fail"}]):
-            assert message.get_stmsg_headers() == {"sender-auth": "fail"}
+        with self._headers(
+            [
+                {"name": "X-StMsg-Sender-Auth", "value": "fail"},
+                {"name": "X-StMsg-Widget-Referer", "value": "https://x"},
+            ]
+        ):
+            assert message.get_stmsg_headers() == {}
 
-    def test_postmark_only(self):
-        """New message: bytes carry no verdict header; postmark supplies it."""
+    def test_postmark_is_projected(self):
         message = models.Message()
         message.postmark = {"auth": "none", "processing": "fail"}
         with self._headers([]):
@@ -211,51 +342,3 @@ class TestGetStmsgHeaders:
         message.postmark = {"tls": marker}
         with self._headers([]):
             assert message.get_stmsg_headers() == {"tls": marker}
-
-    def test_widget_referer_stays_a_header(self):
-        """widget-referer is a permanent header, surfaced from bytes alongside
-        the structured postmark auth."""
-        message = models.Message()
-        message.postmark = {"auth": "none"}
-        with self._headers([{"name": "X-StMsg-Widget-Referer", "value": "https://x"}]):
-            assert message.get_stmsg_headers() == {
-                "widget-referer": "https://x",
-                "sender-auth": "none",
-            }
-
-    def test_postmark_wins_over_legacy(self):
-        """On overlap the authoritative postmark value overrides a residual
-        (or forged, though stripped at ingest) legacy header."""
-        message = models.Message()
-        message.postmark = {"auth": "fail"}
-        with self._headers([{"name": "X-StMsg-Sender-Auth", "value": "none"}]):
-            assert message.get_stmsg_headers()["sender-auth"] == "fail"
-
-    def test_legacy_and_postmark_projections_agree(self):
-        """The transition invariant: a legacy-bytes message and a de-baked
-        message with the same verdicts are INDISTINGUISHABLE through
-        ``get_stmsg_headers`` — same keys AND same values. This is what pins
-        ``processing-failed`` to "true" from both sources (the postmark reason
-        "fail" must not leak into the projected value).
-        """
-        legacy = models.Message()
-        legacy.postmark = None
-        legacy_bytes = [
-            {"name": "X-StMsg-Sender-Auth", "value": "fail"},
-            {"name": "X-StMsg-Processing-Failed", "value": "true"},
-        ]
-        with patch.object(
-            models.Message, "get_parsed_data", return_value={"headers": legacy_bytes}
-        ):
-            legacy_out = legacy.get_stmsg_headers()
-
-        new = models.Message()
-        new.postmark = {"auth": "fail", "processing": "fail"}
-        with self._headers([]):
-            new_out = new.get_stmsg_headers()
-
-        assert (
-            legacy_out
-            == new_out
-            == {"sender-auth": "fail", "processing-failed": "true"}
-        )

@@ -14,6 +14,7 @@ import requests
 from jmap_email import parse_email
 
 from core import enums, factories, models
+from core.mda import spam
 from core.mda.inbound import deliver_inbound_message
 from core.mda.inbound_pipeline import (
     Decision,
@@ -135,6 +136,52 @@ class TestRspamdSpamCheck:
         call_args = mock_post.call_args
         assert call_args[0][0] == "http://rspamd:8010/_api/checkv2"
         assert call_args[1]["data"] == raw_data
+
+    @pytest.mark.parametrize(
+        ("reported", "logged"),
+        [
+            ("windows-1252", False),
+            ("Windows-1252", False),
+            (None, True),
+            ("shift_jis", True),
+            # An ICU converter name, as the reply once gave it.
+            ("ibm-5348_P100-1997", True),
+            (5, True),
+        ],
+    )
+    @patch("core.mda.spam.requests.post")
+    def test_call_rspamd_checks_its_fallback_charset(
+        self, mock_post, caplog, reported, logged
+    ):
+        """rspamd must read text with no usable charset as the app shows it."""
+        spam._reported_fallback_charsets.clear()  # pylint: disable=protected-access
+        reply = {"action": "no action", "score": 0.0}
+        if reported is not None:
+            reply["fallback_charset"] = reported
+        mock_post.return_value = Mock(json=Mock(return_value=reply))
+
+        action, error, _ = call_rspamd(b"raw", {"rspamd_url": "http://rspamd"})
+
+        assert (action, error) == ("no action", None)
+        errors = [r for r in caplog.records if "fallback_charset" in r.getMessage()]
+        assert bool(errors) is logged
+
+    @patch("core.mda.spam.requests.post")
+    def test_a_wrong_fallback_charset_is_logged_once(self, mock_post, caplog):
+        """Each error is a Sentry event: one per value, not per message."""
+        spam._reported_fallback_charsets.clear()  # pylint: disable=protected-access
+        replies = [
+            {"action": "no action", "score": 0.0},
+            {"action": "no action", "score": 0.0},
+            {"action": "no action", "score": 0.0, "fallback_charset": "shift_jis"},
+        ]
+        mock_post.side_effect = [Mock(json=Mock(return_value=r)) for r in replies]
+
+        for _ in replies:
+            call_rspamd(b"raw", {"rspamd_url": "http://rspamd"})
+
+        errors = [r for r in caplog.records if "fallback_charset" in r.getMessage()]
+        assert [r.args[0] for r in errors] == [None, "shift_jis"]
 
     @override_settings(SPAM_CONFIG={"rspamd_url": "http://rspamd:8010/_api"})
     @patch("core.mda.spam.requests.post")
@@ -1112,7 +1159,7 @@ class TestProcessInboundMessageTask:
     ):
         """Test processing an inbound message that is not spam."""
         mailbox = factories.MailboxFactory()
-        raw_data = b"Legitimate content"
+        raw_data = b"From: a@example.com\r\n\r\nLegitimate content"
 
         inbound_message = _queue_inbound(mailbox, raw_data)
 

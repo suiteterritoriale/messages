@@ -18,6 +18,17 @@ mv src/frontend/dist build/frontend-out
 mv src/backend/* ./
 mkdir -p messages_backend && touch messages_backend/__init__.py
 
+# jmap-email is a path dependency at ../jmap-email from src/backend. The backend
+# now sits at the app root, so move the library next to it and point the
+# project and its lock at the new place.
+mv src/jmap-email ./jmap-email
+sed -i 's#"\.\./jmap-email"#"jmap-email"#' pyproject.toml uv.lock
+# Not "! grep": errexit ignores a negated command.
+if grep -q '\.\./jmap-email' pyproject.toml uv.lock; then
+    echo "jmap-email is still at ../jmap-email in pyproject.toml or uv.lock" >&2
+    exit 1
+fi
+
 # Download Caddy binary
 CADDY_VERSION="2.11.9"
 curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz" | tar -xz -C bin/ caddy

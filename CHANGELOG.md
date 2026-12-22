@@ -29,10 +29,14 @@ and this project adheres to
   is set (off by default)
 - List the recipients refused at RCPT time for lack of a mailbox in a new
   "Refused recipients" tab of the domain admin panel, kept in Redis for
-  `MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS` (30), up to
-  `MESSAGES_REFUSED_RECIPIENTS_MAX_PER_DOMAIN` (300) per domain. The MTA now
+  `MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS`, up to
+  `MESSAGES_REFUSED_RECIPIENTS_MAX_PER_DOMAIN` (300) per domain. Off by
+  default (0 days): it keeps personal data, see `docs/env.md`. The MTA now
   sends the SMTP context (sender, client address, HELO) with each recipient
   check.
+- Suggest the contacts and groups of a Contacts instance as recipients, and
+  show and add them in the app, when `CONTACTS_BASE_URL` is set (off by
+  default). See `docs/contacts.md`
 - `inbound_auth: "native"` now evaluates SPF (RFC 7208) and DMARC (RFC 7489)
   locally, so it can flag forged mail without rspamd. SPF allows 30 DNS
   lookups like rspamd, instead of the RFC's 10. A trusted ARC sealer's
@@ -59,10 +63,27 @@ and this project adheres to
 - `MESSAGES_DKIM_VERIFY_MIN_RSA_KEY_SIZE` sets the minimum RSA key length a
   DKIM signature or ARC seal needs to be trusted (default 1024, 2048
   recommended)
+- `manage.py reparse_messages` brings subjects, attachment flags, contact
+  names and thread fields up to date with the parser (dry run unless
+  `--apply`), and reports what it leaves as is
+- Tell when part of a message is not shown because it could not be read as
+  the spam filter read it: a banner, a notice in place of the part, and an
+  attachment marked not available and not forwarded. The API flags them
+  with `isEncodingProblem`. The banner also tells of a text left as an
+  attachment for a control character, HTML markup in plain text, or a
+  malformed or contradictory `Content-Type`
+- Warn about an attachment that may be cut short (base64 data after its
+  padding is left out), under its name and when forwarding it. It can still be
+  opened. The API flags it with `isTruncated`
 
 ### Changed
 
 - Bump keycloak to 26.8.4 and Alpine to 3.25 in the Keycloak image
+- The backend is built with the in-tree `src/jmap-email`, no longer the PyPI
+  package. If you build `src/backend/Dockerfile` yourself, pass
+  `--build-context jmap-email=src/jmap-email`, or the build fails. The
+  published images need nothing
+- Bump keycloak to 26.8.3 and Alpine to 3.25 in the Keycloak image
 - Keycloak 26.8.2 rejects Admin REST API tokens without the `kc-admin-api`
   client scope: add it as a default scope to the service account client. The
   dev realm adds it to `rest-api`; an existing dev database needs a reset
@@ -124,11 +145,16 @@ and this project adheres to
   6 and the other npm dependencies in the Keycloak theme
 - Bump the Maven dependencies of the bulk-role-membership Keycloak extension
 - Bump @gouvfr-lasuite/ui-components to 1.3.0
+- PST import (libpff-python 20261030): recipients of sent items, the sender
+  sent on behalf of, Exchange, IMCEA and Lotus Notes addresses, ANSI
+  codepages, RTF-only bodies and top-level messages. An interrupted import
+  restarts from its first message; do not roll back while one runs. See
+  `docs/imports-pst.md`
 - Use the container IP as Host in the backend healthcheck
 - The published `mta-in-py` image is now the distroless build
   (`runtime-distroless-prod`): no shell, and no `EXEC_CMD` / `EXEC_CMD_ONLY`
-  modes. Build the `runtime-prod` target of `Dockerfile.pymta` for an image
-  with a shell
+  modes. Build the `runtime-prod` target of `src/mta-in/Dockerfile` for an
+  image with a shell
 - pymta: `PYMTA_SMTP_BIND_HOST` takes several addresses, comma-separated.
   `::` is IPv6 only: use `0.0.0.0,::` for both families
 - pymta: the image's healthcheck is `python -m pymta.healthcheck`, which waits
@@ -151,15 +177,39 @@ and this project adheres to
 
 ### Removed
 
+- `manage.py backfill_thread_snippets`: use
+  `reparse_messages --apply --limit 0`
+- `manage.py backfill_postmark`, which should have been run after the upgrade
+  to 0.9.0. Only messages received before 0.9.0 need it: an instance that
+  started on 0.9.0 or later has nothing to do. If it was not run to
+  completion, do so before upgrading, or the messages it did not reach lose
+  their sender-auth and processing banners. Pass `--before` with the date of
+  the upgrade to 0.9.0, and a `--limit` above the default of 10000. It counted
+  a message whose blob it could not read (logged `Failed to load blob content`)
+  as done: set their `postmark` to NULL and run it again
 - The DSFR theme jar `dsfr-2.3.4.jar`. A realm that selected the `DSFR` theme
   must select `lst-dsfr` once after the upgrade
 - Automated DNS provisioning (`dns_provision` command, the admin "Provision DNS
   records" button and the Scaleway provider). `DNS_DEFAULT_PROVIDER` and
   `DNS_SCALEWAY_*` now only log a warning. Messages checks DNS, it no longer
   writes it
+- The Postfix inbound MTA image `mta-in`: run `mta-in-py`, which reads the
+  Postfix image's variables when its `PYMTA_*` ones are unset (see
+  `src/mta-in/README.md`). It no longer reads `deploy/env/mta-in.defaults`
+  and `deploy/env/mta-in.local`: move what it needs from the latter to
+  `deploy/env/mta-in-py.local`. The `make *-mta-in-py` targets are now
+  `*-mta-in`
 
 ### Fixed
 
+- A header line that is no field (as in some Outlook exports) is skipped as
+  rspamd skips it, instead of turning the rest of the message into its body
+- Decode subjects and display names whose encoded words hold spaces, as
+  some senders write them
+- Keep senders and recipients whose display name is longer than 255
+  characters, and store a message with a Message-ID longer than a line
+  instead of retrying it until abandoned
+- An attachment type holding a line break made its download fail
 - An inbound or imported message whose date has an offset beyond ±15:59, or
   is outside the years 1-9999 once in UTC, is delivered instead of being
   retried until abandoned #855
@@ -188,8 +238,6 @@ and this project adheres to
   starts with the next, and the form opens it instead of failing to save
 - `compose_email` writes a sub-minute offset in UTC instead of an empty
   `Date:`, and refuses a year before 100, which read back as a two-digit year
-- `backfill_postmark` and `backfill_thread_snippets` read a bare `--before`
-  date as midnight UTC and report an impossible date as an error
 - Startup check `core.E007` refuses duration settings over 100 years (e.g.
   `TRASHBIN_CUTOFF_DAYS=999999`), which made the task using them fail
 - Silent login and the "empty trash" progress no longer stay stuck when the
@@ -197,6 +245,16 @@ and this project adheres to
 - The PST import keeps a message whose `Date:` cannot be parsed, dated by the
   MAPI timestamps, then its topmost `Received:`, which also replace a `Date:`
   in the future
+- The PST import skips a recipient it cannot read instead of failing the
+  whole message
+- A plain text message keeps what follows its Drive attachment list (the
+  signature, the quote)
+- A draft whose text holds the separator of the Drive attachments opens
+- The frontend image answers 404 for an asset it does not have, instead of
+  `index.html` cached for a year under its URL: during a rolling deploy, it
+  could leave a browser with a blank page
+- Collapsing the quotes of a message no longer moves the text between two
+  of them after both
 - Autoreply date ranges are compared as instants, which was wrong in the hour
   repeated when DST ends, and a naive bound no longer fails validation. A
   stored invalid `timezone` falls back to UTC. The auto-replies list shows
@@ -213,6 +271,62 @@ and this project adheres to
 
 ### Security
 
+- Read every address field with the strict jmap-email parser: a display
+  name never becomes an address, and a message without exactly one From
+  address is never shown as verified (RFC 9989 §11.5)
+- The PST import takes addresses only from transport headers and MAPI
+  address properties, never from a display name, and decompresses RTF
+  bodies itself (libpff could return memory it never wrote)
+- Never show a contact name holding an "@", in the app or in push
+  notifications: the address is shown instead
+- Refuse inbound and submitted mail that rspamd or dkimpy may read otherwise
+  than the app (repeated once-only headers, a malformed header section or
+  From, ambiguous multiparts...). Imported mail is kept.
+  `MESSAGES_INBOUND_ACCEPTED_DEFECTS` accepts some of them inbound. See
+  `docs/mail-parsing.md`
+- Refuse a message with over 1 MB of `Content-*` headers: 10 MB of them took
+  over 10 s and 1.5 GB to parse. Nested forwarded messages no longer each
+  keep a copy of the message in memory
+- A message with much repeated white space no longer takes minutes to verify
+  or sign (DKIM, ARC), nor one repeating a `Content-Type` parameter or a long
+  `Reply-To` to parse
+- A crafted Drive attachment list, `srcset`, viewport height, text, quote
+  header or calendar invite in a message no longer freezes the browser tab. The
+  headers of quoted replies are found in linear time, no longer with regular
+  expressions
+- Remote images load only after consent and through the image proxy, whatever
+  names them (CSS, SVG, `background`...), in the mobile app and in print too
+- A Drive attachment card is shown only for links to the configured Drive
+- The name, photo and card of a contact are not shown for a sender that is
+  forged, unverified or signed with a weak key
+- A file whose name has no extension downloads as
+  `application/octet-stream`, and the app warns about it
+- A spam or forged message no longer names the contacts it creates, its sender
+  or its recipients
+- The message frame and its print show the nodes DOMPurify checked, never
+  their HTML parsed again. A printed message can no longer hide or cover the
+  From, To and Subject above it
+- A link with no scheme (`//host`, a path) is shown as text: rspamd checks
+  none. A URL written as text becomes a link only when rspamd extracts it with
+  the same host: not with a non-ASCII host, an `_` or a user name, nor followed
+  by a no-break space, `»` or `>`. A Drive attachment list is taken out of a
+  message as whole nodes, never joining the text or the link around it
+- `X-StMsg-*` headers in stored messages are no longer read, nor removed
+  from received mail: verdicts come from `postmark` only, and the widget's
+  Referer moves there. Stop the
+  previous version's workers, and once nothing queued before the upgrade
+  is left, run `reparse_messages --apply --limit 0`
+- Read headers written with white space before the colon (`Subject : x`):
+  the app ended the headers there
+- Show only what rspamd 4.3.4 scanned: a part, name, charset or link
+  readers may read otherwise is shown as an unnamed attachment, or not at
+  all. Subjects and display names are on one line, without bidi controls.
+  `reparse_messages --apply --limit 0` applies this to stored mail, the
+  subjects of sent mail aside. See `docs/mail-parsing.md`
+- The MPA image builds rspamd 4.3.4, patched to read invalid UTF-8 and
+  base64 as the app does. A stock rspamd still works: see
+  `docs/mail-parsing.md`. Use 4.3.4 or later: a message in ISO-2022-CN
+  can crash older ones (ICU-23165)
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML
   redirect binding signature bypass) and CVE-2026-107889 (stored XSS on the
   login page)
@@ -266,6 +380,11 @@ and this project adheres to
   From-domain signatures past the cap of 5 are `permerror`, both instead of
   `temperror`. An aligned SPF `permerror` is a DMARC fail, not undecided
   (RFC 7489 6.6.2): the void-lookup limit depends on the client IP
+- An ARC chain of more than 4 hops can be trusted: each key is looked up once,
+  still at most 8 per message, and the body is hashed once
+- A printed plain text message keeps its line breaks
+- A plain text message made of one long run of digits or Arabic letters no
+  longer freezes the browser tab
 - ARC trust is decided on the outermost `ARC-Seal` `d=`, which must equal the
   `ARC-Message-Signature` `d=`. A valid AMS from a trusted sealer under
   someone else's seal no longer lets a rewritten `ARC-Authentication-Results`

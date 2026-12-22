@@ -2,9 +2,9 @@
 RFC 5322 email composer using the Python stdlib email package.
 
 Composer is strict by design: it produces RFC 5322 / 5321 / 2047 / 2231
-compliant output from caller-controlled JMAP data. Lenient parsing of
-real-world inbound MIME lives in parser.py, which is intentionally separate.
-See README.md for the strict-compose / lenient-parse split.
+compliant output from caller-controlled JMAP data. Parsing inbound MIME
+lives in parser.py, which is intentionally separate. See "Compose and parse
+policies" in README.md.
 """
 # pylint: disable=too-many-lines
 
@@ -25,10 +25,9 @@ from functools import lru_cache
 from io import BytesIO
 from typing import Any, cast
 
-import idna
-
 from .addresses import (
     STRIPPED_HEADER_CHARS,
+    _idna_encode_domain,
     _is_terminated_quoted_string,
     is_valid_addr_spec,
 )
@@ -167,32 +166,6 @@ _RESERVED_HEADER_NAMES = frozenset(
 )
 
 
-def _idna_encode_domain(domain: str) -> str | None:
-    """Return the A-label (punycode) form of *domain*, or ``None``.
-
-    ``None`` means the domain has no ASCII form we are willing to emit:
-    a label over 63 octets, an empty label (``a..b.fr``), a code point
-    IDNA2008 disallows, or a trailing root dot — ``idna`` would keep
-    the dot of ``exemplé.fr.``, but a domain ending in ``.`` is not a
-    valid RFC 5322 dot-atom, so it is refused here instead.
-
-    The ``idna`` package (UTS 46, non-transitional) rather than the
-    stdlib codec — the library's one runtime dependency. The stdlib is
-    IDNA2003, whose nameprep *folds* what it does not refuse:
-    ``faß.de`` became ``fass.de`` — a distinct registrable domain
-    since DENIC allowed ß in 2010 (likewise the Greek final sigma) —
-    so mail was silently routed to the folded sibling. UTS 46
-    non-transitional preserves those code points, matching what
-    browsers and modern resolvers look up.
-    """
-    if domain.endswith("."):
-        return None
-    try:
-        return idna.encode(domain, uts46=True).decode("ascii")
-    except idna.IDNAError:
-        return None
-
-
 def _normalize_addr_list(addr_list: Any, *, field: str, options: ComposeOptions) -> Any:
     """Validate every mailbox in *addr_list*, IDNA-encoding where asked.
 
@@ -253,7 +226,9 @@ def _normalize_addr_list(addr_list: Any, *, field: str, options: ComposeOptions)
                 "options=ComposeOptions(idna_encode_domains=True) to have the "
                 "composer do it)"
             )
-        encoded = _idna_encode_domain(domain)
+        # ``idna`` keeps the root dot of ``exemplé.fr.``, which no RFC 5322
+        # dot-atom ends with.
+        encoded = None if domain.endswith(".") else _idna_encode_domain(domain)
         if encoded is None:
             raise InvalidAddressError(
                 f"Non-ASCII domain in {field!r}: {raw!r} has no IDNA encoding"
@@ -538,9 +513,7 @@ def _coerce_date(date) -> datetime.datetime:
             pass
         try:
             return _attach_utc_if_naive(parsedate_to_datetime(date))
-        except (ValueError, TypeError, IndexError, OverflowError):
-            # ``OverflowError``: see ``parse_date`` — below CPython 3.14.7 an
-            # out-of-range zone or year raises it instead of ``ValueError``.
+        except (ValueError, TypeError, IndexError):
             pass
         raise InvalidDateError(
             f"'sentAt' string is neither ISO-8601 nor RFC 2822: {date!r}"
@@ -567,11 +540,15 @@ def _validate_field_name(name: str) -> str:
 
 
 def _first_address(addrs: list[dict[str, str]] | None) -> dict[str, str] | None:
-    """Pick the first ``EmailAddress`` from a JMAP ``EmailAddress[]``."""
+    """Pick the first ``EmailAddress`` from a JMAP ``EmailAddress[]``.
+
+    An entry whose ``email`` is only white space counts as absent, as it
+    does for ``_normalize_addr_list``.
+    """
     if not addrs:
         return None
     for entry in addrs:
-        if isinstance(entry, dict) and entry.get("email"):
+        if isinstance(entry, dict) and str(entry.get("email") or "").strip():
             return entry
     return None
 
@@ -662,11 +639,10 @@ def _validate_msgid_list(value: list[str] | None, *, field: str) -> str:
 _MSGID_TOKEN_RE = re.compile(r"<[^<>]*>")
 
 
-def _validate_references_chain(raw_refs: str, *, append: str | None = None) -> str:
+def _validate_references_chain(raw_refs: str) -> str:
     """Tokenize a wire-form References / In-Reply-To chain by angle-
-    bracket pairs, validate each candidate individually, drop the
-    malformed ones with a warning, and optionally append a trailing id.
-    Returns the space-joined chain or "".
+    bracket pairs, validate each candidate individually, and drop the
+    malformed ones with a warning. Returns the space-joined chain or "".
 
     Per-id validation is mandatory: the headers ride
     ``UnstructuredHeader`` (see ``_HEADER_FACTORY``) which folds at
@@ -675,11 +651,6 @@ def _validate_references_chain(raw_refs: str, *, append: str | None = None) -> s
     NOT split on whitespace — that would slice a malformed
     ``<bad id@x>`` into ``["<bad", "id@x>"]`` and the second token would
     survive as ``<id@x>``, silently rewriting the original id.
-
-    ``append`` is skipped when the chain already ends with that id.
-    Callers reconstructing existing wire bytes (PST import, replay of an
-    inbound EML) hand us a References that already includes the parent
-    Message-ID; blind-appending In-Reply-To would duplicate the tail.
     """
     validated: list[str] = []
     for candidate in _MSGID_TOKEN_RE.findall(raw_refs):
@@ -689,8 +660,6 @@ def _validate_references_chain(raw_refs: str, *, append: str | None = None) -> s
             logger.warning(
                 "Dropping malformed References entry (length=%d)", len(candidate)
             )
-    if append and (not validated or validated[-1] != append):
-        validated.append(append)
     return " ".join(validated)
 
 
@@ -745,20 +714,17 @@ def _set_basic_headers(  # pylint: disable=too-many-branches
     if subject:
         message_part["Subject"] = _sanitize_header_value(subject)
 
-    # ``from``: JMAP ``EmailAddress[]``. Emit the first author as
-    # the ``From:`` header (multi-author mailbox-lists are rare and
-    # most receivers reject them anyway). Every address list reaching
+    # ``from``: JMAP ``EmailAddress[]``, of exactly one entry
+    # (``compose_email`` refuses any other). Every address list reaching
     # here has already been shape-checked and normalized by
     # ``_normalize_addresses`` in ``compose_email`` — before any of them
     # was formatted, so a malformed addr-spec is an error rather than
     # something we quietly drop (losing a recipient) or quietly emit
     # (gaining one).
-    from_data = jmap_data.get("from")
-    first_from = _first_address(from_data)
-    if first_from:
-        message_part["From"] = _sanitize_header_value(
-            format_address(first_from.get("name") or "", first_from.get("email") or "")
-        )
+    author = jmap_data["from"][0]
+    message_part["From"] = _sanitize_header_value(
+        format_address(author.get("name") or "", author["email"])
+    )
 
     # ``sender``: optional JMAP ``EmailAddress[]``. RFC 5322 §3.6.2
     # uses Sender for the actual sender when From has multiple
@@ -938,18 +904,13 @@ def _create_attachment_part(
         The constructed ``MIMEPart``.
 
     Raises:
-        AttachmentError: When ``attachment`` is not a dict, ``content``
-            is missing, base64 decoding fails, or stdlib's
+        AttachmentError: When ``content`` is missing, neither str nor
+            bytes, not valid base64, or stdlib's
             ``set_content`` rejects the type / payload combination.
         InvalidMessageIdError: When ``cid`` (on an inline attachment)
             contains structural characters that would break Content-ID
             serialization.
     """
-    if not isinstance(attachment, dict):
-        raise AttachmentError(
-            f"Attachment must be a dict, got {type(attachment).__name__}"
-        )
-
     content = attachment.get("content")
     if not content:
         raise AttachmentError("Attachment is missing required 'content'")
@@ -961,8 +922,12 @@ def _create_attachment_part(
             raise AttachmentError(
                 f"Attachment 'content' is not valid base64: {e}"
             ) from e
-    else:
+    elif isinstance(content, (bytes, bytearray)):
         decoded = content
+    else:
+        raise AttachmentError(
+            f"Attachment 'content' must be str or bytes, got {type(content).__name__}"
+        )
 
     content_type = attachment.get("type", "application/octet-stream")
     # Sanitize filename — it ends up in Content-Type name= and Content-Disposition
@@ -1232,14 +1197,17 @@ def compose_email(
         if not jmap_data:
             raise ComposeError("Empty JMAP data provided")
 
-        # ``from`` must be a non-empty ``EmailAddress[]`` (RFC 8621 §4.1.2)
-        # with at least one entry carrying a non-empty ``email``.
+        # One author only: with two, receivers disagree on which one is the
+        # sender (RFC 9989 §11.5). White space around it is dropped, as in
+        # the other address lists.
         from_data = jmap_data.get("from")
-        if not isinstance(from_data, list) or not from_data:
-            raise InvalidAddressError("Missing or invalid 'from' field in JMAP data")
-        first_from = _first_address(from_data)
-        if not first_from or not first_from.get("email"):
-            raise InvalidAddressError("Missing or invalid 'from' field in JMAP data")
+        if (
+            not isinstance(from_data, list)
+            or len(from_data) != 1
+            or not isinstance(from_data[0], dict)
+            or not is_valid_addr_spec(str(from_data[0].get("email") or "").strip())
+        ):
+            raise InvalidAddressError("'from' must hold exactly one address")
 
         # Shape-check and normalize every address list up front, so the
         # whole MIME tree below is built from validated mailboxes.
