@@ -26,4 +26,6 @@ export type Attachment = {
   readonly cid: string | null;
   /** The content is withheld: it was not read as the spam filter read it, and the attachment downloads empty. */
   readonly isEncodingProblem: boolean;
+  /** The content may be incomplete: base64 data following its padding is left out. */
+  readonly isTruncated: boolean;
 };

@@ -12,7 +12,7 @@
  * text in the next element as part of it (``<b>https://a.example</b>x.test``
  * is host ``a.examplex.test`` to it). A tag the browser drops (``h<td>ttps://``
  * outside a table) ends the text for rspamd, so a URL is linked only when the
- * source shows it whole (``htmlSourceText``).
+ * source shows it whole (``htmlSource``).
  */
 
 // From a scheme or "www." to white space, "<", ">" or a quote.
@@ -39,10 +39,27 @@ const BEFORE_WWW = /[ \t\n\r\f\v ("'<[]/;
 // when a "<" opens the URL.
 const AFTER_URL = /[ \t\n\r\f\v"']/;
 
-// A comment, or a tag: "<" then a letter, "/", "!" or "?", to ">" out of
-// quotes. An unclosed quote runs to the end, else each "<" before it would
-// be a scan to the end.
-const MARKUP_PATTERN = /<!--[\s\S]*?(?:-->|$)|<[a-z/!?](?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^'">])*(?:>|$)/gi;
+// The tags rspamd 4.3.3 ends the text at, when not displayed inline. Not
+// <li>, <dt> or <dd>: it joins the text around those. Attributes it could
+// read otherwise ("<", ">", "&" or a backslash in a value) do not match.
+const BREAK_PATTERN = /^<(?:[bh]r|(\/?)(p|div|ul|ol|dl|blockquote|h[1-6]|table|tbody|thead|tfoot|tr|td|th|pre|center|section|article|header|footer|main|address))(?:[ \t\r\n]+[a-z-]+(?:=(?:"[^"<>&\\]*"|'[^'<>&\\]*'|[^\s"'<>&\\=`/]+))?)*[ \t\r\n]*\/?>$/i;
+const LINE_BREAK_PATTERN = /^<[bh]r[ \t\r\n/>]/i;
+const MAX_BREAK_TAG_LENGTH = 2000;
+
+// Elements whose content rspamd leaves out of the text.
+const DROPPED_CONTENT_PATTERN = /^<(title|style|script)[\s/>]/i;
+
+// Markup every reader ends at the same place: a comment not starting with
+// ">" or "->", or a tag with its quotes around values only. Not elements
+// whose content is markup to some readers only.
+const COMMENT_PATTERN = /^<!--(?!-?>)[\s\S]*-->$/;
+const DOCTYPE_PATTERN = /^<!doctype(?:[^"'<>]|"[^"<>]*"){0,100}>$/i;
+const TAG_PATTERN = /^<\/?(?!(?:textarea|iframe|xmp|noembed|noframes|noscript|template|plaintext)[\s/>])[a-z][a-z0-9:-]*(?:[ \t\r\n]+[^\s"'<>/=]+(?:[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^\s"'<>=`]+))?)*[ \t\r\n]*\/?>$/i;
+const MAX_TAG_LENGTH = 1_000_000;
+
+// Stands for a tag that does not end the text, until entities are decoded:
+// "&#3<b></b>2;" is no entity. A private use character.
+const JOINT = "\uE000";
 
 // Text content of those elements must never be linkified.
 // Raw text elements too: an element in them would read as text.
@@ -155,14 +172,134 @@ function isLinkable(text: string, index: number, raw: string, before: string, af
     return !/(^|\.)(\d+|0x[0-9a-f]*)$/i.test(host) || IPV4_PATTERN.test(host);
 }
 
+/** The text a message part was rendered from. */
+export type LinkSource = {
+    /** Each tag and comment a line break: no URL matched in it spans one. */
+    text: string;
+    /** As rspamd joins it: a line break only at the tags it ends the text at. Empty when unknown. */
+    joined: string;
+};
+
 /**
- * The text of an HTML source, each tag and comment a line break: no URL
- * matched in it spans one.
+ * Where the comment or tag at ``start`` of ``html`` ends. A tag runs to ">"
+ * out of quotes, and to the end after an unclosed quote.
  */
-export function htmlSourceText(html: string): string {
+function markupEnd(html: string, start: number): number {
+    const endAfter = (closing: string, from: number) => {
+        const index = html.indexOf(closing, from);
+        return index < 0 ? html.length : index + closing.length;
+    };
+    if (html.startsWith("<!--", start)) {
+        return endAfter("-->", start + 4);
+    }
+    // A loop, not one pattern: that overflows the stack on a long tag.
+    const delimiter = /["'>]/g;
+    delimiter.lastIndex = start + 2;
+    for (let match = delimiter.exec(html); match; match = delimiter.exec(html)) {
+        if (match[0] === ">") {
+            return delimiter.lastIndex;
+        }
+        delimiter.lastIndex = endAfter(match[0], delimiter.lastIndex);
+    }
+    return html.length;
+}
+
+function decodeEntities(html: string): string {
     const textarea = document.createElement("textarea");
-    textarea.innerHTML = html.replace(MARKUP_PATTERN, "\n");
+    textarea.innerHTML = html;
     return textarea.value;
+}
+
+function isRegularMarkup(markup: string): boolean {
+    if (markup.startsWith("<!--")) {
+        return COMMENT_PATTERN.test(markup) && !markup.includes("--!>");
+    }
+    return markup.length <= MAX_TAG_LENGTH && (TAG_PATTERN.test(markup) || DOCTYPE_PATTERN.test(markup));
+}
+
+type Markup = { start: number; end: number };
+
+/** ``LinkSource.joined`` of ``html``, ``markups`` being its tags and comments. */
+function joinedText(html: string, markups: readonly Markup[]): string {
+    // Styles may display a block inline: rspamd then joins the text around
+    // it, its closing tag too.
+    const mayDisplayInline = (/<style/i.test(html) && /display|\\|&#/i.test(html))
+        || markups.some(({ start, end }) => {
+            const markup = html.slice(start, end);
+            return /style/i.test(markup) && /display|[\\&]/i.test(markup);
+        });
+
+    const pieces: string[] = [];
+    // The break tags open, by name: a closing tag alone breaks nothing sure.
+    const openTags = new Map<string, number>();
+    let cursor = 0;
+    let droppedUntil = -1;
+    for (const { start, end } of markups) {
+        if (start < droppedUntil) {
+            if (end > droppedUntil) {
+                return "";
+            }
+            continue;
+        }
+        const markup = html.slice(start, end);
+        if (!isRegularMarkup(markup)) {
+            return "";
+        }
+        if (droppedUntil < 0) {
+            pieces.push(html.slice(cursor, start));
+        }
+        droppedUntil = -1;
+        cursor = end;
+
+        const breaking = markup.length <= MAX_BREAK_TAG_LENGTH ? BREAK_PATTERN.exec(markup) : null;
+        let isBreak = breaking !== null && (!mayDisplayInline || LINE_BREAK_PATTERN.test(markup));
+        if (breaking?.[2]) {
+            const name = breaking[2].toLowerCase();
+            const open = openTags.get(name) ?? 0;
+            if (breaking[1]) {
+                isBreak = isBreak && open > 0;
+                openTags.set(name, Math.max(0, open - 1));
+            } else {
+                openTags.set(name, open + 1);
+            }
+        }
+        pieces.push(isBreak ? "\n" : JOINT);
+
+        const dropped = DROPPED_CONTENT_PATTERN.exec(markup);
+        if (dropped) {
+            const closing = new RegExp(`</${dropped[1]}[ \\t\\r\\n\\f/>]`, "gi");
+            closing.lastIndex = end;
+            const match = closing.exec(html);
+            if (!match) {
+                return "";
+            }
+            droppedUntil = match.index;
+        }
+    }
+    pieces.push(html.slice(cursor));
+    return decodeEntities(pieces.join("")).replaceAll(JOINT, "");
+}
+
+export function htmlSource(html: string): LinkSource {
+    const markups: Markup[] = [];
+    const opening = /<[a-z/!?]/gi;
+    for (let match = opening.exec(html); match; match = opening.exec(html)) {
+        const end = markupEnd(html, match.index);
+        markups.push({ start: match.index, end });
+        opening.lastIndex = end;
+    }
+
+    const pieces: string[] = [];
+    let cursor = 0;
+    for (const { start, end } of markups) {
+        pieces.push(html.slice(cursor, start), "\n");
+        cursor = end;
+    }
+    pieces.push(html.slice(cursor));
+    const text = decodeEntities(pieces.join(""));
+
+    // A joint the sender wrote cannot be told from ours.
+    return { text, joined: text.includes(JOINT) ? "" : joinedText(html, markups) };
 }
 
 /**
@@ -170,7 +307,8 @@ export function htmlSourceText(html: string): string {
  * Returns null when the text contains no URL to link, so the caller can keep
  * the original node untouched. ``before`` and ``after`` are the characters
  * of the text nodes around it. With ``sourceUrls``, a URL is linked only
- * when a source holds it whole: it is one of the URLs matched there.
+ * when a source holds it whole: it is one of the URLs matched there. One of
+ * ``scannedUrls`` is linked whatever is around: rspamd extracted it.
  */
 function linkifyTextNode(
     doc: Document,
@@ -178,6 +316,7 @@ function linkifyTextNode(
     before: string,
     after: string,
     sourceUrls?: ReadonlySet<string>,
+    scannedUrls?: ReadonlySet<string>,
 ): DocumentFragment | null {
     const matches = Array.from(text.matchAll(URL_PATTERN));
     if (matches.length === 0) {
@@ -189,7 +328,7 @@ function linkifyTextNode(
 
     matches.forEach((match) => {
         const url = trimTrailingPunctuation(match[0]);
-        if (!url || !isLinkable(text, match.index, match[0], before, after)) {
+        if (!url || (!scannedUrls?.has(match[0]) && !isLinkable(text, match.index, match[0], before, after))) {
             return;
         }
         if (sourceUrls && !sourceUrls.has(match[0])) {
@@ -215,23 +354,30 @@ function linkifyTextNode(
  * Turn bare URLs found in the text nodes under `root` into clickable links,
  * in place. URLs already wrapped in an anchor are left untouched. `sources`
  * are the texts the nodes were rendered from: of an HTML part, its
- * `htmlSourceText`. Returns whether a link was added.
+ * `htmlSource`. Returns whether a link was added.
  */
-export function linkifyNode(root: Element, sources?: readonly string[]): boolean {
+export function linkifyNode(root: Element, sources?: readonly LinkSource[]): boolean {
     const doc = root.ownerDocument;
     const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     // Every text node, as neighbours: rspamd joins the text of inline
     // elements (``<span>``, ``<img>``, ``<a>``...), so text next to a URL
-    // may extend it. Block elements are not told apart.
+    // may extend it. Block elements are told apart in the sources only. It
+    // leaves out style sheets and titles.
     const allNodes: Text[] = [];
     while (walker.nextNode()) {
         const node = walker.currentNode as Text;
-        if (node.data) {
+        if (node.data && !/^(style|title)$/i.test(node.parentNode?.nodeName ?? "")) {
             allNodes.push(node);
         }
     }
 
-    const sourceUrls = sources && new Set(sources.flatMap((source) => Array.from(source.matchAll(URL_PATTERN), (match) => match[0])));
+    const sourceUrls = sources && new Set(sources.flatMap(({ text }) => Array.from(text.matchAll(URL_PATTERN), (match) => match[0])));
+    // Not one ending with a port: rspamd may drop it before a tag.
+    const scannedUrls = sources && new Set(sources.flatMap(({ joined }) =>
+        Array.from(joined.matchAll(URL_PATTERN))
+            .filter((match) => !/:\d+$/.test(match[0]) && isLinkable(joined, match.index, match[0], "", ""))
+            .map((match) => match[0])
+    ));
     const skipped = new Map<Element, boolean>();
     let hasChanged = false;
     allNodes.forEach((node, index) => {
@@ -240,7 +386,7 @@ export function linkifyNode(root: Element, sources?: readonly string[]): boolean
         }
         const before = index > 0 ? allNodes[index - 1].data.slice(-1) : "";
         const after = index + 1 < allNodes.length ? allNodes[index + 1].data[0] : "";
-        const fragment = linkifyTextNode(doc, node.data, before, after, sourceUrls);
+        const fragment = linkifyTextNode(doc, node.data, before, after, sourceUrls, scannedUrls);
         if (fragment) {
             node.replaceWith(fragment);
             hasChanged = true;

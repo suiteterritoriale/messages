@@ -18,13 +18,13 @@
  *
  * Features:
  * - Removes known email client quote markers (.gmail_quote, .protonmail_quote, etc.)
- * - Detects standard reply patterns using regex (e.g., "On YYYY/MM/dd HH:mm:ss, [sender] wrote:")
+ * - Detects standard reply patterns in linear time, see matcher.ts (e.g., "On YYYY/MM/dd HH:mm:ss, [sender] wrote:")
  * - Handles both HTML and plain text email content
  * - Progressive approach: tries known markers first, then falls back to pattern matching
  */
 
 import i18n from "@/features/i18n/initI18n";
-import { FORWARD_PATTERNS, REPLY_PATTERNS } from "./constants";
+import { findReplyHeader, FORWARD_PATTERNS } from "./constants";
 import { HANDLERS } from "./handlers";
 import { UnquoteOptions, UnquoteResult } from "./types";
 
@@ -132,7 +132,9 @@ export class UnquoteMessage {
           // If handler has a detect method, pass the matched elements for validation/processing
           // The detect method can use matchedElements for optimization or do its own querying
           if (handler.detect) {
-            matchedElements = matchedElements.flatMap(handler.detect);
+            const { detect } = handler;
+            const visited = new Set<HTMLElement>();
+            matchedElements = matchedElements.flatMap((element) => detect(element, visited));
           }
           matchedElements.forEach((element) => {
             if (
@@ -185,23 +187,13 @@ export class UnquoteMessage {
   #removeTextQuotesByPattern(): UnquoteResult {
     let workingText = this.#textContent;
     let hadQuotes = false;
-    let quotedIndex = -1;
 
     // Find the earliest quote marker
-    REPLY_PATTERNS.forEach((pattern) => {
-      const match = pattern.exec(workingText);
-      if (match && match.index !== undefined) {
-        if (quotedIndex === -1 || match.index < quotedIndex) {
-          quotedIndex = match.index;
-          hadQuotes = true;
-        }
-      }
-      // Reset regex state
-      pattern.lastIndex = 0;
-    });
+    const quotedIndex = findReplyHeader(workingText);
 
     // If quotes detected, extract only the content before them
-    if (hadQuotes && quotedIndex > -1) {
+    if (quotedIndex !== -1) {
+      hadQuotes = true;
       workingText = workingText.substring(0, quotedIndex);
     }
 
@@ -336,11 +328,13 @@ export class UnquoteMessage {
       }
       return node === element;
     };
-    elements.sort((a, b) =>
-      a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1
-    );
+    // In document order, without comparing positions: that is a scan of the
+    // siblings each time.
+    const toWrap = new Set<Element>(elements);
+    const ordered = Array.from(document.querySelectorAll<HTMLElement>("*"))
+      .filter((element) => toWrap.has(element));
 
-    elements.forEach((element, index) => {
+    ordered.forEach((element, index) => {
       if (currentGroup.length === 0) {
         currentGroup.push(element);
       } else {
@@ -354,7 +348,7 @@ export class UnquoteMessage {
       }
 
       // Push the last group
-      if (index === elements.length - 1) {
+      if (index === ordered.length - 1) {
         groups.push([...currentGroup]);
       }
     });

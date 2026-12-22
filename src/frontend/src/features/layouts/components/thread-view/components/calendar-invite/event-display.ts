@@ -17,10 +17,8 @@ const LOCATION_PREFIXES_TO_STRIP = [
  * Embedded conference block delimited by ~:~ markers.
  * Contains a video-conference URL. Providers inject this in descriptions.
  */
-// Not using the /s (dotAll) flag — tsconfig targets ES2017. `[\s\S]` is the
-// portable equivalent for "any character including newlines".
-const CONFERENCE_BLOCK_RE =
-    /-::~:~::~:~[:~]*::~:~::-\s*\n[\s\S]*?(https:\/\/\S+)[\s\S]*?\n[\s\S]*?-::~:~::~:~[:~]*::~:~::-/;
+const CONFERENCE_MARKER = "-::~:~::~:~[:~]*::~:~::-";
+const CONFERENCE_OPENING_RE = new RegExp(`${CONFERENCE_MARKER}\\s*\\n`);
 
 const URL_RE = /https?:\/\/[^\s]+/i;
 
@@ -106,20 +104,44 @@ const stripLocationPrefixes = (value: string): string => {
     return value;
 };
 
+/**
+ * The first conference block of `text`: a marker ending its line, a URL, then
+ * a marker on a later line. Each is searched once, from the end of the one
+ * before: a single regular expression would take cubic time.
+ */
+const findConferenceBlock = (
+    text: string,
+): { start: number; end: number; url: string } | null => {
+    const opening = CONFERENCE_OPENING_RE.exec(text);
+    if (!opening) return null;
+
+    const urlRe = /https:\/\/\S+/g;
+    urlRe.lastIndex = opening.index + opening[0].length;
+    const url = urlRe.exec(text);
+    if (!url) return null;
+
+    const lineEnd = text.indexOf("\n", urlRe.lastIndex);
+    if (lineEnd === -1) return null;
+
+    const closingRe = new RegExp(CONFERENCE_MARKER, "g");
+    closingRe.lastIndex = lineEnd + 1;
+    if (!closingRe.test(text)) return null;
+
+    return { start: opening.index, end: closingRe.lastIndex, url: url[0] };
+};
+
 const extractConferenceBlock = (
     text: string,
 ): { description: string; url: string | null } => {
-    const match = text.match(CONFERENCE_BLOCK_RE);
-    if (!match) return { description: text, url: null };
-    const url = match[1] ?? null;
+    const block = findConferenceBlock(text);
     // Only surface URLs that resolve to a known conference provider —
     // free-text descriptions can otherwise smuggle a phishing link into
     // the prominent "videocam" slot.
-    if (!url || !isAllowedConferenceUrl(url)) {
+    if (!block || !isAllowedConferenceUrl(block.url)) {
         return { description: text, url: null };
     }
     return {
-        description: text.replace(match[0], "").trim(),
-        url,
+        description: (text.slice(0, block.start) + text.slice(block.end)).trim(),
+        url: block.url,
     };
 };

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { UnquoteMessage } from "@/features/utils/unquote-message";
 import MailHelper from "@/features/utils/mail-helper";
 import { BodyPart, renderBodyPartsDocument } from ".";
-import { htmlSourceText, linkifyNode } from "./linkify";
+import { htmlSource, linkifyNode } from "./linkify";
 import { copyMessageInto } from "./utils";
 
 // Random messages, seeded so a failure replays, made of what mutation XSS
@@ -25,13 +25,18 @@ const ATTRIBUTES = [
     'class="gmail_quote"', 'type="cite"', 'action="javascript:alert(1)"', 'formaction="javascript:alert(1)"',
     'attributename="href"', 'to="javascript:alert(1)"', 'encoding="text/html"', 'is="x"', 'data-x="1"',
     'width="1"', 'width="100"', 'shadowrootmode="open"', 'href="//evil.example/"', 'href="\\\\evil.example/"',
-    'href=" /\\evil.example/"', 'xlink:href="/x"', 'href="x/y"',
+    'href=" /\\evil.example/"', 'xlink:href="/x"', 'href="x/y"', 'src="/load"', 'src=" HTTPS://a.example/i.png"',
+    'background="/load"', 'poster="/load"', 'xlink:href="https://a.example/load"', 'href="/load"',
+    'style="background:url(/load)"', 'style="background:u\\72l(\'/load\')"', 'style="background:image-set(url(/load) 1x)"',
+    'fill="url(/load)"', 'filter="url(https://a.example/load#f)"',
 ];
+const DRIVE_URL = "https://d.example/items/";
 const TEXT = [
     "https://a.example/x", "www.b.example", "</p>", "</style><img src=x onerror=alert(1)>", "<!--", "-->",
     "--!>", "<![CDATA[", "]]>", "&lt;script&gt;", "&#x3C;img src=x onerror=alert(1)&#x3E;", "<", ">", "\n",
     "On Mon, x wrote:", "text", " ", "\u0000", "</select><img src=x onerror=alert(1)>", "</title>",
-    "</textarea><img src=x onerror=alert(1)>", "\n---------- Drive attachments ----------\n",
+    "</textarea><img src=x onerror=alert(1)>", "p{background:url(/load)}", "p{background:u", "rl('/load')}",
+    "\n---------- Drive attachments ----------\n",
     '<ul><li><a class="drive-attachment" href="https://d.example/f" data-id="1" data-name="f">f</a></li></ul>',
     '\n---------- Drive attachments ----------\n<ul><li><a class="drive-attachment" href="https://d.example/f" data-id="1" data-name="f">f</a></li></ul>',
 ];
@@ -90,7 +95,10 @@ function elements(root: ParentNode): Element[] {
             : [element]);
 }
 
-/** What would run a script or leave the sandbox, if anything. */
+/** Whether `css`, made of the samples above, loads anything. */
+const loadsFromCss = (css: string) => /(url|u\\72l)\(['"]?(?!['"]?data:)/.test(css);
+
+/** What would run a script, leave the sandbox or load a URL, if anything. */
 function dangers(root: ParentNode): string[] {
     const found: string[] = [];
     for (const element of elements(root)) {
@@ -110,7 +118,17 @@ function dangers(root: ParentNode): string[] {
             if (isLink && !/^([a-z][a-z\d+.-]*:|#)/.test(url)) {
                 found.push(`${lower}="${value}" with no scheme on <${element.localName}>`);
             }
+            // What loads anything but the src of an img, a form or a link does not.
+            const isAnchor = element.localName === "a" || element.localName === "area";
+            const isLoaded = ["background", "poster"].includes(localName) || (isLink && !isAnchor)
+                || (localName === "src" && element.localName !== "img");
+            if (isLoaded && !/^(data:|#)/.test(url)) found.push(`${lower}="${value}" loaded by <${element.localName}>`);
+            if (localName === "style" && loadsFromCss(value)) found.push(`${value} on <${element.localName}>`);
+            if (["fill", "filter"].includes(localName) && element.namespaceURI !== "http://www.w3.org/1999/xhtml" && loadsFromCss(value)) {
+                found.push(`${lower}="${value}" on <${element.localName}>`);
+            }
         }
+        if (element.localName === "style" && loadsFromCss(element.textContent ?? "")) found.push(`<style> ${element.textContent}`);
         if (element.namespaceURI === "http://www.w3.org/1998/Math/MathML" && (element.hasAttribute("href") || element.hasAttribute("xlink:href"))) {
             found.push(`MathML link on <${element.localName}>`);
         }
@@ -119,7 +137,8 @@ function dangers(root: ParentNode): string[] {
             found.push(`link without its target or rel: ${element.outerHTML}`);
         }
         if (element.localName === "img" && element.hasAttribute("srcset")) found.push("img srcset");
-        if (element.localName === "img" && /^https?:/i.test(element.getAttribute("src") ?? "")) found.push("unproxied img");
+        const src = element.localName === "img" ? element.getAttribute("src") : null;
+        if (src !== null && !/^(data:image\/|cid:|blob:x$|\/proxy\?url=https)/i.test(src)) found.push(`unproxied img ${src}`);
     }
     return found;
 }
@@ -144,16 +163,16 @@ describe("the shown message on random messages", () => {
 
             if (bodyParts.some((part) => part.type === "text/html")) {
                 const before = elements(doc.body).length;
-                const list = MailHelper.findDriveAttachmentList(doc.body)?.list;
+                const list = MailHelper.findDriveAttachmentList(doc.body, DRIVE_URL)?.list;
                 const removed = list ? elements(list).length + 1 : 0;
-                MailHelper.removeDriveAttachmentList(doc.body);
+                MailHelper.removeDriveAttachmentList(doc.body, DRIVE_URL);
                 expect(elements(doc.body).length, context).toBe(before - removed);
             }
             const checked = doc.body.cloneNode(true) as HTMLElement;
             new UnquoteMessage("", "", { mode: "wrap", ignoreFirstForward: true, depth: 0 }).unquoteDocument(doc);
             const sources = bodyParts
                 .filter((part) => part.type === "text/html" || part.type === "text/plain")
-                .map((part) => part.type === "text/html" ? htmlSourceText(part.content) : part.content);
+                .map((part) => part.type === "text/html" ? htmlSource(part.content) : { text: part.content, joined: part.content });
             linkifyNode(doc.body, next() < 0.5 ? sources : undefined);
             expect(dangers(doc.body), context).toEqual([]);
             // Unquoting and linkifying only add details, summaries and anchors.

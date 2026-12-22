@@ -419,9 +419,10 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
 
     // A withheld attachment downloads empty: it is not forwarded. Not tied to
     // `draft`, which an autosave sets while the form is open.
-    const withheldAttachmentCount = mode === "forward"
-        ? (parentMessage?.attachments ?? []).filter((attachment) => attachment.isEncodingProblem).length
-        : 0;
+    const receivedAttachments = mode === "forward" ? parentMessage?.attachments ?? [] : [];
+    const withheldAttachmentCount = receivedAttachments.filter((attachment) => attachment.isEncodingProblem).length;
+    // Forwarded as they are shown, to someone who gets no notice of it.
+    const truncatedAttachmentCount = receivedAttachments.filter((attachment) => attachment.isTruncated).length;
 
     const initialAttachments = useMemo((): (Attachment | DriveFile)[] => {
         // Include parent message attachments when forwarding
@@ -1318,6 +1319,17 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
                             <p>
                                 {t("An attachment could not be read safely and is not forwarded.", {
                                     count: withheldAttachmentCount,
+                                })}
+                            </p>
+                        </Banner>
+                    </div>
+                )}
+                {truncatedAttachmentCount > 0 && (
+                    <div className="message-form__banners">
+                        <Banner type="warning" compact>
+                            <p>
+                                {t("An attachment may be incomplete: its end could not be read safely.", {
+                                    count: truncatedAttachmentCount,
                                 })}
                             </p>
                         </Banner>

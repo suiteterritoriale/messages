@@ -14,10 +14,11 @@ its queue expires.
 import signal
 import sys
 import time
+import tracemalloc
 
 import pytest
 
-from jmap_email import compose_email, parse_email
+from jmap_email import DEFAULT_PARSE_OPTIONS, compose_email, parse_email
 
 # Generous for a CI machine, and still far below "pins a worker".
 TIME_LIMIT = 20.0
@@ -153,6 +154,138 @@ def test_parsing_ends_with_a_message_or_none(name):
     # Also when the parser caught the interruption as one more bad input.
     assert not fired, f"still parsing {len(raw)} bytes after {TIME_LIMIT:.0f} s"
     assert parsed is None or isinstance(parsed, dict), type(parsed)
+
+
+def test_nested_carried_messages_do_not_each_keep_the_body():
+    """Each of 60 levels kept a copy of what it carries: over 1 GB for a
+    10 MB message."""
+    raw = _nested_rfc822(60) + b"body text\r\n" * 100_000
+    tracemalloc.start()
+    try:
+        parsed = parse_email(raw, extensions=True)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert parsed is not None
+    assert peak < 15 * len(raw)
+
+
+def _parameters(name: bytes, value: bytes, size: int) -> bytes:
+    """A ``name`` field of about ``size`` bytes of parameters, folded."""
+    line = b"; a=b" * 150
+    return name + b": " + b"\r\n ".join([value, *[line] * (size // len(line))])
+
+
+def _one_part(fields: bytes) -> bytes:
+    return b"--b\r\n" + fields + b"\r\n\r\nx\r\n"
+
+
+_MULTIPART = HEAD + b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+_CARRIED = HEAD + b"Content-Type: message/rfc822\r\n\r\n"
+_BIG_TYPE = _parameters(b"Content-Type", b"text/plain", 95_000)
+
+
+@pytest.mark.parametrize(
+    ("raw", "defect"),
+    [
+        pytest.param(
+            _MULTIPART
+            + _one_part(_parameters(b"Content-Type", b"text/plain", 3_000_000)),
+            "MimeHeaderLimitDefect",
+            id="one part, one field",
+        ),
+        pytest.param(
+            _MULTIPART
+            + _one_part(_parameters(b"Content-Disposition", b"inline", 3_000_000)),
+            "MimeHeaderLimitDefect",
+            id="one part, one Content-Disposition",
+        ),
+        pytest.param(
+            _MULTIPART + _one_part(b"\r\n".join([_BIG_TYPE] * 30)),
+            "MimeHeaderLimitDefect",
+            id="one part, many fields",
+        ),
+        pytest.param(
+            _MULTIPART
+            + _one_part(_parameters(b"Content-Type", b"text/plain", 3_000)) * 990,
+            "MimeHeaderLimitDefect",
+            id="many parts",
+        ),
+        pytest.param(
+            _CARRIED + _parameters(b"Content-Type", b"text/plain", 3_000_000),
+            "MimePartLimitDefect",
+            id="carried message",
+        ),
+        pytest.param(
+            _CARRIED
+            + (_BIG_TYPE.replace(b"text/plain", b"message/rfc822") + b"\r\n\r\n") * 60,
+            "MimePartLimitDefect",
+            id="nested carried messages",
+        ),
+        pytest.param(
+            HEAD + b"\r\n".join([_BIG_TYPE] * 30) + b"\r\n\r\nx\r\n",
+            None,
+            id="the message's own fields",
+        ),
+    ],
+)
+def test_oversized_mime_fields_are_not_parsed(raw, defect):
+    """Each byte of parameters costs far more than one of text: 9 MB of
+    them took over 10 s and up to 1.5 GB."""
+    start = time.process_time()
+    parsed = parse_email(raw, extensions=True)
+    assert time.process_time() - start < 5.0
+    if defect is None:
+        assert parsed is None
+    else:
+        assert parsed is not None
+        assert defect in parsed["_ext"]["defects"]
+
+
+def test_a_repeated_name_parameter_is_read_in_linear_time():
+    """Each value was inserted before the others: 11 s for 1 MB of them."""
+    value = b"text/plain" + b"\r\n ".join([b";name=a" * 130] * 1050)
+    raw = _MULTIPART + _one_part(b"Content-Type: " + value)
+    start = time.process_time()
+    parsed = parse_email(raw, extensions=True)
+    assert time.process_time() - start < 5.0
+    assert parsed is not None
+    assert "MimeHeaderLimitDefect" not in parsed["_ext"]["defects"]
+
+
+@pytest.mark.parametrize("last", [b"<a@b.cd>", b"<a@b.cd> "])
+def test_reply_to_fields_are_compared_at_once(last):
+    """Each field was parsed twice, with a budget of its own: 15 s for
+    10 MB of them."""
+    value = b",\r\n ".join([b"<a@b.cd>"] * 8_000)
+    fields = [value] * 60 + [value[: -len(b"<a@b.cd>")] + last]
+    raw = HEAD + b"".join(b"Reply-To: " + f + b"\r\n" for f in fields) + b"\r\nx\r\n"
+    start = time.process_time()
+    parsed = parse_email(raw, extensions=True)
+    assert time.process_time() - start < 2.0
+    assert parsed is not None
+
+
+def test_reply_to_fields_too_long_to_compare_are_not_shown():
+    value = b",\r\n ".join([b"<a@b.cd>"] * 8_000)
+    fields = b"Reply-To: " + value + b"\r\nReply-To: " + value + b" \r\n"
+    raw = HEAD + fields + b"\r\nx\r\n"
+    parsed = parse_email(raw, extensions=True)
+    assert parsed is not None
+    assert parsed["replyTo"] == []
+    assert "ConflictingReplyToDefect" in parsed["_ext"]["defects"]
+
+
+def test_a_carried_message_to_many_recipients_is_within_the_mime_limits():
+    """Only the ``Content-*`` fields count."""
+    size = 2 * DEFAULT_PARSE_OPTIONS.max_mime_header_bytes
+    recipients = b",\r\n ".join([b"user@example.com"] * (size // 16))
+    raw = _CARRIED + b"To: " + recipients + b"\r\n\r\nx\r\n"
+    parsed = parse_email(raw, extensions=True)
+    assert parsed is not None
+    assert not {"MimeHeaderLimitDefect", "MimePartLimitDefect"} & set(
+        parsed["_ext"]["defects"]
+    )
 
 
 def test_a_subject_of_spaces_is_read_in_linear_time():

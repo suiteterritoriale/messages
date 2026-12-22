@@ -48,6 +48,10 @@ export const AttachmentList = ({ attachments, spamReport = null }: AttachmentLis
                     const isWithheld = isReceived && attachment.isEncodingProblem;
                     // Downloaded untyped (blob download), so nothing tells the OS what it is.
                     const hasNoExtension = isReceived && !isWithheld && !AttachmentHelper.getExtension(attachment);
+                    const notices = [
+                        isReceived && attachment.isTruncated && t("This file may be incomplete: its end could not be read safely."),
+                        hasNoExtension && t("This file has no extension. Only open it if you trust the sender."),
+                    ].filter(Boolean);
                     return (
                         <AttachmentItem
                             key={`attachment-${attachment.name}-${attachment.size}-${attachment.created_at}`}
@@ -56,7 +60,7 @@ export const AttachmentList = ({ attachments, spamReport = null }: AttachmentLis
                             canPreview={!spamReport && !isWithheld}
                             variant={isWithheld ? "error" : "default"}
                             errorMessage={isWithheld ? t("Not available: this file could not be read safely.") : undefined}
-                            notice={hasNoExtension ? t("This file has no extension. Only open it if you trust the sender.") : undefined}
+                            notice={notices.join(" ") || undefined}
                         />
                     );
                 })}

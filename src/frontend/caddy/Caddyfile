@@ -63,6 +63,16 @@
 			header_up X-Forwarded-For {client_ip}
 		}
 
+		# During a rolling deploy, an instance may be asked for an asset only
+		# the others have. index.html in its place would be cached forever
+		# under the asset's URL.
+		@missing_asset {
+			path /assets/*
+			not file
+		}
+		header @missing_asset Cache-Control "no-store"
+		respond @missing_asset 404
+
 		# --- Cache policy for the static SPA output ---
 		# Vite fingerprints everything under /assets, so a given URL's bytes
 		# never change: cache it forever. A new deploy emits new hashed URLs.

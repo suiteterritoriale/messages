@@ -5,6 +5,7 @@
 import base64
 import email
 import re
+import time
 from collections import Counter
 from unittest.mock import patch
 
@@ -15,6 +16,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from dkim import sign as dkim_sign
 from dkim import verify as dkim_verify
+from dkim.canonicalization import Relaxed
 from dkim.util import parse_tag_value
 
 from core.enums import DKIMAlgorithmChoices
@@ -821,6 +823,52 @@ def test_preferred_signatures_past_the_cap_are_permerror(_keys):
         results = signing.verify_dkim_signatures(message, from_domain="example.com")
     expected = ["permerror"] * (signing.MAX_DKIM_SIGNATURES + 1)
     assert [r.result for r in results] == expected
+
+
+@pytest.mark.parametrize("canonicalize", [b"relaxed", b"simple"])
+def test_white_space_runs_in_the_body_are_verified_in_linear_time(_keys, canonicalize):
+    """dkimpy's own regex takes 7 s for each run below."""
+    (private, public), _ = _keys
+    body = (b" " * 65_000 + b"x \t\r\n") * 10
+    signature = dkim_sign(
+        _MESSAGE + body,
+        b"sel",
+        b"example.com",
+        private.encode(),
+        canonicalize=(b"relaxed", canonicalize),
+    )
+    start = time.process_time()
+    with patch(
+        "core.mda.signing.dkim_dns_txt",
+        side_effect=lambda fqdn, **_: txt_answer(f"v=DKIM1; k=rsa; p={public}"),
+    ):
+        results = signing.verify_dkim_signatures(signature + _MESSAGE + body)
+    assert time.process_time() - start < 5.0
+    assert results == [signing.DKIMSignatureResult("example.com", "pass")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"\r\n",
+        b" \r\n",
+        b"a \t \r\n b\t\tc \r\n\r\n \r\n",
+        b"a \r b \n c \r\r\n \t",
+        b" \t\r\n \t\r\n\tx",
+    ],
+)
+def test_the_relaxed_body_is_that_of_rfc_6376(body):
+    """RFC 6376 3.4.4, read naively."""
+    lines = [
+        re.sub(rb"[ \t]+", b" ", line.rstrip(b" \t") if index else line)
+        for index, line in enumerate(reversed(body.split(b"\r\n")))
+    ]
+    expected = b"\r\n".join(reversed(lines))
+    while expected.endswith(b"\r\n"):
+        expected = expected[:-2]
+    expected = expected + b"\r\n" if expected else b""
+    assert Relaxed.canonicalize_body(body) == expected
 
 
 def test_oversized_signature_header_is_refused_unchecked(_keys):

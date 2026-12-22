@@ -8717,6 +8717,11 @@
                         "type": "boolean",
                         "description": "The content is withheld: it was not read as the spam filter read it, and the attachment downloads empty.",
                         "readOnly": true
+                    },
+                    "isTruncated": {
+                        "type": "boolean",
+                        "description": "The content may be incomplete: base64 data following its padding is left out.",
+                        "readOnly": true
                     }
                 },
                 "required": [
@@ -8724,6 +8729,7 @@
                     "cid",
                     "created_at",
                     "isEncodingProblem",
+                    "isTruncated",
                     "name",
                     "sha256",
                     "size",

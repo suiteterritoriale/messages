@@ -851,6 +851,48 @@ Old content
       expect(Array.from(doc.querySelectorAll("details"), (d) => d.textContent!.replace(/…/g, "")))
         .toEqual(["One", "TwoThree"]);
     });
+
+    it("should order many quotes without comparing each to its siblings", () => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML = '<div class="protonmail_quote">One</div>text'.repeat(200);
+      const compare = vi.spyOn(Node.prototype, "compareDocumentPosition");
+
+      new UnquoteMessage("", "", { mode: "wrap" }).unquoteDocument(doc);
+
+      expect(doc.querySelectorAll("details")).toHaveLength(200);
+      expect(compare).not.toHaveBeenCalled();
+      compare.mockRestore();
+    });
+
+    const OUTLOOK_WEB = '<div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm"><p class="MsoNormal"><b>From:</b> a <b>Sent:</b> b</p></div>';
+    it.each([
+      ["Ymail", '<div class="ymail_android_signature">s</div>'],
+      ["Zoho", '<div title="beforequote:::">s</div>'],
+      ["Outlook Web", OUTLOOK_WEB],
+      ["Outlook Desktop", '<hr><div id="divRplyFwdMsg">s</div>'],
+    ])("should visit each element after a quote header once: %s", (_, header) => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML = `<p>New</p>${`${header}<p>Old</p>`.repeat(200)}`;
+      const next = vi.spyOn(Element.prototype, "nextElementSibling", "get");
+
+      new UnquoteMessage("", "").unquoteDocument(doc);
+
+      expect(doc.body.innerHTML).toBe("<p>New</p>");
+      // Those of the DOM implementation included. From each header: over 40,000.
+      expect(next.mock.calls.length).toBeLessThan(8000);
+      next.mockRestore();
+    });
+
+    it("should look for the separator of an Outlook header up to the one before", () => {
+      const doc = document.implementation.createHTMLDocument("");
+      doc.body.innerHTML = '<div id="divRplyFwdMsg">s</div><p>Text</p>'.repeat(200);
+      const previous = vi.spyOn(Element.prototype, "previousElementSibling", "get");
+
+      expect(new UnquoteMessage("", "").unquoteDocument(doc)).toBe(false);
+
+      expect(previous.mock.calls.length).toBeLessThan(1000);
+      previous.mockRestore();
+    });
   });
 
   describe("Options - depth", () => {

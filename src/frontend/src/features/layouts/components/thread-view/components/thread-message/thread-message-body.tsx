@@ -15,7 +15,7 @@ import { EXTERNAL_IMAGES_CONSENT_KEY } from "@/features/config/constants";
 import { handle } from "@/features/utils/errors";
 import MailHelper from "@/features/utils/mail-helper";
 import { isWithheld, renderBodyPartsDocument } from "./renderers";
-import { htmlSourceText, linkifyNode } from "./renderers/linkify";
+import { htmlSource, linkifyNode } from "./renderers/linkify";
 import {
     copyMessageInto,
     findAnchorTarget,
@@ -27,12 +27,14 @@ import { isHostTrusted } from "./is-host-trusted";
 import { useLinkConfirmation } from "./use-link-confirmation";
 import { ThreadMessageBodyProps } from "./types";
 
+// Allow images from our domain, data URIs, and API endpoints. Inside the
+// native shell, blob and proxied images go through the bridge's HTTP
+// interceptor on the shell origin — which is only 'self' when the page is
+// served from the embedded bundle, not from the Vite dev server.
+export const MESSAGE_IMG_SRC = `img-src 'self' data: ${getApiOrigin()} ${getNativeServerUrl()}`.trimEnd();
+
 const CSP = [
-    // Allow images from our domain, data URIs, and API endpoints. Inside the
-    // native shell, blob and proxied images go through the bridge's HTTP
-    // interceptor on the shell origin — which is only 'self' when the page is
-    // served from the embedded bundle, not from the Vite dev server.
-    `img-src 'self' data: ${getApiOrigin()} ${getNativeServerUrl()}`.trimEnd(),
+    MESSAGE_IMG_SRC,
     // Disable everything else by default
     "default-src 'none'",
     // No scripts at all
@@ -103,7 +105,11 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
     // in sync without having to re-attach listeners when the flag changes.
     const areLinksDisabledRef = useRef(areLinksDisabled);
     areLinksDisabledRef.current = areLinksDisabled;
-    const { IMAGE_PROXY_ENABLED: isImageProxyEnabled, MESSAGE_TRUSTED_LINK_DOMAINS: trustedLinkDomains } = useConfig();
+    const {
+        IMAGE_PROXY_ENABLED: isImageProxyEnabled,
+        MESSAGE_TRUSTED_LINK_DOMAINS: trustedLinkDomains,
+        DRIVE: { file_url: driveUrl },
+    } = useConfig();
     // The image proxy is scoped to a mailbox, without one external images cannot be displayed.
     const canDisplayExternalImages = isImageProxyEnabled && Boolean(selectedMailbox);
     const [displayExternalImages, setDisplayExternalImages] = useState(() => {
@@ -168,7 +174,7 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
 
         if (hasHtmlPart) {
             // Shown as attachments instead.
-            MailHelper.removeDriveAttachmentList(doc.body);
+            MailHelper.removeDriveAttachmentList(doc.body, driveUrl);
             // Process HTML content with UnquoteMessage for quote detection
             new UnquoteMessage('', '', {
                 mode: 'wrap',
@@ -196,11 +202,13 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
         const sources = hasHtmlPart
             ? bodyParts
                 .filter(part => part.type === "text/html" || part.type === "text/plain")
-                .map(part => part.type === "text/html" ? htmlSourceText(part.content) : part.content)
+                .map(part => part.type === "text/html"
+                    ? htmlSource(part.content)
+                    : { text: part.content, joined: part.content })
             : undefined;
         linkifyNode(doc.body, sources);
         return doc;
-    }, [bodyParts, cidToBlobUrlMap, externalImageOptions, t]);
+    }, [bodyParts, cidToBlobUrlMap, externalImageOptions, driveUrl, t]);
 
     const wrappedHtml = useMemo(() => {
         return `

@@ -22,6 +22,13 @@ describe("getFirstSrcsetUrl", () => {
   it.each(["", "   ", " , , "])("returns null for an empty srcset %j", (srcset) => {
     expect(getFirstSrcsetUrl(srcset)).toBeNull();
   });
+
+  it("reads a long run of commas in linear time", () => {
+    const url = `a${",".repeat(80_000)}x`;
+    const start = performance.now();
+    expect(getFirstSrcsetUrl(`${url},, b`)).toBe(url);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
 });
 
 describe("copyMessageInto", () => {
@@ -160,6 +167,28 @@ describe("removeViewportHeightLengths", () => {
 
     expect(ruleText(".image")).toContain("100vh.png");
     expect(ruleText(".label::before")).toContain("100vh");
+  });
+
+  it.each(["1.5vh", ".5vh", "+.5vh", "-10.25dvh"])("drops a custom property of %s", (length) => {
+    document.body.innerHTML = `<p style="--x: ${length}; --y: 1.vh"></p>`;
+    removeViewportHeightLengths(document);
+    const { style } = document.querySelector("p")!;
+    expect(style.getPropertyValue("--x")).toBe("");
+    expect(style.getPropertyValue("--y")).toBe("1.vh");
+  });
+
+  it.each([
+    ["digits", "1".repeat(100_000)],
+    ["unclosed urls", `'${"url(".repeat(60_000)}'`],
+    ["escaped quotes", `'${'\\"'.repeat(80_000)}'`],
+  ])("reads a long run of %s in linear time", (_, value) => {
+    document.body.innerHTML = "<p></p>";
+    const { style } = document.querySelector("p")!;
+    style.setProperty("--x", value);
+    expect(style.getPropertyValue("--x")).toBe(value);
+    const start = performance.now();
+    removeViewportHeightLengths(document);
+    expect(performance.now() - start).toBeLessThan(1000);
   });
 });
 

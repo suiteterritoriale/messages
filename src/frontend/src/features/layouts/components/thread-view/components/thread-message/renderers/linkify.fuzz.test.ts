@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { htmlSourceText, linkifyNode } from "./linkify";
+import { htmlSource, linkifyNode } from "./linkify";
 import { renderBodyPartsDocument } from ".";
 
 // Random messages, seeded so a failure replays: the sanitized nodes of each
@@ -61,7 +61,7 @@ describe("linkifyNode on random messages", () => {
     it("adds HTML anchors to the host shown, and nothing else", () => {
         for (let seed = 0; seed < seeds; seed += 1) {
             const raw = message(random(seed));
-            for (const sources of [undefined, [htmlSourceText(raw)]]) {
+            for (const sources of [undefined, [htmlSource(raw)]]) {
                 const after = renderBodyPartsDocument([{ partId: "1", type: "text/html", content: raw }], new Map()).body;
                 const before = after.cloneNode(true) as HTMLElement;
                 if (!linkifyNode(after, sources)) {

@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { htmlSourceText, linkifyNode } from "./linkify";
+import { htmlSource, linkifyNode, LinkSource } from "./linkify";
+
+const htmlSourceText = (html: string) => htmlSource(html).text;
 
 /** `linkifyNode` on the body `html` gives, as HTML: `html` itself when no link is added. */
-const linkifyHtml = (html: string, sources?: readonly string[]): string => {
+const linkifyHtml = (html: string, sources?: readonly LinkSource[]): string => {
     const doc = document.implementation.createHTMLDocument("");
     doc.body.innerHTML = html;
     return linkifyNode(doc.body, sources) ? doc.body.innerHTML : html;
@@ -197,7 +199,7 @@ describe("linkifyNode", () => {
 
 describe("linkifyNode with the sources", () => {
     const linked = (source: string): string[] => {
-        const result = linkifyHtml(source, [htmlSourceText(source)]);
+        const result = linkifyHtml(source, [htmlSource(source)]);
         return Array.from(new DOMParser().parseFromString(result, "text/html").querySelectorAll("a")).map(
             (anchor) => anchor.getAttribute("href") ?? ""
         );
@@ -232,6 +234,66 @@ describe("linkifyNode with the sources", () => {
         expect(linked(source)).toEqual([]);
     });
 
+    // rspamd 4.3.3 extracts "https://a.example/x" of each.
+    it.each([
+        "<div>https://a.example/x</div><div>text</div>",
+        '<div dir="ltr">https://a.example/x</div><div class="gmail_quote">On Monday</div>',
+        "<p>https://a.example/x</p><p>text</p>",
+        "https://a.example/x<br>text",
+        "https://a.example/x<BR />text",
+        "<div><b>https://a.example/x</b></div><div><b>text</b></div>",
+        "<table><tr><td>https://a.example/x</td><td>text</td></tr></table>",
+        "<div>text</div><div>https://a.example/x</div>",
+        "<style>p{color:red}</style><p>https://a.example/x</p><p>text</p>",
+        "<style>p{display:inline}</style>https://a.example/x<br>text",
+    ])("should link a URL that a line break ends: %s", (source) => {
+        expect(linked(source)).toEqual(["https://a.example/x"]);
+    });
+
+    // rspamd 4.3.3 extracts "https://a.examplex.test" of each.
+    it.each([
+        "<b>https://a.example</b>x.test",
+        "<ul><li>https://a.example</li><li>x.test</li></ul>",
+        "<span>https://a.example</span></br><span>x.test</span>",
+        "<span>https://a.example</span></hr><span>x.test</span>",
+        '<div style="display:inline">https://a.example</div><div style="display:inline">x.test</div>',
+        "<style>div{display:inline}</style><div>https://a.example</div><div>x.test</div>",
+        "<style>div{d\\69 splay:inline}</style><div>https://a.example</div><div>x.test</div>",
+        "<div>https://a.example</div><div>x.test</div><style>div{display:inline}</style>",
+        "<b>https://a.example</b><!--<br>--><b>x.test</b>",
+        "<b>https://a.example</b><style><br></style><b>x.test</b>",
+        "<b>https://a.example</b><title></titlex><br></title><b>x.test</b>",
+        '<b>https://a.example</b><i title="<br>">x.test</i>',
+        "<b>https://a.example</b><b>&#3</b><b>2;x.test</b>",
+        "<b>https://a.example</b><!-- --!>x.test",
+        "<b>https://a.example</b><!-- --!>x.test<br>-->",
+        "<b>https://a.example</b><!--->x.test<br>-->",
+        "<b>https://a.example</b><i '>x.test<br>'>",
+    ])("should not link a URL rspamd reads with the text after it: %s", (source) => {
+        expect(linked(source)).toEqual([]);
+    });
+
+    it("should leave out the content of a style element", () => {
+        // rspamd 4.3.3 extracts "https://a.example/phttps://b.example".
+        const source = "https://a.example/p<style> p{color:red} </style><b>https://b.example</b><br>text";
+        expect(linked(source)).toEqual([]);
+        expect(linkifyHtml(source.replace("<br>", ""))).not.toContain("<a ");
+    });
+
+    it.each([
+        "<b>https://a.example</b></th>text",
+        "<div>https://a.example:80</div><div>text</div>",
+        "<b>https://a.example</b><noscript><br></noscript>text",
+        '<b>https://a.example</b><div title="a&amp;b">text</div>',
+    ])("should not link a URL whose end is in doubt: %s", (source) => {
+        expect(linked(source)).toEqual([]);
+    });
+
+    it("should not take a private use character for a joint", () => {
+        const source = "<b>https://a.example</b>x.test https://a.exa&#xE000;mple y";
+        expect(linked(source)).not.toContain("https://a.example");
+    });
+
     it("should read the sources as text", () => {
         expect(htmlSourceText("a<b>c</b>&lt;d&gt;<!--e-->f&amp;g")).toBe("a\nc\n<d>\nf&g");
     });
@@ -264,6 +326,23 @@ describe("linkifyNode in linear time", () => {
 
     it("should check many URLs against a long source", () => {
         const html = "<p>" + Array.from({ length: 2_000 }, (_, i) => `https://a${i}.example`).join(" ") + "</p>";
-        fast(() => linkifyHtml(html, ["x".repeat(5_000_000)]));
+        const text = "x".repeat(5_000_000);
+        fast(() => linkifyHtml(html, [{ text, joined: text }]));
+    });
+
+    // 10 MB, the default limit of an incoming message: a pattern overflowed the stack.
+    it.each(['""', "x"])("should read one long tag of %s", (content) => {
+        const source = `a<a ${content.repeat(10_000_000 / content.length)}>b`;
+        expect(htmlSource(source)).toEqual({ text: "a\nb", joined: "" });
+    });
+
+    it.each(["a ", "a=1 ", "a ='b'\n", " ", "a", '"" '])("should check a tag of many %j", (content) => {
+        fast(() => htmlSource(`<a ${content.repeat(990_000 / content.length)}<>b`));
+        fast(() => htmlSource(`<a ${content.repeat(990_000 / content.length)}>b`));
+    });
+
+    it("should read many raw text elements", () => {
+        fast(() => htmlSource("<title>".repeat(100_000)));
+        fast(() => htmlSource("<title></title>".repeat(50_000)));
     });
 });

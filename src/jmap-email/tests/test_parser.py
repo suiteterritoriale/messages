@@ -3134,14 +3134,15 @@ class TestBufferOverflowShapeRegressions:
 
     def test_cert_1998_long_filename_in_content_disposition(self):
         """CERT CA-1998-10 (Netscape/Pine/OE): a long
-        ``filename="A"*1_000_000`` in Content-Disposition triggered
+        ``filename="A"*900_000`` in Content-Disposition triggered
         buffer overflows across multiple MUAs. Python is memory-safe
         but our sanitizer must truncate to a sane length and the
-        basename must not be the entire 1 MB string.
+        basename must not be the entire string. From 1 MB, the part is
+        past ``max_mime_header_bytes`` and has no name.
 
         Source: CERT/CC CA-1998-10
         """
-        big_filename = b"A" * 1_000_000
+        big_filename = b"A" * 900_000
         raw = (
             b"From: a@b.com\r\n"
             b'Content-Type: multipart/mixed; boundary="B"\r\n'

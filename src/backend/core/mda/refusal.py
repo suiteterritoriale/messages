@@ -72,11 +72,13 @@ _REPEATED_MIME_HEADER_DETAILS = {
 }
 
 # Parts past jmap_email's ``max_mime_nesting_depth`` or ``max_mime_parts``
-# are not shown; past rspamd's 10000 parts, carried messages included, the
-# next ones were not scanned. No real mail comes near either.
+# are not shown, nor those past its ``max_mime_header_bytes``; past rspamd's
+# 10000 parts, carried messages included, the next ones were not scanned. No
+# real mail comes near any of them.
 _MIME_LIMIT_DETAILS = {
     "MimeNestingLimitDefect": "Multiparts are nested too deep",
     "MimePartLimitDefect": "The message has too many MIME parts",
+    "MimeHeaderLimitDefect": "The MIME headers are too long",
 }
 
 # A header allowed once, repeated: From, or any other.
@@ -151,8 +153,8 @@ def header_refusal(
     - a Content-Type, Content-Transfer-Encoding or boundary repeated with
       another value, at any depth;
     - a NUL in a MIME header;
-    - multiparts nested deeper, or more parts, than jmap_email reads, or
-      more parts than rspamd scans.
+    - multiparts nested deeper, more parts, or longer MIME headers in the
+      parts than jmap_email reads, or more parts than rspamd scans.
 
     Each is a defect of ``REFUSABLE_DEFECTS``, refused unless in
     ``accepted``; a repeated header is ``DuplicateFromDefect`` for From,

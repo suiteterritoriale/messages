@@ -145,13 +145,14 @@ def _readings(params: list[_Param], base: bytes) -> tuple[list[str | None], bool
     twice."""
     own = [p for p in params if p.attribute.partition(b"*")[0] == base]
     twice = len({p.attribute for p in own}) != len(own)
+    plain: list[str | None] = []
     readings: list[str | None] = []
     pieces: dict[int, _Param] = {}
     for param in own:
         rest = param.attribute[len(base) :]
         piece = _PIECE.fullmatch(rest)
         if not rest:
-            readings.insert(0, _plain(param.value))
+            plain.append(_plain(param.value))
         elif rest == b"*":
             readings.append(_extended(param))
         elif piece and int(piece[1]) not in pieces:
@@ -160,7 +161,7 @@ def _readings(params: list[_Param], base: bytes) -> tuple[list[str | None], bool
             readings.append(None)
     if pieces:
         readings.append(_pieces(pieces))
-    return readings, twice
+    return plain + readings, twice
 
 
 def _name(field: _Field | None, base: bytes) -> str | None:

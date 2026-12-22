@@ -107,7 +107,7 @@ class SubmitRawEmailView(APIView):
                 {"detail": "X-Rcpt-To header is empty."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        # Each entry becomes a Contact and an envelope recipient as written.
+        # Each entry becomes a Correspondent and an envelope recipient as written.
         if not all(is_valid_addr_spec(addr) for addr in recipient_emails):
             return Response(
                 {"detail": "X-Rcpt-To holds an invalid address."},

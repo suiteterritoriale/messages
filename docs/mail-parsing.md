@@ -35,7 +35,9 @@ shows within what a spam filter scanned.
 | Autolinking | frontend `thread-message/renderers/linkify.ts` |
 | Shown HTML: sanitized nodes, copied into the frame, never parsed again | frontend `thread-message/renderers/text_html.ts`, `thread-message-body.tsx` |
 | Links only with a scheme, or to a fragment | frontend `thread-message/renderers/text_html.ts` |
-| A Drive attachment list taken out as whole nodes | frontend `utils/mail-helper.tsx` |
+| Images only with consent and through the proxy, no other URL loaded | frontend `thread-message/renderers/text_html.ts`, `css-urls.ts` |
+| A Drive attachment list taken out as whole nodes, when it links to the configured Drive | frontend `utils/mail-helper.tsx` |
+| Quoted replies found in linear time | frontend `utils/unquote-message/matcher.ts` |
 | rspamd made to read as the app reads | [rspamd patches](#rspamd-patches) |
 | Checking the app against rspamd | `make rspamd-diff-jmap-email`, [rspamd-diff](../src/jmap-email/tools/rspamd-diff/README.md) |
 | Checking the app against mail-parser | `make mailparser-diff-jmap-email`, [mailparser-diff](../src/jmap-email/tools/mailparser-diff/README.md) |
@@ -48,9 +50,10 @@ with `550 5.7.1 Message not RFC 5322 compliant: duplicate headers` (or
 `malformed headers`), or `554` past jmap-email's MIME limits. Imported
 mail is kept. Other defects are never refused.
 
-A message with more than 1000 header fields, or a header value over
-100 KiB (jmap-email `max_header_fields` and `max_header_value_bytes`), is
-not parsed at all: it is refused with `554 5.6.0 Message rejected by
+A message with more than 1000 header fields, a header value over 100 KiB
+or over 1 MB of `Content-*` headers of its own (jmap-email
+`max_header_fields`, `max_header_value_bytes` and `max_mime_header_bytes`)
+is not parsed at all: it is refused with `554 5.6.0 Message rejected by
 delivery agent`, and an import counts it as unparseable.
 
 `MESSAGES_INBOUND_ACCEPTED_DEFECTS` ([env.md](./env.md)) accepts some of
@@ -93,4 +96,5 @@ dropped: decoders read what follows each their own way. The MPA's rspamd
 stops there too through `rspamd-base64-padding.patch`. A stock rspamd
 reads on, so it scans bytes the reader does not see, and may glue the
 footer to the last line (a link `evil.com` scanned as
-`evil.comx.example`).
+`evil.comx.example`). An attachment read so is served as it was read, with
+a notice that it may be incomplete (`isTruncated` in the API).

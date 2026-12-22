@@ -48,8 +48,8 @@ class ParseOptions:
     Pass an instance to :func:`jmap_email.parse_email` or
     :func:`jmap_email.parse_addresses` via the ``options=`` keyword.
     Excess input is silently truncated and a WARNING is logged, except
-    for ``max_header_value_bytes`` and ``max_header_fields``, which
-    **reject** the message.
+    for ``max_header_value_bytes``, ``max_header_fields`` and
+    ``max_mime_header_bytes``, which **reject** the message.
 
     Attributes
     ----------
@@ -92,6 +92,16 @@ class ParseOptions:
         Each field costs work and memory: 10 MB of short fields took
         seconds and a gigabyte. Real mail holds about 130 at most.
         Default: 1000.
+    max_mime_header_bytes : int
+        Maximum octets of ``Content-*`` values in a whole message: its own,
+        those of its parts and those of the messages it carries. A message
+        whose own are longer is **rejected** (``parse_email`` returns
+        ``None``); a part past it, and the parts after it, are not read
+        (``MimeHeaderLimitDefect`` and ``MalformedPartHeaderDefect``). In a
+        carried message it is ``MimePartLimitDefect``: its parts can no
+        longer be counted. Parsing these values costs up to about 2 s
+        and 200 MB per megabyte. Real mail holds a few hundred per part.
+        Default: 1 000 000.
     max_address_list_bytes : int
         Maximum byte-length of an address-list value handed to
         :func:`jmap_email.parse_addresses`. Cap protects against the
@@ -130,6 +140,7 @@ class ParseOptions:
     max_mime_parts: int = 1000
     max_header_value_bytes: int = 102_400
     max_header_fields: int = 1000
+    max_mime_header_bytes: int = 1_000_000
     max_address_list_bytes: int = 100_000
     # 256 = RFC 8621 §4.1.4 ceiling for ``preview`` (a hard MUST NOT).
     max_preview_chars: int = 256

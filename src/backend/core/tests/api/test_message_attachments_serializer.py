@@ -4,6 +4,7 @@ parts."""
 from unittest.mock import Mock
 
 import pytest
+from jmap_email import parse_email
 
 from core.api.serializers import MessageSerializer
 
@@ -60,6 +61,28 @@ def test_get_attachments_passes_the_content_type_through(content_type, expected)
         [{"name": None, "size": 1, "type": content_type}]
     )
     assert result[0]["name"] == expected
+
+
+@pytest.mark.parametrize(
+    ("data", "content", "is_truncated"),
+    [
+        pytest.param(b"aGVsbG8=", b"hello", False, id="whole"),
+        pytest.param(b"aGVsbG8=\r\nd29ybGQ=", b"hello", True, id="data-after-padding"),
+    ],
+)
+def test_get_attachments_tells_a_file_cut_short(data, content, is_truncated):
+    """The parser reads base64 up to its padding: what it left out is told."""
+    [parsed] = parse_email(
+        b"From: a@example.com\r\nContent-Type: application/pdf\r\n"
+        b"Content-Disposition: attachment; filename=a.pdf\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n" + data + b"\r\n"
+    )["attachments"]
+    assert parsed["content"] == content
+
+    [result] = _serialize_parsed_attachments([parsed])
+    assert result["isTruncated"] is is_truncated
+    assert result["isEncodingProblem"] is False
+    assert result["size"] == len(content)
 
 
 @pytest.mark.parametrize("field", ["textBody", "htmlBody"])

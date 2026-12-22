@@ -228,8 +228,9 @@ def _names_multipart(part: _Part) -> bool:
 
 class _Tree:
     """The body a message's parts are cut from, the lines of it a reader
-    may take as delimiters (found once, when there is a multipart), and how
-    many parts were made."""
+    may take as delimiters (found once, when there is a multipart), how
+    many parts were made, and how many octets of ``Content-*`` values may
+    still be read."""
 
     def __init__(self, body: bytes, options: ParseOptions):
         self.body = body
@@ -237,6 +238,16 @@ class _Tree:
         # The message is one, as the walks over the parts count it.
         self.parts = 1
         self.lines: multipart.Lines | None = None
+        self.mime_header_bytes = options.max_mime_header_bytes
+
+    def may_read(self, fields: list[tuple[str, str]]) -> bool:
+        """Count the ``Content-*`` values of ``fields`` against
+        ``max_mime_header_bytes``. False once over it."""
+        # Stored with one character per octet (``stored_field``).
+        self.mime_header_bytes -= sum(
+            len(value) for name, value in fields if name.lower().startswith("content-")
+        )
+        return self.mime_header_bytes >= 0
 
 
 def _fill(
@@ -255,8 +266,8 @@ def _fill(
     A multipart part has no parts, its content not shown as an attachment
     or otherwise, past ``max_mime_nesting_depth`` or ``max_mime_parts``, or
     when its boundary does not read (``multipart.boundary``). A part whose
-    header section does not read (``multipart.part_section``) is an empty
-    attachment of unknown type.
+    header section does not read (``multipart.part_section``), or past
+    ``max_mime_header_bytes``, is an empty attachment of unknown type.
 
     A leaf is ``undecodable`` when rspamd may decode it and we do not: a
     ``Content-Transfer-Encoding`` not read here, or none and data that looks
@@ -358,7 +369,12 @@ def _fill(
         section = multipart.part_section(
             tree.body, part_start, part_end, tree.options.max_header_fields
         )
+        limited = section.alike and not tree.may_read(section.fields)
+        if limited:
+            section = multipart.PartSection([], part_start, False)
         child = _part_with_fields(section.fields)
+        if limited:
+            child.structure_defects.append("MimeHeaderLimitDefect")
         if not section.alike:
             child.structure_defects.append("MalformedPartHeaderDefect")
             child.media = multipart.OPAQUE
@@ -391,11 +407,14 @@ def _read_message(
     """The MIME tree of ``raw`` and the defects of its header section.
 
     The header section is read by ``read_header_section``; the body is split
-    by ``_fill``.
+    by ``_fill``, unless the message's own fields are past
+    ``max_mime_header_bytes`` (``MimeHeaderLimitDefect``).
     """
     fields, body, section_defects = read_header_section(raw, options.max_header_fields)
     message = _part_with_fields(fields)
     message.tree = _Tree(body, options)
+    if not message.tree.may_read(fields):
+        return message, [*section_defects, "MimeHeaderLimitDefect"]
     _fill(message, message.tree, 0, len(body), 0)
     return message, section_defects
 
@@ -1602,11 +1621,13 @@ _RSPAMD_MAX_NESTED = 64
 
 
 class _Count:
-    """What ``_count_parts`` may still count and decode."""
+    """What ``_count_parts`` may still count, decode, and read of
+    ``Content-*`` values."""
 
-    def __init__(self, parts: int, decoded: int):
+    def __init__(self, parts: int, decoded: int, mime_header_bytes: int):
         self.parts = parts
         self.decoded = decoded
+        self.mime_header_bytes = mime_header_bytes
 
 
 def _rspamd_part_limit_reached(message: _Part) -> bool:
@@ -1618,12 +1639,13 @@ def _rspamd_part_limit_reached(message: _Part) -> bool:
     delivery reports it reads as text too: that only counts more). One
     not encoded is split in the body it is in, so nesting costs no new
     pass. One we do not decode (``_Part.undecodable``), damaged
-    quoted-printable, or decoding more than three times the size of
-    ``message``, counts as reaching the limit. Base64 shrinks by a
-    quarter, so carried messages in base64 decode to less than that,
+    quoted-printable, decoding more than three times the size of
+    ``message``, or ``Content-*`` values past what ``message`` left of
+    ``max_mime_header_bytes``, counts as reaching the limit. Base64 shrinks
+    by a quarter, so carried messages in base64 decode to less than that,
     however nested."""
     tree = cast(_Tree, message.tree)
-    left = _Count(_RSPAMD_MAX_PARTS, 3 * len(tree.body))
+    left = _Count(_RSPAMD_MAX_PARTS, 3 * len(tree.body), tree.mime_header_bytes)
     _count_parts(message, tree, left, 0, owned=False)
     return left.parts <= 0
 
@@ -1671,6 +1693,7 @@ def _count_parts(
         start, end = 0, len(decoded)
     if owned:
         part.raw_body = b""
+        part.set_payload("")
     # The header section ends at the first empty line, at the latest.
     lf = tree.body.find(b"\n\n", start, end)
     cut = end if lf < 0 else lf + 2
@@ -1688,10 +1711,17 @@ def _count_parts(
             tree.options,
             max_mime_parts=left.parts,
             max_mime_nesting_depth=_RSPAMD_MAX_NESTED - depth,
+            max_mime_header_bytes=left.mime_header_bytes,
         ),
     )
     inner.tree.lines = tree.lines
-    _fill(inner, inner.tree, cut - len(rest), end, 0)
+    if inner.tree.may_read(fields):
+        _fill(inner, inner.tree, cut - len(rest), end, 0)
+    left.mime_header_bytes = inner.tree.mime_header_bytes
+    if left.mime_header_bytes < 0:
+        # The parts of what was not read are unknown.
+        left.parts = 0
+        return
     _count_parts(inner, inner.tree, left, depth + 1, owned=True)
 
 
@@ -2779,6 +2809,12 @@ def _parse_email(
                 options.max_header_fields,
             )
             return None
+        if "MimeHeaderLimitDefect" in section_defects:
+            logger.warning(
+                "parse_email: Content-* headers exceed %d bytes; returning None",
+                options.max_mime_header_bytes,
+            )
+            return None
 
         # Extract all headers, normalizing keys to lowercase. We use
         # ``raw_items()`` rather than ``items()`` to get the *raw*
@@ -2904,19 +2940,23 @@ def _parse_email(
         jmap_reply_to = _addrs("reply-to")
         # RFC 5322 allows one Reply-To. Of several, rspamd reads the first,
         # other readers may take another: they are shown only when they
-        # agree, else none is (a reply goes to the sender).
+        # agree, else none is (a reply goes to the sender). Those written
+        # otherwise are compared within ``max_address_list_bytes`` in all:
+        # past it, they count as different.
         reply_tos = raw_addr_headers.get("reply-to", [])
-        conflicting_reply_to = len(reply_tos) > 1 and any(
-            _parse_address_fields([value], options)[0]
-            != _parse_address_fields([reply_tos[0]], options)[0]
-            for value in reply_tos[1:]
-        )
-        if conflicting_reply_to:
-            jmap_reply_to = []
-        elif len(reply_tos) > 1:
-            jmap_reply_to = _jmap_addresses(
-                _parse_address_fields([reply_tos[0]], options)[0]
+        conflicting_reply_to = False
+        if len(reply_tos) > 1:
+            first, *others = dict.fromkeys(reply_tos)
+            shown = _parse_address_fields([first], options)[0]
+            conflicting_reply_to = bool(others) and (
+                sum(len(_octets(value)) for value in (first, *others))
+                > options.max_address_list_bytes
+                or any(
+                    _parse_address_fields([value], options)[0] != shown
+                    for value in others
+                )
             )
+            jmap_reply_to = [] if conflicting_reply_to else _jmap_addresses(shown)
         jmap_to = _addrs("to")
         jmap_cc = _addrs("cc")
         jmap_bcc = _addrs("bcc")

@@ -6,8 +6,10 @@
  */
 
 import DomPurify from "dompurify";
+import { blockCssUrls, isInlineUrl } from "./css-urls";
 import { getFirstSrcsetUrl, parseDimension, XLINK_NAMESPACE } from "./utils";
 
+const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
 const MATHML_NAMESPACE = "http://www.w3.org/1998/Math/MathML";
 
 /** Options for handling external images. */
@@ -33,6 +35,36 @@ export function hasSchemeOrFragment(url: string): boolean {
     return SCHEME_OR_FRAGMENT.test(url.slice(start).replace(/[\t\n\r]/g, ""));
 }
 
+/**
+ * Take out of `node` what loads a URL without being the `src` of an `img`,
+ * the only one that goes through the consent and the image proxy. The CSP of
+ * the frame lets the URLs of the app through: in the mobile app, one of them
+ * fetches any other.
+ */
+function removeLoadedUrls(node: Element): void {
+    const isLink = node.localName === "a" || node.localName === "area";
+    for (const attribute of Array.from(node.attributes)) {
+        const { localName, value } = attribute;
+        if (localName === "href" && isLink) continue;
+        const isLoaded = localName === "href" || localName === "background" || localName === "poster"
+            || (localName === "src" && node.localName !== "img");
+        if (isLoaded) {
+            if (!isInlineUrl(value)) node.removeAttributeNode(attribute);
+        } else if (localName === "style" || node.namespaceURI !== HTML_NAMESPACE) {
+            // CSS, as many SVG attributes are.
+            attribute.value = blockCssUrls(value);
+        }
+    }
+    if (node.localName === "style") {
+        // The browser reads its text nodes only, not those of an element in it.
+        const css = Array.from(node.childNodes)
+            .filter((child) => child.nodeType === Node.TEXT_NODE || child.nodeType === Node.CDATA_SECTION_NODE)
+            .map((child) => (child as Text).data)
+            .join("");
+        const safe = blockCssUrls(css);
+        if (safe !== css) node.textContent = safe;
+    }
+}
 
 /**
  * Sanitize HTML content, resolve its cid: images and handle external images
@@ -78,6 +110,8 @@ export function sanitizeTextHtml(
             node.removeAttributeNS(XLINK_NAMESPACE, "href");
         }
 
+        removeLoadedUrls(node);
+
         // Handle images: pixel tracker removal, CID resolution, external image handling
         if (node.tagName === "IMG") {
             const imageNode = node as HTMLImageElement;
@@ -120,20 +154,28 @@ export function sanitizeTextHtml(
                 imageNode.removeAttribute("sizes");
             }
 
-            const src = imageNode.getAttribute("src");
+            // As the URL parser reads it.
+            const src = imageNode.getAttribute("src")?.replace(/^[\0- ]+|[\t\n\r]/g, "");
+            if (src === undefined || isInlineUrl(src)) return;
 
             // Transform CID references to blob URLs
-            if (src && src.startsWith("cid:") && cidToBlobUrlMap.size > 0) {
-                const cid = src.substring(4); // Remove 'cid:' prefix
-                const blobUrl = cidToBlobUrlMap.get(cid);
+            if (/^cid:/i.test(src)) {
+                const blobUrl = cidToBlobUrlMap.get(src.substring(4)); // Remove 'cid:' prefix
                 if (blobUrl) {
                     imageNode.setAttribute("src", blobUrl);
                 }
                 return;
             }
 
+            // A URL of the app, or of a scheme no image has. The alternative
+            // text stays.
+            if (!/^https?:/i.test(src)) {
+                imageNode.removeAttribute("src");
+                return;
+            }
+
             // Handle external images
-            if (src?.startsWith("http") && externalImageOptions) {
+            if (externalImageOptions) {
                 externalImageOptions.onExternalImageDetected();
 
                 if (!externalImageOptions.canDisplayExternalImages || !externalImageOptions.displayExternalImages) {

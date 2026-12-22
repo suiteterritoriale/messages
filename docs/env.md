@@ -44,7 +44,7 @@ Variables holding a secret can also be read from a file, which suits Docker/Kube
 | Encryption keys | `SALT_KEY`, `MESSAGES_BLOBS_ENCRYPT_KEYS`, `OIDC_STORE_REFRESH_TOKEN_KEY` |
 | Authentication | `OIDC_RP_CLIENT_SECRET`, `KEYCLOAK_CLIENT_SECRET` |
 | Mail | `MTA_OUT_RELAY_PASSWORD`, `MTA_OUT_DIRECT_PROXIES`, `SPAM_CONFIG`, `MESSAGES_SELFCHECK_SECRET`, `MESSAGES_SELFCHECK_WEBHOOK_URL` |
-| Third-party services | `AI_API_KEY`, `CALDAV_DEFAULT_PASSWORD` |
+| Third-party services | `AI_API_KEY`, `CALDAV_DEFAULT_PASSWORD`, `CONTACTS_CHANNEL_API_KEY` |
 | Monitoring & API keys | `PROMETHEUS_API_KEY`, `METRICS_API_KEY` *(deprecated)*, `PROVISIONING_API_KEY` *(deprecated)* |
 | Push notifications | `PUSH_APNS_KEY`, `PUSH_FCM_CREDENTIALS`, `PUSH_VAPID_PRIVATE_KEY`, `PUSH_VAPID_PUBLIC_KEY` |
 
@@ -568,7 +568,7 @@ without redeploying the frontend (the flag is pulled from
 | `FEATURE_MAILDOMAIN_MANAGE_ACCESSES` | `True` | Allows managing mail domain accesses (create/delete). When `False`, those actions return 403. | Optional |
 | `FEATURE_MESSAGE_TEMPLATES` | `True` | Enables the "message templates" feature. When `False`, mailbox admins lose the `CAN_MANAGE_MESSAGE_TEMPLATES` ability and the related UI is hidden. | Optional |
 | `FEATURE_THREAD_SPLIT` | `True` | Enables "split thread" feature. When `False`, the split API action returns 404 and the frontend hides the menu entry. | Optional |
-| `FEATURE_THREAD_SNIPPET` | `False` | Shows a preview line of the latest message under each subject in the thread list. Snippets are a backfilled field: enable once `python manage.py reparse_messages --apply` has rebuilt the backlog, otherwise the list shows empty (or stale) previews. | Optional |
+| `FEATURE_THREAD_SNIPPET` | `False` | Shows a preview line of the latest message under each subject in the thread list. Snippets are a backfilled field: enable once `python manage.py reparse_messages --apply --limit 0` has rebuilt the backlog, otherwise the list shows empty (or stale) previews. | Optional |
 | `FEATURE_MAILDOMAIN_MANAGE_TOTP` | `False` | Enables the "Mandatory 2FA" (TOTP) toggle for mail domains. Requires the Keycloak identity-provider settings and `KEYCLOAK_TOTP_ROLE_ID`. | Optional |
 
 ### Business Logic

@@ -151,6 +151,9 @@ export const AttachmentItem = ({ attachment, isLoading = false, canDownload = tr
                                         {...(shouldDownloadNatively
                                             ? { onClick: triggerNativeDownload }
                                             : { href: downloadUrl, download: attachment.name })}
+                                        // Another origin, where `download` has no effect: the
+                                        // link would replace the app.
+                                        {...(isDriveFile(attachment) && { target: "_blank", rel: "noopener noreferrer" })}
                                     />
                                     {isAttachment(attachment) && <DriveUploadButton attachment={attachment} />}
                                 </>

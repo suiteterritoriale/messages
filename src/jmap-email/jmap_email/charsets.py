@@ -70,6 +70,54 @@ CHARSETS = {
     "iso-2022-jp": "iso2022_jp",
 }
 
+# Other labels rspamd reads with the converter of a label above.
+_ALIASES = {
+    "us-ascii": ["ansi_x3.4-1986", "iso-646-us", "iso646-us", "646"],
+    "utf-8": ["'utf-8'", "utf_8", "utf8mb4", "x-utf-8", "unicode-1-1-utf-8"],
+    "iso-8859-1": [
+        "iso8859-1",
+        "iso_8859-1",
+        "iso_8859-1:1987",
+        "iso88591",
+        "8859_1",
+        "latin-1",
+        "l1",
+        "cp819",
+    ],
+    "iso-8859-2": ["iso8859-2", "iso_8859-2", "latin2", "latin-2"],
+    "iso-8859-5": ["iso8859-5", "iso_8859-5"],
+    "iso-8859-7": ["iso8859-7", "iso_8859-7", "greek"],
+    "iso-8859-9": ["iso8859-9", "iso_8859-9", "latin5"],
+    "iso-8859-15": ["iso8859-15", "iso_8859-15", "iso885915", "latin9", "latin-9"],
+    "windows-1250": ["windows1250", "cp-1250", "x-cp1250"],
+    "windows-1251": ["windows1251", "cp-1251", "x-cp1251"],
+    "windows-1252": ["windows1252", "windows_1252", "cp-1252", "x-cp1252"],
+    "windows-1253": ["cp1253"],
+    "windows-1254": ["cp1254"],
+    "windows-1255": ["cp1255"],
+    "windows-1256": ["cp1256"],
+    "windows-1257": ["cp1257"],
+    "windows-1258": ["cp1258"],
+    "tis-620": ["tis620"],
+    "koi8-r": ["koi8r", "koi8_r", "koi8"],
+    "gb2312": ["gb-2312", "euc-cn", "csgb2312"],
+    "gb18030": ["gb-18030"],
+    "big5": ["big-5", "x-x-big5"],
+    "shift_jis": [
+        "shift-jis",
+        "sjis",
+        "x-sjis",
+        "ms_kanji",
+        "windows-31j",
+        "ms932",
+        "csshiftjis",
+    ],
+    "euc-kr": ["euckr", "ksc5601"],
+}
+CHARSETS |= {
+    alias: CHARSETS[label] for label, aliases in _ALIASES.items() for alias in aliases
+}
+
 _MULTIBYTE = frozenset(
     {"gb2312", "gbk", "gb18030", "cp950", "cp932", "euc_kr", "cp949"}
 )

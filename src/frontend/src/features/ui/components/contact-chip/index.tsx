@@ -81,7 +81,7 @@ export const ContactChip = ({ contact, status, displayOnlyEmail = false, display
                 deliveryStatus={deliveryStatusInfo}
                 deliveryActions={deliveryActions}
                 isUser={isUser}
-                isUntrustedSender={status === 'forged' || status === 'unverified'}
+                isUntrustedSender={status === 'forged' || status === 'unverified' || status === 'weak'}
             />
         </div>
     );

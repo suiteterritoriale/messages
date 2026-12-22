@@ -168,6 +168,57 @@ describe("layer 1 — remote images only load through the proxy", () => {
       { getProxiedUrl: () => null },
     )).not.toMatch(/<img/i);
   });
+
+  it.each(["HTTPS://e.example/a.png", " https://e.example/a.png", "ht\ntps://e.example/a.png"])(
+    "asks for consent for %j as the browser reads it", (src) => {
+      const html = `<img src="${src}" width="99" height="99">`;
+      expect(renderWithImages(html, { displayExternalImages: false })).not.toMatch(/<img/i);
+      expect(renderWithImages(html).toLowerCase()).toContain(`src="/proxy?url=${encodeURIComponent("https://e.example/a.png")}"`.toLowerCase());
+    });
+
+  // The URLs of the app: in the mobile app, the first one fetches any other.
+  it.each([
+    "/_capacitor_http_interceptor_?u=https://evil.example/p.gif", "//evil.example/p.gif", "\\\\evil.example\\p.gif",
+    "p.gif", "httpfoo", "blob:https://app.example/1",
+  ])("keeps no image at %j, but its text", (src) => {
+    const out = renderWithImages(`<img src="${src}" alt="Logo" width="99" height="99">`);
+    expect(out).not.toMatch(/src=/i);
+    expect(out).toContain('alt="Logo"');
+  });
+
+  it("keeps the inline images", () => {
+    const image = 'width="99" height="99"';
+    expect(renderWithImages(`<img src="data:image/png;base64,iVBO" ${image}>`)).toContain('src="data:image/png;base64,iVBO"');
+    expect(renderTextHtml(`<img src="cid:a@b" ${image}><img src="CID:c" ${image}>`, new Map([["a@b", "/blob/1"], ["c", "/blob/2"]])))
+      .toMatch(/src="\/blob\/1".*src="\/blob\/2"/);
+  });
+
+  const APP_URL = "/_capacitor_http_interceptor_?u=https://evil.example/p.gif";
+  it.each([
+    `<table background="${APP_URL}"><tr><td background="${APP_URL}">x</td></tr></table>`,
+    `<input type="image" src="${APP_URL}">`,
+    `<div style="background:url(${APP_URL})">x</div>`,
+    `<div style="background:u\\72l('${APP_URL}')">x</div>`,
+    `<style>p{background:url(${APP_URL})}</style><p>x</p>`,
+    `<svg><image href="${APP_URL}"/><image xlink:href="https://localhost${APP_URL}"/></svg>`,
+    `<svg><rect fill="url(${APP_URL})" filter="url(${APP_URL}#f)"/></svg>`,
+    `<svg><style>rect{fill:url(${APP_URL})}</style><rect/></svg>`,
+    `<svg><style>rect{fill:u<g>x</g>rl(${APP_URL})}</style><rect/></svg>`,
+    `<svg><style>rect{fill:<foreignObject><p>url(${APP_URL})</p></foreignObject>}</style><rect/></svg>`,
+  ])("keeps no loaded URL in %s", (html) => {
+    expect(renderWithImages(`<p>before</p>${html}`)).not.toMatch(/evil\.example/i);
+  });
+
+  it("keeps what loads nothing", () => {
+    for (const html of [
+      `<div style="background: url(data:image/gif;base64,R0lG)">x</div>`,
+      `<svg><rect fill="url(#g)"></rect></svg>`,
+      `<p>before</p><style>p{color:red}</style>`,
+    ]) {
+      expect(renderWithImages(html)).toBe(html);
+    }
+    expect(renderWithImages(`<svg><a href="https://e.example/">x</a></svg>`)).toContain('href="https://e.example/"');
+  });
 });
 
 describe("layer 2 — the frame contains what the sanitiser lets through", () => {
@@ -175,8 +226,8 @@ describe("layer 2 — the frame contains what the sanitiser lets through", () =>
    * These payloads survive DOMPurify on purpose: a message may legitimately
    * use inline styles, and stripping every layout property would mangle
    * ordinary mail. They are contained by the iframe instead — `position:
-   * fixed` resolves against the iframe viewport, forms cannot submit
-   * without `allow-forms`, and remote loads are refused by `img-src`.
+   * fixed` resolves against the iframe viewport, and forms cannot submit
+   * without `allow-forms`.
    *
    * Asserted so that if anyone moves this body out of the frame, or
    * loosens the sandbox/CSP, these become live vulnerabilities and this
@@ -185,8 +236,6 @@ describe("layer 2 — the frame contains what the sanitiser lets through", () =>
   it("documents that layout and form markup do survive sanitisation", () => {
     expect(render(`<div style="position:fixed;top:0">x</div>`)).toMatch(/position/i);
     expect(render(`<form action="//evil.example"><input name="pw"></form>`)).toMatch(/<input/i);
-    expect(render(`<table background="//evil.example/t.png"><tr><td>x</td></tr></table>`))
-      .toMatch(/background/i);
   });
 
   it("the mount is a sandboxed iframe that cannot run scripts, submit forms or navigate the app", async () => {
@@ -214,8 +263,7 @@ describe("layer 2 — the frame contains what the sanitiser lets through", () =>
     expect(src).toMatch(/"script-src 'none'"/);
     expect(src).toMatch(/"default-src 'none'"/);
     expect(src).toMatch(/"connect-src 'none'"/);
-    // Remote images only via our own origin/API — this is what stops a
-    // background attribute or a CSS url() leaking a read receipt.
+    // Remote images only via our own origin/API.
     expect(src).toMatch(/img-src 'self' data: \$\{getApiOrigin\(\)\}/);
   });
 });

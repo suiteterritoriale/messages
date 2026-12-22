@@ -4,6 +4,7 @@
 # pylint: disable=protected-access,unused-argument
 
 import base64
+import time
 from unittest.mock import patch
 
 from django.test import override_settings
@@ -322,6 +323,15 @@ class TestArcResultRealCrypto:
         assert out["trusted"] is False
         assert out["dnsfail"] is False
         verify.assert_not_called()
+
+    def test_white_space_runs_in_the_body_are_verified_in_linear_time(self):
+        """dkimpy's own regex takes 7 s for each run below."""
+        raw = self.SEALED + (b" " * 65_000 + b"x\r\n") * 10
+        start = time.process_time()
+        with patch("core.mda.arc.resolve_txt_values", return_value=[_PUBKEY_TXT]):
+            out = arc.arc_result(raw, {"relay.example"})
+        assert time.process_time() - start < 5.0
+        assert out["trusted"] is False
 
     def test_bare_cr_is_refused_unverified(self):
         """dkimpy and the parser displaying the message would read different

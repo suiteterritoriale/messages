@@ -29,10 +29,14 @@ and this project adheres to
   is set (off by default)
 - List the recipients refused at RCPT time for lack of a mailbox in a new
   "Refused recipients" tab of the domain admin panel, kept in Redis for
-  `MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS` (30), up to
-  `MESSAGES_REFUSED_RECIPIENTS_MAX_PER_DOMAIN` (300) per domain. The MTA now
+  `MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS`, up to
+  `MESSAGES_REFUSED_RECIPIENTS_MAX_PER_DOMAIN` (300) per domain. Off by
+  default (0 days): it keeps personal data, see `docs/env.md`. The MTA now
   sends the SMTP context (sender, client address, HELO) with each recipient
   check.
+- Suggest the contacts and groups of a Contacts instance as recipients, and
+  show and add them in the app, when `CONTACTS_BASE_URL` is set (off by
+  default). See `docs/contacts.md`
 - `inbound_auth: "native"` now evaluates SPF (RFC 7208) and DMARC (RFC 7489)
   locally, so it can flag forged mail without rspamd. SPF allows 30 DNS
   lookups like rspamd, instead of the RFC's 10. A trusted ARC sealer's
@@ -66,10 +70,18 @@ and this project adheres to
   the spam filter read it: a banner, a notice in place of the part, and an
   attachment marked not available and not forwarded. The API flags them
   with `isEncodingProblem`
+- Warn about an attachment that may be cut short (base64 data after its
+  padding is left out), under its name and when forwarding it. It can still be
+  opened. The API flags it with `isTruncated`
 
 ### Changed
 
 - Bump keycloak to 26.8.4 and Alpine to 3.25 in the Keycloak image
+- The backend is built with the in-tree `src/jmap-email`, no longer the PyPI
+  package. If you build `src/backend/Dockerfile` yourself, pass
+  `--build-context jmap-email=src/jmap-email`, or the build fails. The
+  published images need nothing
+- Bump keycloak to 26.8.3 and Alpine to 3.25 in the Keycloak image
 - Keycloak 26.8.2 rejects Admin REST API tokens without the `kc-admin-api`
   client scope: add it as a default scope to the service account client. The
   dev realm adds it to `rest-api`; an existing dev database needs a reset
@@ -163,12 +175,16 @@ and this project adheres to
 
 ### Removed
 
-- `manage.py backfill_thread_snippets`: use `reparse_messages --apply`
-- `manage.py backfill_postmark`: run it to completion on the previous
-  version before upgrading, or messages it did not reach lose their
-  sender-auth and processing banners. It counted a message whose blob it
-  could not read (logged `Failed to load blob content`) as done: set their
-  `postmark` to NULL and run it again
+- `manage.py backfill_thread_snippets`: use
+  `reparse_messages --apply --limit 0`
+- `manage.py backfill_postmark`, which should have been run after the upgrade
+  to 0.9.0. Only messages received before 0.9.0 need it: an instance that
+  started on 0.9.0 or later has nothing to do. If it was not run to
+  completion, do so before upgrading, or the messages it did not reach lose
+  their sender-auth and processing banners. Pass `--before` with the date of
+  the upgrade to 0.9.0, and a `--limit` above the default of 10000. It counted
+  a message whose blob it could not read (logged `Failed to load blob content`)
+  as done: set their `postmark` to NULL and run it again
 - The DSFR theme jar `dsfr-2.3.4.jar`. A realm that selected the `DSFR` theme
   must select `lst-dsfr` once after the upgrade
 - Automated DNS provisioning (`dns_provision` command, the admin "Provision DNS
@@ -231,6 +247,10 @@ and this project adheres to
   whole message
 - A plain text message keeps what follows its Drive attachment list (the
   signature, the quote)
+- A draft whose text holds the separator of the Drive attachments opens
+- The frontend image answers 404 for an asset it does not have, instead of
+  `index.html` cached for a year under its URL: during a rolling deploy, it
+  could leave a browser with a blank page
 - Collapsing the quotes of a message no longer moves the text between two
   of them after both
 - Autoreply date ranges are compared as instants, which was wrong in the hour
@@ -262,13 +282,30 @@ and this project adheres to
   From, ambiguous multiparts...). Imported mail is kept.
   `MESSAGES_INBOUND_ACCEPTED_DEFECTS` accepts some of them inbound. See
   `docs/mail-parsing.md`
+- Refuse a message with over 1 MB of `Content-*` headers: 10 MB of them took
+  over 10 s and 1.5 GB to parse. Nested forwarded messages no longer each
+  keep a copy of the message in memory
+- A message with much repeated white space no longer takes minutes to verify
+  or sign (DKIM, ARC), nor one repeating a `Content-Type` parameter or a long
+  `Reply-To` to parse
+- A crafted Drive attachment list, `srcset`, viewport height, text, quote
+  header or calendar invite in a message no longer freezes the browser tab. The
+  headers of quoted replies are found in linear time, no longer with regular
+  expressions
+- Remote images load only after consent and through the image proxy, whatever
+  names them (CSS, SVG, `background`...), in the mobile app and in print too
+- A Drive attachment card is shown only for links to the configured Drive
+- The name, photo and card of a contact are not shown for a sender that is
+  forged, unverified or signed with a weak key
 - A file whose name has no extension downloads as
   `application/octet-stream`, and the app warns about it
 - The message frame and its print show the nodes DOMPurify checked, never
   their HTML parsed again
 - A link with no scheme (`//host`, a path) is shown as text: rspamd checks
-  none. A Drive attachment list is taken out of a message as whole
-  nodes, never joining the text or the link around it
+  none. A URL written as text becomes a link only when rspamd extracts it with
+  the same host: not with a non-ASCII host, an `_` or a user name, nor followed
+  by a no-break space, `»` or `>`. A Drive attachment list is taken out of a
+  message as whole nodes, never joining the text or the link around it
 - `X-StMsg-*` headers in stored messages are no longer read, nor removed
   from received mail: verdicts come from `postmark` only, and the widget's
   Referer moves there. Stop the
@@ -279,9 +316,8 @@ and this project adheres to
 - Show only what rspamd 4.3.3 scanned: a part, name, charset or link
   readers may read otherwise is shown as an unnamed attachment, or not at
   all. Subjects and display names are on one line, without bidi controls.
-  `reparse_messages --apply` applies this to stored mail, the subjects of
-  sent mail aside. See
-  `docs/mail-parsing.md`
+  `reparse_messages --apply --limit 0` applies this to stored mail, the
+  subjects of sent mail aside. See `docs/mail-parsing.md`
 - The MPA image rebuilds ICU 76 with the fix for ICU-23165, and patches
   rspamd 4.3.3 to read invalid UTF-8 and base64 as the app does. A stock
   rspamd still works: see `docs/mail-parsing.md`

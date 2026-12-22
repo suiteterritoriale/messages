@@ -10,7 +10,7 @@ from django.conf import settings
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from dkim import DKIM, DKIMException, MessageFormatError, evaluate_pk
+from dkim import DKIM, DKIMException, MessageFormatError, canonicalization, evaluate_pk
 from dkim.canonicalization import CanonicalizationPolicy
 from dkim.util import InvalidTagValueList, parse_tag_value
 from sentry_sdk import capture_exception
@@ -55,6 +55,21 @@ MAX_RSA_EXPONENT_BITS = 256
 # with a few dozen h= entries. rspamd allows 1000 entries, too slow in Python.
 MAX_SIGNATURE_HEADER_BYTES = 8192
 MAX_SIGNED_HEADERS = 200
+
+_TRAILING_WHITE_SPACE_RE = re.compile(rb"(?<![\t ])[\t ]+\r\n")
+
+
+def _strip_trailing_whitespace(content: bytes) -> bytes:
+    """dkimpy's function, in linear time.
+
+    Its regex rescans a run of white space from each byte of it: 7 s for a
+    65 KB line of spaces, per signature, before the signature is checked.
+    """
+    return _TRAILING_WHITE_SPACE_RE.sub(b"\r\n", content)
+
+
+# For every DKIM and ARC body dkimpy canonicalizes, ``core.mda.arc`` included.
+canonicalization.strip_trailing_whitespace = _strip_trailing_whitespace
 
 
 def signature_too_costly(header_value: bytes, tags: dict | None) -> str | None:

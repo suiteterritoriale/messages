@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { useTranslation } from "react-i18next";
 import { Message } from "@/features/api/gen/models";
 import { copyMessageInto } from "@/features/layouts/components/thread-view/components/thread-message/renderers/utils";
+import { MESSAGE_IMG_SRC } from "@/features/layouts/components/thread-view/components/thread-message/thread-message-body";
 
 const formatContact = (c: { name?: string | null; email: string }) =>
     c.name ? `${c.name} <${c.email}>` : c.email;
@@ -41,12 +42,13 @@ const usePrint = () => {
                       The body is already DOMPurify-sanitized, but this is a bare
                       same-origin `window.open('')` with no other containment.
                       This CSP is the backstop: scripts/objects cannot run even if
-                      sanitization ever regresses, while the images and inline
-                      styles the print layout needs are still allowed.
+                      sanitization ever regresses, while the inline styles the
+                      print layout needs are still allowed, and the images the
+                      message is shown with.
                     */}
                     <meta
                         httpEquiv="Content-Security-Policy"
-                        content="default-src 'none'; img-src 'self' data: blob: https:; style-src 'unsafe-inline'; font-src 'self' data:"
+                        content={`default-src 'none'; ${MESSAGE_IMG_SRC}; style-src 'unsafe-inline'; font-src 'self' data:`}
                     />
                     <meta charSet="utf-8" />
                     <title>{message.subject ?? ''}</title>

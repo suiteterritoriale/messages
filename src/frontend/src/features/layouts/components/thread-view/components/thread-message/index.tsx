@@ -104,12 +104,12 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
                 const partType = part?.type || "text/html";
                 const partId = part?.partId || "";
                 if (partType === "text/html") {
-                    allDriveAttachments.push(...MailHelper.getDriveAttachmentsFromHtmlBody(content));
+                    allDriveAttachments.push(...MailHelper.getDriveAttachmentsFromHtmlBody(content, config.DRIVE.file_url));
                 }
                 return { partId, type: partType, content, isEncodingProblem: part?.isEncodingProblem };
             });
             return [processedParts, allDriveAttachments] as const;
-        }, [message.htmlBody]);
+        }, [message.htmlBody, config.DRIVE.file_url]);
 
         // Process text body parts
         const processedTextBody = useMemo(() => {
@@ -121,10 +121,10 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
                 const partType = part?.type || "text/plain";
                 const partId = part?.partId || "";
                 // Extract and process drive attachment URLs from text content
-                const [content] = MailHelper.extractDriveAttachmentsFromTextBody(partContent);
+                const [content] = MailHelper.extractDriveAttachmentsFromTextBody(partContent, config.DRIVE.file_url);
                 return { partId, type: partType, content, isEncodingProblem: part?.isEncodingProblem };
             });
-        }, [message.textBody]);
+        }, [message.textBody, config.DRIVE.file_url]);
 
         // Determine which body parts to render (prefer HTML if available)
         const bodyPartsToRender = processedHtmlBody.length > 0 ? processedHtmlBody : processedTextBody;
@@ -137,7 +137,8 @@ export const ThreadMessage = forwardRef<HTMLSpanElement, ThreadMessageProps>(
             // attachments, marked as not available.
             const isInvite = (att: Attachment) => isCalendarMime(att.type) && !att.isEncodingProblem;
             const calendar = message.attachments.filter(isInvite);
-            const regular = message.attachments.filter((att) => !isInvite(att));
+            // One cut short is listed too, for its notice.
+            const regular = message.attachments.filter((att) => !isInvite(att) || att.isTruncated);
             // Dedupe by sha256 when available; fall back to a name+size key
             // so distinct files with missing/empty hashes don't collapse.
             const seenKeys = new Set<string>();

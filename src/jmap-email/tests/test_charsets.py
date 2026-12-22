@@ -39,6 +39,11 @@ class TestCodec:
             ("Shift_JIS", "cp932"),
             ("big5", "cp950"),
             ("iso-2022-jp", "iso2022_jp"),
+            ("ISO8859-1", "latin-1"),
+            ("iso_8859-15", "iso8859-15"),
+            ("'utf-8'", charsets.UTF8),
+            ("cp1256", "cp1256"),
+            ("x-sjis", "cp932"),
         ],
     )
     def test_known(self, label, codec):
@@ -46,7 +51,22 @@ class TestCodec:
 
     @pytest.mark.parametrize(
         "label",
-        ["x-bogus", "utf-16", "utf-7", "iso-2022-kr", "hz-gb-2312", "euc-jp", "ibm437"],
+        [
+            "x-bogus",
+            "utf-16",
+            "utf-7",
+            "iso-2022-kr",
+            "hz-gb-2312",
+            "euc-jp",
+            "ibm437",
+            # Not aliases for rspamd: unknown to it, or read with another
+            # converter than windows-1252, gb2312, shift_jis or big5.
+            "win-1252",
+            "ansi",
+            "gb_2312-80",
+            "cp932",
+            "cp950",
+        ],
     )
     def test_not_read(self, label):
         assert charsets.codec(label) is None

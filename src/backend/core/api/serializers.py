@@ -1014,12 +1014,20 @@ class AttachmentSerializer(serializers.ModelSerializer):
         help_text="The content is withheld: it was not read as the spam filter "
         "read it, and the attachment downloads empty."
     )
+    isTruncated = serializers.SerializerMethodField(
+        help_text="The content may be incomplete: base64 data following its "
+        "padding is left out."
+    )
 
     def get_sha256(self, obj):
         """Convert binary SHA256 to hex string."""
         return obj.sha256.hex() if obj.sha256 else None
 
     def get_isEncodingProblem(self, obj) -> bool:  # pylint: disable=invalid-name,unused-argument
+        """An uploaded attachment is stored as given."""
+        return False
+
+    def get_isTruncated(self, obj) -> bool:  # pylint: disable=invalid-name,unused-argument
         """An uploaded attachment is stored as given."""
         return False
 
@@ -1034,6 +1042,7 @@ class AttachmentSerializer(serializers.ModelSerializer):
             "created_at",
             "cid",
             "isEncodingProblem",
+            "isTruncated",
         ]
         read_only_fields = fields
 
@@ -1547,6 +1556,8 @@ class MessageSerializer(serializers.ModelSerializer):
                         "cid": attachment.get("cid"),
                         "sha256": attachment.get("sha256"),
                         "isEncodingProblem": bool(attachment.get("isEncodingProblem")),
+                        "isTruncated": "Base64DataAfterPaddingDefect"
+                        in attachment.get("_ext", {}).get("defects", ()),
                     }
                 )
             return stripped_attachments

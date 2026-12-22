@@ -76,6 +76,17 @@ describe("AttachmentList", () => {
         }));
     });
 
+    it.each([
+        ["invoice.pdf", "This file may be incomplete: its end could not be read safely."],
+        ["invoice", "This file may be incomplete: its end could not be read safely. This file has no extension. Only open it if you trust the sender."],
+    ])("warns about %s cut short, still served", (name, notice) => {
+        render(null, { ...ATTACHMENT, name, isTruncated: true });
+
+        expect(attachmentItem).toHaveBeenCalledWith(expect.objectContaining({
+            canDownload: true, canPreview: true, variant: "default", notice,
+        }));
+    });
+
     it("gives a Drive file no extension warning", () => {
         const driveFile = { id: "1", url: "https://drive.test/1", name: "invoice", size: 10, type: "", created_at: "2026-01-01" };
         act(() => root.render(<AttachmentList attachments={[driveFile]} />));

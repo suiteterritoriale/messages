@@ -589,45 +589,65 @@ class MailHelper {
     }
 
     /**
-     * Extract drive attachments from a draft.
+     * Extract drive attachments from a draft: a separator followed by a JSON
+     * array up to the end (`attachDriveAttachmentsToDraft`). Any other
+     * separator is text of the draft, or of a message it quotes.
      */
     static extractDriveAttachmentsFromDraft(draft: string = ''): [string, DriveFile[]] {
-        const [draftBody, driveAttachments = '[]'] = draft.split(new RegExp(`${ATTACHMENT_SEPARATORS.join('|')}`, 's'));
-        let attachments = [];
-        try {
-            attachments = JSON.parse(driveAttachments);
-        } catch (error) {
-            handle(new Error('Cannot parse drive attachments.'), { extra: { error } });
+        for (const { 0: separator, index } of draft.matchAll(new RegExp(ATTACHMENT_SEPARATORS.join('|'), 'g'))) {
+            const attachments = draft.slice(index + separator.length);
+            if (!attachments.startsWith('[')) continue;
+            try {
+                return [draft.slice(0, index), JSON.parse(attachments)];
+            } catch {
+                // Not the list of attachments.
+            }
         }
-        return [draftBody, attachments];
+        return [draft, []];
     }
 
     /**
-     * Extract drive attachments from text body.
+     * Whether `url` is on the Drive whose address is `driveUrl`, empty without
+     * one. The scheme may differ: Drive builds its links from the request it
+     * gets, which a proxy may forward over HTTP.
      */
-    static extractDriveAttachmentsFromTextBody(text: string = ''): [string, Pick<DriveFile, 'name' | 'url'>[]] {
+    static isDriveUrl(url: string, driveUrl: string): boolean {
+        try {
+            const { protocol, host } = new URL(url);
+            return (protocol === 'https:' || protocol === 'http:') && host === new URL(driveUrl).host;
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * Extract drive attachments from text body. A list with a link out of the
+     * Drive at `driveUrl` stays in the text.
+     */
+    static extractDriveAttachmentsFromTextBody(text: string = '', driveUrl: string): [string, Pick<DriveFile, 'name' | 'url'>[]] {
         // The separator line, then one `- [name](url)` line per attachment up
         // to a blank line: what follows (a signature, a quote) stays.
         const lines = text.split('\n');
-        const item = (line: string) => line.replace(/\r$/, '').match(/^- \[(.*)\]\((.*)\)$/);
-        const blockEnd = (start: number) => {
-            const end = lines.findIndex((line, index) => index > start && !line.trim());
-            return end < 0 ? lines.length : end;
+        const item = (line: string) => {
+            const content = line.replace(/\r$/, '');
+            // Checked first: without the final ")", the second pattern takes
+            // quadratic time on a line of "](".
+            if (!/^- \[.*\)$/.test(content)) return null;
+            return content.match(/^- \[(.*)\]\((.*)\)$/);
         };
-        const start = lines.findIndex((line, index) =>
-            index > 0
-            && ATTACHMENT_SEPARATORS.includes(line.trimEnd())
-            && blockEnd(index) > index + 1
-            && lines.slice(index + 1, blockEnd(index)).every(item)
-        );
-        if (start < 0) return [text, []];
-
-        const end = blockEnd(start);
-        const driveAttachments = lines.slice(start + 1, end).map(line => {
-            const [, name, url] = item(line)!;
-            return { name, url };
-        });
-        return [[...lines.slice(0, start), ...lines.slice(end)].join('\n').trim(), driveAttachments];
+        for (let start = 1; start < lines.length; start++) {
+            if (!ATTACHMENT_SEPARATORS.includes(lines[start].trimEnd())) continue;
+            const driveAttachments: Pick<DriveFile, 'name' | 'url'>[] = [];
+            let end = start + 1;
+            for (; end < lines.length; end++) {
+                const match = item(lines[end]);
+                if (!match || !MailHelper.isDriveUrl(match[2], driveUrl)) break;
+                driveAttachments.push({ name: match[1], url: match[2] });
+            }
+            if (!driveAttachments.length || lines[end]?.trim()) continue;
+            return [[...lines.slice(0, start), ...lines.slice(end)].join('\n').trim(), driveAttachments];
+        }
+        return [text, []];
     }
 
     /**
@@ -655,39 +675,28 @@ class MailHelper {
      * The drive attachments of an html body, read from its list
      * (`findDriveAttachmentList`). The body is parsed in an inert document.
      */
-    static getDriveAttachmentsFromHtmlBody(html: string = ''): DriveFile[] {
+    static getDriveAttachmentsFromHtmlBody(html: string = '', driveUrl: string): DriveFile[] {
         if (!ATTACHMENT_SEPARATORS.some(separator => html.includes(separator))) return [];
         const doc = new DOMParser().parseFromString(html, 'text/html');
-        const found = MailHelper.findDriveAttachmentList(doc.body);
+        const found = MailHelper.findDriveAttachmentList(doc.body, driveUrl);
         if (!found) return [];
 
-        const attachments: DriveFile[] = [];
-        for (const anchor of Array.from(found.list.querySelectorAll('a'))) {
-            const id = anchor.getAttribute('data-id');
-            const name = anchor.getAttribute('data-name');
-            const url = anchor.getAttribute('href');
-            if (id && name && url) {
-                attachments.push({
-                    id,
-                    name,
-                    type: anchor.getAttribute('data-type') || 'application/octet-stream',
-                    size: parseInt(anchor.getAttribute('data-size') || '0', 10),
-                    created_at: anchor.getAttribute('data-created_at') || '',
-                    url,
-                });
-            } else {
-                handle(new Error('Cannot extract drive attachment from anchor element.'), { extra: { anchorElement: anchor.outerHTML } });
-            }
-        }
-        return attachments;
+        return Array.from(found.list.querySelectorAll('a'), (anchor) => ({
+            id: anchor.getAttribute('data-id')!,
+            name: anchor.getAttribute('data-name')!,
+            type: anchor.getAttribute('data-type') || 'application/octet-stream',
+            size: parseInt(anchor.getAttribute('data-size') || '0', 10),
+            created_at: anchor.getAttribute('data-created_at') || '',
+            url: anchor.getAttribute('href')!,
+        }));
     }
 
     /**
      * Remove the separator and the drive attachment list from an html body:
      * whole nodes, so no text or attribute is joined to another.
      */
-    static removeDriveAttachmentList(root: Element): void {
-        const found = MailHelper.findDriveAttachmentList(root);
+    static removeDriveAttachmentList(root: Element, driveUrl: string): void {
+        const found = MailHelper.findDriveAttachmentList(root, driveUrl);
         if (!found) return;
         found.separator.data = found.separator.data.slice(0, found.separatorStart);
         found.list.remove();
@@ -697,9 +706,11 @@ class MailHelper {
      * The first list that `attachDriveAttachmentsToHtmlBody` writes under
      * `root`: a text node ending, on its own line, with a separator, then a
      * `ul` holding only `li` items of one `a.drive-attachment` each, with no
-     * other content to hide.
+     * other content to hide. Every link leads to the Drive at `driveUrl`: the
+     * list is shown as the app's own attachments, whose links are followed
+     * without confirmation.
      */
-    static findDriveAttachmentList(root: Element): { separator: Text, separatorStart: number, list: Element } | null {
+    static findDriveAttachmentList(root: Element, driveUrl: string): { separator: Text, separatorStart: number, list: Element } | null {
         const isBlank = (node: Node) => node.nodeType === Node.TEXT_NODE && !node.textContent?.trim();
         const isDriveItem = (node: Node) => {
             if (node.nodeType !== Node.ELEMENT_NODE) return isBlank(node);
@@ -710,6 +721,8 @@ class MailHelper {
                 && anchor?.localName === 'a'
                 && anchor.classList.contains('drive-attachment')
                 && anchor.children.length === 0
+                && Boolean(anchor.getAttribute('data-id') && anchor.getAttribute('data-name'))
+                && MailHelper.isDriveUrl(anchor.getAttribute('href') ?? '', driveUrl)
                 && Array.from(item.childNodes).every(child => child === anchor || isBlank(child));
         };
         for (const list of Array.from(root.querySelectorAll('ul'))) {
@@ -720,8 +733,8 @@ class MailHelper {
             for (const candidate of ATTACHMENT_SEPARATORS) {
                 if (!data.endsWith(candidate)) continue;
                 const separatorStart = data.length - candidate.length;
-                const before = data.slice(0, separatorStart).replace(/[ \t]+$/, '');
-                if (before === '' || before.endsWith('\n')) {
+                const before = data.slice(0, separatorStart);
+                if (!/[^ \t]/.test(before.slice(before.lastIndexOf('\n') + 1))) {
                     return { separator: separator as Text, separatorStart, list };
                 }
             }

@@ -13,7 +13,7 @@ import { Attachment } from "@/features/api/gen/models/attachment";
 import { handle } from "@/features/utils/errors";
 import { addToast, ToasterItem } from "@/features/ui/components/toaster";
 
-export type DriveFile = { id: string, url: string } & Omit<Attachment, 'sha256' | 'blobId' | 'cid' | 'isEncodingProblem'>;
+export type DriveFile = { id: string, url: string } & Omit<Attachment, 'sha256' | 'blobId' | 'cid' | 'isEncodingProblem' | 'isTruncated'>;
 
 type DriveAttachmentPickerProps = ButtonProps & {
     onPick: (attachments: DriveFile[]) => void;

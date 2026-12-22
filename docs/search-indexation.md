@@ -224,8 +224,8 @@ All commands live under `src/backend/core/management/commands/` and run via
 |---------|---------|
 | `search_index_create` | Create the index if it does not exist. Idempotent. |
 | `search_index_delete [--force]` | Delete the index. Prompts for confirmation unless `--force` is given. |
-| `search_reindex --all [--async] [--recreate-index]` | Reindex every thread. Streams progress by chunk when run synchronously. |
-| `search_reindex --mailbox <uuid> [--async]` | Reindex all threads visible to one mailbox. |
+| `search_reindex --all [--async] [--recreate-index] [--from-date <date>]` | Reindex every thread. Streams progress by chunk when run synchronously. |
+| `search_reindex --mailbox <uuid> [--async] [--from-date <date>]` | Reindex all threads visible to one mailbox. |
 | `search_reindex --thread <uuid> [--async]` | Reindex a single thread and its messages. |
 
 `--async` dispatches the work to Celery and returns the task ID; without it,

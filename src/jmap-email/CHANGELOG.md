@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ParseOptions.max_header_fields` (1000): a message with more header
   fields is rejected, a part with more shows no header. To, Cc and Bcc
   longer than `max_header_value_bytes` are cut, no longer rejected.
+- `ParseOptions.max_mime_header_bytes` (1 000 000): a message with more
+  octets of `Content-*` values is rejected; the parts past it show no
+  header (`MimeHeaderLimitDefect`).
 - `ParseOptions.fallback_charset`: `windows-1252` by default, as the MPA's
   patched rspamd reads text that is not valid UTF-8; `None` for a stock
   rspamd, and such text is not shown.

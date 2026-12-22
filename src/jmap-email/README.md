@@ -179,7 +179,8 @@ hand you a parse without telling you, so each construct also lands in
 | `AmbiguousDelimiterDefect` | a line a lenient reader takes for a delimiter and we do not: of the boundary in another case, after the closing delimiter, after a lone CR, past 100 000 `--` lines, or one that only begins with the boundary (`--boundaryX`, or a delimiter of a nested boundary that begins with it: RFC 2046 §5.1.1 compares the beginning of a line); or a boundary that begins, or begins with, one of an enclosing multipart (`a--` in `a`: the delimiter `--a--` closes `a`). A boundary ending in `--` alone, as Foxmail writes them, is read alike | rspamd 4.3.3 splits at the first ones, readers following RFC 2046 to the letter at the last, the stdlib at none: no part of the message is shown |
 | `BoundaryReuseAmbiguousStructure` | a nested multipart declares the boundary of a multipart around it (RFC 2046 §5.1.1), even in a header section or `Content-Type` not read here, whose boundary is, begins or begins with it | readers give its delimiter lines to one or the other: no part of the message is shown |
 | `MimeNestingLimitDefect` | a multipart deeper than `max_mime_nesting_depth` | kept without parts, as rspamd keeps one past its depth |
-| `MimePartLimitDefect` | more parts than `max_mime_parts`, or 10 000 as rspamd counts them, the parts of carried messages (`message/*`, `*.eml`) included; a carried message whose encoding is damaged, or more decoded carried messages than twice the message's size, counts as that | past `max_mime_parts` the next parts are left out, though rspamd may have scanned them; past 10 000 it scans none of the next ones, which may be shown |
+| `MimePartLimitDefect` | more parts than `max_mime_parts`, or 10 000 as rspamd counts them, the parts of carried messages (`message/*`, `*.eml`) included; a carried message whose encoding is damaged, more decoded carried messages than twice the message's size, or carried messages past `max_mime_header_bytes`, counts as that | past `max_mime_parts` the next parts are left out, though rspamd may have scanned them; past 10 000 it scans none of the next ones, which may be shown |
+| `MimeHeaderLimitDefect` | a part past `max_mime_header_bytes` | it and the parts after it are not read (`MalformedPartHeaderDefect` too) |
 | `InvalidMultipartContentTransferEncodingDefect` | a multipart whose `Content-Transfer-Encoding` is not 7bit, 8bit or binary (RFC 2045 §6.4) | with base64, rspamd decodes its parts that have none as base64 when they look like base64, other readers show them as they are. We do not show those parts, which carry the defect too (`UnrecognizedTransferEncodingDefect` for a multipart's encoding not read) |
 | `EncodedMessageDefect` | a `message/rfc822` part encoded in base64 or quoted-printable (RFC 2046 §5.2.1) | written by old Django, PMMail, Courier. Readers decode it alike: reported only |
 | `UnknownCharsetDefect` | a text part shown whose charset is not in `jmap_email.charsets` or does not read | ICU, which rspamd decodes with, may read it otherwise: no text |
@@ -350,9 +351,13 @@ rspamd reads up to 10 000, the parts of carried messages included:
 reaching that is `MimePartLimitDefect` too. Raising either past its
 limits shows parts it did not scan (see [Parse options](#parse-options)).
 
-Parsing 10 MB, crafted or not, took at most about 2.3 s in our
-measurements (999 parts of 998 header fields each; lines of `--` alone
-take about 1.1 s, delimiters and encoded bodies under 0.3 s).
+Past `max_mime_header_bytes`, a part and those after it are not read
+(`MimeHeaderLimitDefect`).
+
+Of the crafted messages of 10 MB we measured, none took more than about
+2.5 s (999 parts of 998 header fields each; 900 KB of parameters in one
+`Content-Type` take about 1.7 s, lines of `--` alone about 1.1 s, delimiters
+and encoded bodies under 0.3 s). One message combining them adds these up.
 
 ### `EmailBodyPart` extensions
 
@@ -450,6 +455,7 @@ leaves to the server, such as the `preview` length.
 | `max_mime_parts`             | 1000    | Go `multipartmaxparts`, lower than rspamd's 10000; it counts the parts of carried messages too, this parser does not |
 | `max_header_value_bytes`     | 102 400 | Postfix `header_size_limit`              |
 | `max_header_fields`          | 1000    | fields in one header section; real mail holds about 130. Past it the message is refused, a part's section is not read |
+| `max_mime_header_bytes`      | 1 000 000 | octets of `Content-*` values in the message, its parts and the messages it carries: parsing them costs up to about 2 s and 200 MB per megabyte. Past it by its own fields, the message is refused; the parts past it are not read |
 | `max_address_list_bytes`     | 100 000 | Dovecot CVE-2024-23184 analogue          |
 | `max_preview_chars`          | 256     | RFC 8621 §4.1.4 `preview` ceiling        |
 | `max_preview_scan_bytes`     | 131 072 | bound `preview` work on markup-only input |
@@ -457,9 +463,10 @@ leaves to the server, such as the `preview` length.
 
 Most excess input is silently truncated and logged at WARNING level.
 
-`max_header_value_bytes` and `max_header_fields` are the exceptions: a
-field above the first (To, Cc and Bcc aside), or a message header section
-with more fields than the second, makes `parse_email` return `None`.
+`max_header_value_bytes`, `max_header_fields` and `max_mime_header_bytes`
+are the exceptions: a field above the first (To, Cc and Bcc aside), or a
+message header section with more fields than the second or more octets of
+`Content-*` values than the third, makes `parse_email` return `None`.
 RFC 5322 §2.2.3 puts no limit on a header
 field — "an unfolded header field has no length restriction and
 therefore may be indeterminately long" — so this is local policy, set to

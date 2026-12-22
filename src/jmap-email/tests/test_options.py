@@ -32,6 +32,7 @@ class TestParseOptionsShape:
         assert defaults.max_mime_parts == 1000  # Go multipartmaxparts
         assert defaults.max_header_value_bytes == 102_400  # Postfix header_size_limit
         assert defaults.max_header_fields == 1000
+        assert defaults.max_mime_header_bytes == 1_000_000
         assert defaults.max_address_list_bytes == 100_000
 
     def test_default_preview_cap_is_the_rfc_ceiling(self):
@@ -357,6 +358,51 @@ class TestCustomOptionsOnParseEmail:
         )
         assert ("MalformedPartHeaderDefect" not in parsed["_ext"]["defects"]) is read
         assert ([b["type"] for b in parsed["textBody"]] == ["text/plain"]) is read
+
+    # The ``Content-*`` values below: 26 octets for the message, 10 for each
+    # of its two parts.
+    @pytest.mark.parametrize(
+        ("cap", "types"),
+        [
+            (46, ["text/plain", "text/plain"]),
+            (45, ["text/plain", "application/octet-stream"]),
+            (35, ["application/octet-stream", "application/octet-stream"]),
+            (25, None),
+        ],
+    )
+    def test_mime_fields_share_one_budget(self, cap, types):
+        raw = (
+            b"From: a@b.c\r\nMIME-Version: 1.0\r\nX-Other: not counted\r\n"
+            b"Content-Type: multipart/mixed;boundary=b\r\n\r\n"
+            + b"--b\r\nX-Other: not counted\r\ncontent-type: text/plain\r\n\r\nx\r\n"
+            * 2
+            + b"--b--\r\n"
+        )
+        parsed = parse_email(
+            raw,
+            extensions=True,
+            body_structure=True,
+            options=ParseOptions(max_mime_header_bytes=cap),
+        )
+        if types is None:
+            assert parsed is None
+            return
+        assert [p["type"] for p in parsed["bodyStructure"]["subParts"]] == types
+        limited = "application/octet-stream" in types
+        for defect in ("MimeHeaderLimitDefect", "MalformedPartHeaderDefect"):
+            assert (defect in parsed["_ext"]["defects"]) is limited
+
+    @pytest.mark.parametrize(("cap", "limited"), [(24, False), (23, True)])
+    def test_a_carried_message_shares_the_budget_of_the_message(self, cap, limited):
+        """14 octets for the message, 10 for the one it carries."""
+        raw = (
+            b"From: a@b.c\r\nContent-Type: message/rfc822\r\n\r\n"
+            b"From: d@e.f\r\nContent-Type: text/plain\r\n\r\nx\r\n"
+        )
+        parsed = parse_email(
+            raw, extensions=True, options=ParseOptions(max_mime_header_bytes=cap)
+        )
+        assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) is limited
 
     def test_default_cap_rejects_an_over_long_header_value(self):
         """Rejected, not truncated: there is no safe cut point for an

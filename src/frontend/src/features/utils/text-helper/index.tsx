@@ -3,7 +3,7 @@ import React from "react";
 
 const URL_REGEX = /(https?:\/\/[^\s<>"{}|\\^`[\]]+)/;
 const URL_TEST_REGEX = /^https?:\/\//;
-const TRAILING_PUNCTUATION_REGEX = /[.,;:!?)]+$/;
+const TRAILING_PUNCTUATION = ".,;:!?)";
 const MENTION_REGEX = /(@\[[^\]]+\])/g;
 
 /**
@@ -64,15 +64,19 @@ export class TextHelper {
 
             return parts.map((part, j) => {
                 if (URL_TEST_REGEX.test(part)) {
-                    const trailingMatch = part.match(TRAILING_PUNCTUATION_REGEX);
-                    let url = trailingMatch ? part.slice(0, -trailingMatch[0].length) : part;
-                    let trailing = trailingMatch ? trailingMatch[0] : "";
+                    let end = part.length;
+                    while (end > 0 && TRAILING_PUNCTUATION.includes(part[end - 1])) end -= 1;
 
                     // Preserve balanced parentheses in URLs (e.g. Wikipedia links)
-                    while (trailing[0] === ")" && url.split("(").length > url.split(")").length) {
-                        url += ")";
-                        trailing = trailing.slice(1);
+                    let unclosed = 0;
+                    for (const char of part.slice(0, end)) {
+                        if (char === "(") unclosed += 1;
+                        else if (char === ")") unclosed -= 1;
                     }
+                    for (; part[end] === ")" && unclosed > 0; unclosed -= 1) end += 1;
+
+                    const url = part.slice(0, end);
+                    const trailing = part.slice(end);
 
                     return (
                         <React.Fragment key={`l-${i}-${j}`}>

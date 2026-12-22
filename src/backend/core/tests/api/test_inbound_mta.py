@@ -828,6 +828,14 @@ class TestMTAInboundEmail:
                 + b"--b--\r\n",
                 "The message has too many MIME parts",
             ),
+            (
+                b"From: a@x.example\r\nMIME-Version: 1.0\r\n"
+                b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+                b"--b\r\nContent-Type: text/plain"
+                + b";\r\n a=b" * 400_000
+                + b"\r\n\r\nx\r\n--b--\r\n",
+                "The MIME headers are too long",
+            ),
         ],
     )
     @patch("core.api.viewsets.inbound.mta.deliver_inbound_message")

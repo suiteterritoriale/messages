@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Message } from "@/features/api/gen/models";
+import { MESSAGE_IMG_SRC } from "@/features/layouts/components/thread-view/components/thread-message/thread-message-body";
 import usePrint from "./use-print";
 
 vi.mock("react-i18next", () => ({
@@ -82,8 +83,11 @@ describe("usePrint", () => {
         expect(body.firstChild).not.toBe(table);
         // The message stays shown.
         expect(shown.body.firstChild).toBe(table);
-        expect(printed.querySelector('meta[http-equiv="Content-Security-Policy"]')!.getAttribute("content"))
-            .toContain("default-src 'none'");
+        const csp = printed.querySelector('meta[http-equiv="Content-Security-Policy"]')!.getAttribute("content");
+        expect(csp).toContain("default-src 'none'");
+        // No image the message is shown without.
+        expect(csp).toContain(MESSAGE_IMG_SRC);
+        expect(csp).not.toContain("https:;");
         expect(printed.body.textContent).toContain("Hello");
     });
 
