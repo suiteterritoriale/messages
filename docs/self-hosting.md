@@ -126,8 +126,24 @@ Messages uses environment variables as the primary configuration method:
 
 #### MTA-in (Inbound Email)
 - Configured via `deploy/env/production/mta-in.defaults`
-- Uses custom milter for synchronous delivery during SMTP sessions
+- Use pymta (`mta-in-py`), which delivers to the MDA during the SMTP session. The Postfix + milter image (`mta-in`) is deprecated, see [Which one to use](../src/mta-in/README.md#which-one-to-use)
 - Validates recipients via REST API before accepting messages
+- Give it a certificate: without one, pymta does not advertise STARTTLS and all inbound mail reaches your MX in clear text
+
+##### STARTTLS on the MX
+
+pymta advertises STARTTLS when it has a certificate. The certificate must cover every hostname your MX records publish (`mx1.mail.yourdomain.com` above), or senders that enforce MTA-STS or DANE cannot deliver.
+
+- Set `PYMTA_TLS_CERT_FILE` to the full chain and `PYMTA_TLS_KEY_FILE` to the private key. Mount the directory that holds them read-only, not the two files one by one: a file mounted on its own keeps showing the old content once it is replaced on the host. Set both or neither: pymta refuses to start with only one.
+- If those files are symlinks (certbot's `live/` directory points into `../../archive/`), mount a parent directory that also holds their targets, keeping the relative paths, or the links are broken inside the container.
+- Make the key readable by the container user (UID 65532 in the published image), or pymta exits at startup.
+- Set `PYMTA_SMTP_HOSTNAME` to the same name, so that the banner and the `Received` header match the certificate.
+- Renewing needs no restart. Replace the files in the mounted directory, then send `SIGHUP` to the container (`docker kill -s HUP <container>`). If the new files do not load, pymta logs `tls_reload_rejected` and keeps the previous certificate. See [Certificate renewal](../src/mta-in/README.md#certificate-renewal).
+- With DANE, a TLSA record that pins the key stops matching when the key changes. Either keep the same key across renewals (certbot `--reuse-key`), or publish the TLSA record of the new key next to the old one, wait for the old record's TTL to expire before switching, then remove the old record.
+- Leave `PYMTA_REQUIRE_TLS` off on a public MX: it refuses every sender that cannot do TLS. Publish MTA-STS or DANE for your domains instead.
+- Check from outside: `openssl s_client -starttls smtp -connect mx1.mail.yourdomain.com:25 -verify_hostname mx1.mail.yourdomain.com -verify_return_error -brief </dev/null`
+
+TLS versions, ciphers and dual RSA + ECDSA certificates are covered in the [pymta README](../src/mta-in/README.md#dual-certificates-rsa--ecdsa).
 
 #### Outbound Email
 - Configured via `MTA_OUT_*` in `deploy/env/production/backend.defaults`
