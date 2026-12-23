@@ -27,9 +27,20 @@ vi.mock("@capacitor/core", () => ({
   Capacitor: { isNativePlatform: () => true },
   CapacitorCookies: { clearAllCookies: vi.fn() },
 }));
+vi.mock("./mobile-config", () => {
+  const config = {
+    apiOrigin: "https://messages.test",
+    authScheme: "stmessages.test",
+    otaEnabled: true,
+  };
+  return {
+    getMobileConfig: () => config,
+    loadMobileConfig: () => Promise.resolve(config),
+  };
+});
 
 const PENDING_LOGIN_KEY = `${APP_STORAGE_PREFIX}native-login-pending`;
-const CALLBACK = "stmessages://auth?token=one-time-token";
+const CALLBACK = "stmessages.test://auth?token=one-time-token";
 
 type AuthTestContext = {
   auth: typeof import("./auth");
@@ -44,8 +55,6 @@ type AuthTestContext = {
 
 const loadAuth = async (): Promise<AuthTestContext> => {
   vi.resetModules();
-  // The scheme is read from the build env at module load (see auth.ts).
-  vi.stubEnv("MOBILE_AUTH_SCHEME", "stmessages");
   const auth = await import("./auth");
   const { openAuthSession } = await import("./auth-session");
   const { getNativeCsrfToken, setNativeCsrfToken } = await import("./csrf");
@@ -57,7 +66,12 @@ const loadAuth = async (): Promise<AuthTestContext> => {
     status: 200,
     json: () => Promise.resolve({ csrf_token: "csrf-from-exchange" }),
   });
-  vi.stubGlobal("fetch", fetchMock);
+  // Only the auth requests: i18n may load its translations at any time.
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    url.includes("/mobile/auth/")
+      ? fetchMock(url, init)
+      : Promise.resolve(Response.json({})),
+  );
   const reload = vi.fn();
   vi.stubGlobal("location", { ...window.location, reload });
 
@@ -85,7 +99,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
 
@@ -99,6 +112,12 @@ describe("nativeLogin", () => {
     expect(exchangeBody(ctx.fetchMock).token).toBe("one-time-token");
     expect(ctx.setNativeCsrfToken).toHaveBeenCalledWith("csrf-from-exchange");
     expect(ctx.reload).toHaveBeenCalled();
+    // Origin and scheme both come from the mobile config of the bundle.
+    const [authorizeUrl, scheme] = ctx.openAuthSession.mock.calls[0];
+    expect(authorizeUrl).toMatch(
+      /^https:\/\/messages\.test\/api\/v1\.0\/authenticate\/\?mobile_scheme=stmessages\.test&/,
+    );
+    expect(scheme).toBe("stmessages.test");
     // Nothing left behind: the token was single-use anyway.
     expect(localStorage.getItem(PENDING_LOGIN_KEY)).toBeNull();
   });
@@ -172,9 +191,9 @@ describe("resumeNativeLogin", () => {
     // fresh module graph, and the deep link the native layer retained is
     // replayed to the boot fallback.
     const rebooted = await loadAuth();
-    rebooted.auth.resumeNativeLogin(CALLBACK);
+    await rebooted.auth.resumeNativeLogin(CALLBACK);
 
-    await vi.waitFor(() => expect(rebooted.reload).toHaveBeenCalled());
+    expect(rebooted.reload).toHaveBeenCalled();
     expect(exchangeBody(rebooted.fetchMock)).toEqual({
       token: "one-time-token",
       code_verifier: codeVerifier,
@@ -184,7 +203,7 @@ describe("resumeNativeLogin", () => {
   it("ignores a callback with no pending login", async () => {
     const ctx = await loadAuth();
 
-    ctx.auth.resumeNativeLogin(CALLBACK);
+    await ctx.auth.resumeNativeLogin(CALLBACK);
 
     // Dropping it is the point: an unconsumed link is what the native layer
     // replays into the next attempt.
@@ -202,7 +221,7 @@ describe("resumeNativeLogin", () => {
     stale.startedAt -= 16 * 60 * 1000;
     localStorage.setItem(PENDING_LOGIN_KEY, JSON.stringify(stale));
 
-    ctx.auth.resumeNativeLogin(CALLBACK);
+    await ctx.auth.resumeNativeLogin(CALLBACK);
 
     expect(ctx.fetchMock).not.toHaveBeenCalled();
     expect(localStorage.getItem(PENDING_LOGIN_KEY)).toBeNull();
@@ -212,7 +231,7 @@ describe("resumeNativeLogin", () => {
     const ctx = await loadAuth();
     await startAndAbandonLogin(ctx);
 
-    ctx.auth.resumeNativeLogin("stmessages://logout");
+    await ctx.auth.resumeNativeLogin("stmessages.test://logout");
 
     expect(ctx.fetchMock).not.toHaveBeenCalled();
     // The logout link belongs to another flow: the pending login stays.
@@ -223,10 +242,11 @@ describe("resumeNativeLogin", () => {
     const ctx = await loadAuth();
     await startAndAbandonLogin(ctx);
     ctx.fetchMock.mockResolvedValue({ ok: false, status: 403 });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
-    ctx.auth.resumeNativeLogin(CALLBACK);
+    await ctx.auth.resumeNativeLogin(CALLBACK);
 
-    await vi.waitFor(() => expect(ctx.fetchMock).toHaveBeenCalled());
+    expect(ctx.fetchMock).toHaveBeenCalled();
     expect(ctx.reload).not.toHaveBeenCalled();
     expect(localStorage.getItem(PENDING_LOGIN_KEY)).toBeNull();
   });
@@ -235,7 +255,7 @@ describe("resumeNativeLogin", () => {
 describe("nativeLogout", () => {
   it("flushes the app session through nativeFetch with the CSRF headers", async () => {
     const ctx = await loadAuth();
-    ctx.openAuthSession.mockResolvedValue("stmessages://logout");
+    ctx.openAuthSession.mockResolvedValue("stmessages.test://logout");
     ctx.getNativeCsrfToken.mockReturnValue("csrf-native");
     ctx.nativeFetch.mockResolvedValue({ ok: true, status: 204 });
 
@@ -251,7 +271,7 @@ describe("nativeLogout", () => {
         method: "POST",
         headers: expect.objectContaining({
           "X-CSRFToken": "csrf-native",
-          Origin: expect.any(String),
+          Origin: "https://messages.test",
         }),
       }),
     );

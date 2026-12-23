@@ -25,25 +25,26 @@ const frontendRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../.."
 const read = (relativePath: string): string =>
   readFileSync(resolve(frontendRoot, relativePath), "utf8");
 
-// Source of truth for the deep-link scheme (see auth.ts). The scheme is
+// Source of truth for the deep-link scheme of the JS side. The scheme is
 // per-environment (MOBILE_AUTH_SCHEME) so staging and production builds can
 // coexist on a device, so what has to hold is no longer one literal shared by
 // three files: each side must *substitute* the variable, and their fallbacks
 // must agree. Either half failing strands the OIDC callback — silently, since
 // the login opens normally and only the return never lands.
-const authSource = read("src/features/native/auth.ts");
+const configSource = read("scripts/mobile-config.mjs");
 const schemeDefault =
-  /AUTH_CALLBACK_SCHEME =[\s\S]{0,120}?\|\|\s*"([a-z][a-z0-9+.-]*)"/.exec(authSource)?.[1];
+  /DEFAULT_AUTH_SCHEME = "([a-z][a-z0-9+.-]*)"/.exec(configSource)?.[1];
 
 describe("cross-app SSO invariants", () => {
-  it("declares the deep-link scheme in auth.ts", () => {
+  it("declares the default deep-link scheme in the mobile config", () => {
     expect(schemeDefault).toBeTruthy();
   });
 
-  it("reads the scheme from the build environment", () => {
+  it("reads the scheme from the mobile config of the bundle", () => {
     // Hardcoding it back would silently pin every environment to one scheme,
     // and two installed builds would fight over the callback.
-    expect(authSource).toContain("import.meta.env.MOBILE_AUTH_SCHEME");
+    expect(configSource).toContain("env.MOBILE_AUTH_SCHEME || DEFAULT_AUTH_SCHEME");
+    expect(read("src/features/native/auth.ts")).toContain("getMobileConfig().authScheme");
   });
 
   describe("iOS", () => {
@@ -89,7 +90,7 @@ describe("cross-app SSO invariants", () => {
       // Xcode from the AUTH_CALLBACK_SCHEME build setting, which lives in the
       // gitignored generated.xcconfig — an unset setting expands to an empty
       // string rather than failing, so the point of use must carry the inline
-      // default, and it must agree with the auth.ts fallback.
+      // default, and it must agree with the mobile config fallback.
       expect(read("ios/App/App/Info.plist")).toContain(
         `<string>$(AUTH_CALLBACK_SCHEME:default=${schemeDefault})</string>`,
       );
@@ -98,7 +99,7 @@ describe("cross-app SSO invariants", () => {
     it("feeds the generated xcconfig scheme from MOBILE_AUTH_SCHEME", () => {
       // generated.xcconfig (written at `make mobile-build`) is how the container
       // env reaches Xcode. A wrong fallback there would quietly diverge from
-      // the scheme auth.ts builds its callback URL with — same invariant as the
+      // the scheme the JS builds its callback URL with — same invariant as the
       // gradle manifestPlaceholder on Android.
       const script = read("scripts/generate-ios-xcconfig.mjs");
       const fallback =
@@ -147,7 +148,7 @@ describe("cross-app SSO invariants", () => {
 
     it("feeds the manifest placeholder from MOBILE_AUTH_SCHEME", () => {
       // A missing placeholder fails the manifest merge loudly, but a wrong
-      // fallback does not: it would quietly diverge from the scheme auth.ts
+      // fallback does not: it would quietly diverge from the scheme the JS
       // builds its callback URL with.
       const buildGradle = read("android/app/build.gradle");
       const fallback =

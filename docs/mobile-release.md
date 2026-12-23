@@ -11,7 +11,7 @@ Two independent release tracks:
 
 | Track | Ships | Cadence | Tool |
 | --- | --- | --- | --- |
-| **OTA** | the web bundle (`dist/`) only | every web deploy (Scalingo) or on demand | `make mobile-ota-publish` / Scalingo hooks |
+| **OTA** | the web bundle (`dist/`) only | every web deploy or on demand | `make mobile-ota-publish` / Scalingo hooks / the `messages-mobile-ota` image in a CI pipeline |
 | **Store** | the native shell + a builtin bundle | manual, rare | `make mobile-android-release` (Play), `make mobile-ios` + Xcode (App Store) |
 
 Anything native (a new Capacitor plugin, a permission, the Swift/Gradle side)
@@ -24,13 +24,16 @@ needs a store release; everything else reaches devices over the air.
 `make mobile-ota-publish [VERSION=x] [CHANNEL=x]` — the frontend node script
 `src/frontend/scripts/publish-ota.mjs`, no Django involved — does, in order:
 
-1. `capgo bundle zip` `dist/` (with `index.html` at the zip root);
-2. `capgo bundle encrypt` it (→ encrypted zip + encrypted `checksum` +
-   `ivSessionKey`);
-3. upload the *encrypted* zip to `channels/<channel>/bundles/<version>.zip`;
-4. archive the release metadata as `channels/<channel>/releases/<version>.json`
+1. add `mobile-config.json`, made from the environment, to a copy of `dist/`
+   (see [Mobile config](./mobile.md#mobile-config)); the web build itself carries
+   no environment;
+2. `capgo bundle zip` it (with `index.html` at the zip root);
+3. `capgo bundle encrypt` it (→ encrypted zip + encrypted `checksum` +
+   `ivSessionKey`), which signs the config along with the code;
+4. upload the *encrypted* zip to `channels/<channel>/bundles/<version>.zip`;
+5. archive the release metadata as `channels/<channel>/releases/<version>.json`
    (immutable — what makes the version re-pointable later, see *Rollback*);
-5. write `channels/<channel>/manifest.json` = `{version, url, checksum,
+6. write `channels/<channel>/manifest.json` = `{version, url, checksum,
    sessionKey, sequence, publishedAt}` (`checksum` + `sessionKey` feed native
    verification; `sequence` orders releases, see *Release sequence*).
 
@@ -38,8 +41,8 @@ Publishing refuses a version that does not order above the channel's current
 manifest (mirror of the legacy client guard; the sanctioned downgrade path is
 `make mobile-ota-rollback`, `--force` overrides).
 
-`VERSION` defaults to `MOBILE_OTA_BUILD_ID` (the 8-char short sha, see *Bundle
-versioning*), `CHANNEL` to `MOBILE_OTA_CHANNEL`. Local publishing needs the
+`VERSION` is the build id and defaults to `MOBILE_OTA_BUILD_ID` (the 8-char short
+sha; the published version adds a digest, see *Bundle versioning*), `CHANNEL` to `MOBILE_OTA_CHANNEL`. Local publishing needs the
 full dev stack (`make start-full`, object storage on `:8906`) and the bucket
 created once with `make mobile-ota-bucket`.
 
@@ -53,18 +56,15 @@ pipeline publishes to `staging` and `prod`; local development uses `dev`
 (commented default in `deploy/env/backend.defaults`), so experiments
 never look like a release.
 
-**A bundle is never copied or promoted across channels.** The `NEXT_PUBLIC_*`
-vars (API origin, …) are inlined into the web bundle at build
-time, so a staging build *is not* a prod build pointed elsewhere — it is a
-different artifact targeting the staging backend, whose `/config` in turn pins
-the staging channel. Releasing to prod means
-rebuilding with the prod env and publishing to the prod channel. Keeping the
-zips under their channel also prevents two channels publishing the same commit
-(same id) from overwriting each other's bundle.
+**A bundle is never copied across channels.** Its `mobile-config.json` targets
+the backend of one environment, whose `/config` in turn pins the channel of that
+environment. The *web build* is the same everywhere: releasing to prod what was
+tested on staging means publishing the same `dist/` again, with the prod
+environment, on the prod channel.
 
 The publish target comes from `MOBILE_OTA_CHANNEL` (or `--channel` /
 `make mobile-ota-publish CHANNEL=…`), and must match the channel the apps follow
-through the backend `MOBILE_OTA_MANIFEST_URL`: publishing a bundle built for
+through the backend `MOBILE_OTA_MANIFEST_URL`: publishing a bundle configured for
 another environment would strand the fleet on that other backend's config.
 
 ### Generating the signing key pair
@@ -93,19 +93,22 @@ build (the public key is baked in), so treat it as long-lived.
 ### Bundle versioning
 
 The manifest `version` (and the `channels/<channel>/bundles/<version>.zip` key)
-is the **bare short commit sha**, pinned to 8 characters — e.g. `a1b2c3d4`. It
-carries *identity only*: release ordering lives entirely in the manifest
+is `<build id>.<config digest>` — e.g. `a1b2c3d4.5e6f7a8b`: the short commit sha,
+pinned to 8 characters, and the first 8 of a hash of the mobile config. The
+digest is what lets a config fixed on the same commit reach the devices, which
+only download an id they are not already running. The version carries *identity
+only*: release ordering lives entirely in the manifest
 `sequence` (see *Release sequence*). The `version` field is a free-form string —
 Capgo treats it as a *"version code/name"* and does **not** require semver — so
 a commit sha is fine.
 
-The Makefile derives it as `MOBILE_OTA_BUILD_ID` (`git rev-parse --short=8`);
-`make mobile-ota-publish` uses it as the default `VERSION` (override with `VERSION=…`
-to pin a release). Scalingo deploys have no `.git` and derive the very same id
-as `${SOURCE_VERSION:0:8}` — the `--short=8` pin exists because the
-builtin-vs-manifest freshness check is a plain string equality, so both sides
-must produce identical ids for the same commit (see *Publishing from Scalingo
-deploys*).
+The Makefile derives the build id as `MOBILE_OTA_BUILD_ID` (`git rev-parse
+--short=8`); `make mobile-ota-publish` uses it as the default `VERSION` (override
+with `VERSION=…` to pin a release). Deploy pipelines have no `.git`: the scripts
+keep the first 8 characters of `SOURCE_VERSION` — the `--short=8` pin exists
+because the builtin-vs-manifest freshness check is a plain string equality, so
+both sides must produce identical ids for the same commit. Every path computes
+the digest with `scripts/mobile-config.mjs`, for the same reason.
 
 Earlier releases used a hybrid `<count>-<sha>` id whose leading commit count
 carried the ordering. The count-based guards remain in the code and self-disable
@@ -129,11 +132,11 @@ artifacts:
   disposable.
 
 **Builtin stamping.** `make mobile-build` passes `MOBILE_OTA_BUILD_ID` to `cap sync`,
-which stamps it as the store build's builtin bundle version
+which stamps it, with the config digest, as the store build's builtin bundle version
 (`CapacitorUpdater.version` in `capacitor.config.ts`). Without it the builtin
 reports the literal `"builtin"`, so the first launch after a store install always
 re-downloads. With it, a first launch whose manifest points at the **same** commit
-skips the download; a **newer** manifest still updates — the normal case, since
+and config skips the download; a **newer** manifest still updates — the normal case, since
 OTA runs ahead of the store.
 
 ### Release sequence
@@ -169,8 +172,8 @@ There are two kinds, plus a per-device safety net:
   a transient download failure does not blacklist the version, it is simply
   retried on the next check.
 - **Deliberate (a bundle that boots but is bad).**
-  `make mobile-ota-rollback VERSION=<id> [CHANNEL=<name>]` re-points the channel
-  manifest at the archived release metadata
+  `make mobile-ota-rollback VERSION=<id> [CHANNEL=<name>]` — the full id printed at
+  publish time, digest included — re-points the channel manifest at the archived release metadata
   (`channels/<channel>/releases/<version>.json`) under a **higher sequence**:
   no rebuild, devices follow at their next check (launch or foreground,
   30 min throttle) even though the build id goes backward. Limits:
@@ -210,13 +213,15 @@ two halves that bracket the deployment outcome:
    runs `deploy/paas/scalingo_stage_ota` inside the Node.js buildpack compile,
    the only window where node and the devDependencies `publish-ota.mjs` needs
    are both available (gated on `MOBILE_OTA_S3_BUCKET`; with the gate set, any
-   other missing `MOBILE_OTA_*` variable fails the build loudly). It runs
-   `publish-ota.mjs --stage-only --version ${SOURCE_VERSION:0:8}`: zip, encrypt,
-   upload the bundle and archive `releases/<sha8>.json` — but **never touch the
+   other missing variable fails the build loudly). It runs
+   `publish-ota.mjs --stage-only`: add the mobile config, zip, encrypt,
+   upload the bundle and archive `releases/<version>.json` — but **never touch the
    channel manifest**. Any failure here fails the whole deployment, so a broken
    bundle can't ship; a deployment that fails *later* (python buildpack,
    container boot) leaves at worst orphaned bundle artifacts, never a moved
-   pointer. A marker (`build/ota-release-id`) records the staged
+   pointer. A release already in the bucket is not uploaded again: the manifest may
+   point at it, and a new zip would not match its session key. A marker
+   (`build/ota-release-id`) records the staged
    version+channel for step 2.
 2. **Flip, at postdeploy** — the Procfile chains
    `python deploy/paas/scalingo_ota_promote.py` after `migrate`. Scalingo runs
@@ -231,7 +236,7 @@ version that actually serves as the web prod** — mobile and web move as one, i
 both directions:
 
 - **Rollback = redeploy the old commit.** Nothing OTA-specific to do: the build
-  re-stages that commit's bundle (`releases/<sha8>.json` usually already
+  re-stages that commit's bundle (`releases/<version>.json` usually already
   exists) and the flip re-points the manifest under a higher `sequence`;
   devices follow backward at their next check. `make mobile-ota-rollback` remains a
   dev/emergency tool — on a Scalingo-driven channel it can desync mobile from
@@ -244,26 +249,72 @@ both directions:
 Operational rules:
 
 - **Cut store builds from a commit at or behind the deployed web prod.** The
-  builtin stamp (`make mobile-build`, sha8) then matches a published manifest —
+  builtin stamp (`make mobile-build`) then matches a published manifest —
   no spurious first-launch download/toast — and a fresh install can never sit
   ahead of the channel (the native floor no longer guards this, see *Bundle
   versioning*).
-- The vite build must inline `MOBILE_OTA_SIGNING_PUBLIC_KEY_B64` and
-  `MOBILE_AUTH_SCHEME` — the hook refuses to publish without either, because
-  each defaults to something that only breaks on device: a key-less bundle
-  refuses every later update, and a bundle carrying the generic `stmessages`
-  scheme cannot log in at all on an environment that uses its own (the backend
-  answers `400` on `/authenticate/`, and the deep link would not route back to
-  the app). Set `MOBILE_AUTH_SCHEME` on the PaaS app to the very value its
-  store/dev builds were built with, even when that is the default: the web
-  deploy is also the OTA publisher, so a variable that only exists in
-  `frontend.local` reaches the native shells and never the bundle that
-  replaces them.
-- `NEXT_PUBLIC_API_ORIGIN` must be **absolute** — the same dist serves the
-  mobile app from a `capacitor://` origin where a relative origin resolves
-  nowhere.
+- `NEXT_PUBLIC_API_ORIGIN` and `MOBILE_AUTH_SCHEME` must be set where the bundle
+  is published, even though the web app works without them: they make its
+  [mobile config](./mobile.md#mobile-config), and publishing refuses to run
+  without either. The scheme must be the very value the store/dev builds were
+  built with, even when that is the default: with another one the backend answers
+  `400` on `/authenticate/`, and the deep link would not route back to the app.
+- **Keep `MOBILE_OTA_SIGNING_PUBLIC_KEY_B64` on the PaaS app** as long as a
+  rollback may redeploy a commit older than the mobile config: those builds still
+  inline it, and their hook refuses to publish without it.
 - The backend of the same environment points devices at the channel:
   `MOBILE_OTA_MANIFEST_URL=<MOBILE_OTA_PUBLIC_BASE_URL>/channels/<channel>/manifest.json`.
+
+### Publishing from a CI pipeline
+
+Where the web app is deployed from the published container images, the
+`messages-mobile-ota` image publishes the matching OTA release. It holds the
+`dist/` of the `messages-frontend` image of the same tag and the publish scripts:
+nothing is built, and one image serves every environment. The two halves are the
+same as on Scalingo, around the deployment:
+
+```bash
+IMAGE=ghcr.io/suitenumerique/messages-mobile-ota:<tag>
+
+# 1. Before deploying: upload the bundle, channel untouched
+docker run --rm --env-file ota.env $IMAGE node scripts/publish-ota.mjs --stage-only
+
+# 2. Deploy the web app and the backend
+
+# 3. Only once the deployment succeeded: devices follow
+docker run --rm --env-file ota.env $IMAGE node scripts/promote-ota.mjs
+```
+
+Both steps take the same environment, from which they derive the same version:
+
+```bash
+MOBILE_OTA_S3_ENDPOINT=…
+MOBILE_OTA_S3_BUCKET=…
+MOBILE_OTA_S3_ACCESS_KEY=…
+MOBILE_OTA_S3_SECRET_KEY=…
+MOBILE_OTA_PUBLIC_BASE_URL=https://…     # where the devices read the bucket
+MOBILE_OTA_CHANNEL=prod
+MOBILE_OTA_SIGNING_PRIVATE_KEY_B64=…
+NEXT_PUBLIC_API_ORIGIN=https://…         # the backend of this environment
+MOBILE_AUTH_SCHEME=stmessages            # the one of the installed apps
+```
+
+Both can be run again: a release already in the bucket is left untouched. As on
+Scalingo, the nominal rollback is to deploy the
+previous tag again, these two steps included.
+
+An existing channel moving to another pipeline or bucket keeps its devices only
+if:
+
+- the **signing key** stays the same, since the public half is in the installed
+  apps;
+- the `channels/<channel>/` folder is **copied with its `manifest.json`**: a
+  `sequence` starting over is below the one the devices remember, so they would
+  refuse every release;
+- a **single pipeline** writes to the channel (unset `MOBILE_OTA_S3_BUCKET` on the
+  Scalingo app);
+- the previous **API origin** keeps answering until the devices have updated, as
+  it is part of the bundle they run.
 
 ## Publishing to Google Play
 
@@ -373,11 +424,11 @@ package name.
 Two builds side by side also need **their own callback scheme**
 (`MOBILE_AUTH_SCHEME`): two apps claiming one scheme make Android prompt the
 user to pick an app in the middle of the login. The value flows from a single
-variable to three places — `auth.ts` (inlined by Vite), the Android manifest
+variable to three places — the mobile config `auth.ts` reads, the Android manifest
 (gradle `manifestPlaceholders`), and the iOS `Info.plist` (the
 `AUTH_CALLBACK_SCHEME` build setting) — and `sso-invariants.test.ts` pins that
 wiring, including that their fallbacks agree. Because gradle runs on the host
-and Vite in the container, both must see it: `make mobile-android-run` and
+and `make mobile-build` in the container, both must see it: `make mobile-android-run` and
 `make mobile-android-release` pass it through, but a bare `./gradlew` does not.
 
 A staging `frontend.local` then reads:

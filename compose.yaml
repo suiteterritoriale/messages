@@ -380,9 +380,9 @@ services:
     extends: frontend-tools
     platform: linux/amd64
 
-  # Mobile (Capacitor) web build: like frontend-tools but with the env_file, so
-  # the NEXT_PUBLIC_* vars Vite inlines at build time are present (frontend-tools
-  # has none). The native projects (android/, ios/) are written back to the host
+  # Mobile (Capacitor) web build: like frontend-tools but with the env_file, which
+  # the mobile config of the bundle and the native projects are made from
+  # (frontend-tools has none). The native projects (android/, ios/) are written back to the host
   # through the mount; the native compile (gradle/xcode) stays a host step.
   frontend-mobile:
     extends: frontend-base

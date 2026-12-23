@@ -14,6 +14,7 @@ import { handle } from '@/features/utils/errors';
 import { resumeNativeLogin } from "./features/native/auth";
 import { initNativeDeepLinks } from "./features/native/deep-link";
 import { syncKeyboardAccessoryBarWithFocus } from "./features/native/keyboard";
+import { loadMobileConfig } from "./features/native/mobile-config";
 import {
   checkAndStageOtaUpdate,
   listenForOtaUpdatesOnResume,
@@ -83,6 +84,14 @@ export const bootstrap = async () => {
   if (!container) throw new Error("#root element not found in index.html");
 
   try {
+    if (isNativePlatform()) {
+      // Without it the app cannot reach its backend. A failure leaves the bundle
+      // unconfirmed, so an OTA update shipped without a valid config is reverted
+      // by the updater. Only this local file may do that: an unreachable backend
+      // says nothing about the bundle.
+      await loadMobileConfig();
+    }
+
     let response: configRetrieveResponse | undefined;
     try {
       response = await configRetrieve();

@@ -97,6 +97,26 @@ jobs:
       # Scalingo's buildpack sets natively, so both deploy paths agree.
       build_args: "SOURCE_VERSION=${{ github.sha }}"
 
+  # The dist of the frontend image above plus the scripts publishing it as a
+  # mobile OTA release: a deploy pipeline runs it with the environment to target,
+  # without building the frontend again (docs/mobile-release.md).
+  docker-publish-mobile-ota:
+    needs: docker-publish-frontend
+    uses: ./.github/workflows/docker-publish.yml
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    secrets: inherit
+    with:
+      image_name: "mobile-ota"
+      context: "src/frontend"
+      target: mobile-ota
+      build_args: |
+        FRONTEND_IMAGE=${{ needs.docker-publish-frontend.outputs.image_ref }}
+        SOURCE_VERSION=${{ github.sha }}
+
   docker-publish-backend:
     needs: docker-publish-python-uv
     uses: ./.github/workflows/docker-publish.yml
