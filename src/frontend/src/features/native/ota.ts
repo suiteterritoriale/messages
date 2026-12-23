@@ -3,6 +3,7 @@ import { CapacitorHttp } from "@capacitor/core";
 import { CapacitorUpdater } from "@capgo/capacitor-updater";
 import type { BundleInfo } from "@capgo/capacitor-updater";
 
+import { getMobileConfig } from "./mobile-config";
 import { compareVersionCounts } from "./ota-version.mjs";
 import { isNativePlatform } from "./platform";
 
@@ -219,9 +220,9 @@ export const checkAndStageOtaUpdate = async (
   // that the bundle-verification public key was baked in (capacitor.config.ts).
   // Without that key the native layer would apply an unverified zip from the
   // world-readable bucket — refuse instead: a key-less build is not OTA-capable.
-  if (!import.meta.env.MOBILE_OTA_SIGNING_PUBLIC_KEY_B64) {
+  if (!getMobileConfig().otaEnabled) {
     console.warn(
-      "OTA manifest URL configured but this build embeds no signing public " +
+      "OTA manifest URL configured but this app embeds no signing public " +
         "key (MOBILE_OTA_SIGNING_PUBLIC_KEY_B64); skipping unverifiable update.",
     );
     return;

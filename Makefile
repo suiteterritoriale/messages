@@ -281,10 +281,11 @@ mobile-ota-bucket: ## create the public mobile OTA bucket in objectstorage
 .PHONY: mobile-ota-bucket
 
 # Build the web bundle in the env-aware container (dist lands on the host via the
-# bind mount), then zip + upload it and the channel manifest to the public
-# bucket. Both steps run in the frontend toolchain: the OTA release is a
-# frontend artifact, Django is not involved. VERSION defaults to the git-derived
-# MOBILE_OTA_BUILD_ID (short sha); override it to pin a specific release.
+# bind mount), then add the mobile config of the env, zip + upload it and the
+# channel manifest to the public bucket. Both steps run in the frontend
+# toolchain: the OTA release is a frontend artifact, Django is not involved.
+# VERSION is the build id and defaults to the git-derived MOBILE_OTA_BUILD_ID
+# (short sha); the published id, printed at the end, adds a digest of the config.
 # CHANNEL defaults to the MOBILE_OTA_CHANNEL env var (frontend env files).
 mobile-ota-publish: VERSION ?= $(MOBILE_OTA_BUILD_ID)
 mobile-ota-publish: ## build and publish a mobile OTA bundle (VERSION defaults to the short sha, CHANNEL to MOBILE_OTA_CHANNEL)
@@ -295,7 +296,7 @@ mobile-ota-publish: ## build and publish a mobile OTA bundle (VERSION defaults t
 # Re-point the channel manifest at an already-published version (no rebuild):
 # reads the release metadata archived at publish time and bumps the manifest
 # sequence so devices follow even though the build id goes backward. VERSION is
-# required. CHANNEL defaults to the MOBILE_OTA_CHANNEL env var (frontend env files).
+# required: the full id printed at publish time. CHANNEL defaults to the MOBILE_OTA_CHANNEL env var (frontend env files).
 mobile-ota-rollback: ## roll a channel back to a published OTA version (VERSION required, CHANNEL defaults to MOBILE_OTA_CHANNEL)
 	@test -n "$(VERSION)" || { echo "VERSION is required: make mobile-ota-rollback VERSION=<id> [CHANNEL=<name>]"; exit 1; }
 	@$(COMPOSE) up -d objectstorage --wait
@@ -765,16 +766,17 @@ build-front: ## build the frontend locally
 # manifest's `sequence` counter (and "redeploy = re-flip" on Scalingo), not by
 # the id — Scalingo builds have no .git and derive the same id from
 # SOURCE_VERSION, so `--short=8` is pinned: the builtin-vs-manifest freshness
-# check is a plain string equality and both sides must produce identical ids.
+# check is a plain string equality and both sides must produce identical ids
+# (they also append the same config digest, see scripts/mobile-config.mjs).
 # Computed on the HOST (git is not in the container, and the bind mount carries
 # no .git) and injected; CI may override it. The same value is also passed as
 # SOURCE_VERSION to every container build, so the bundle's `__SOURCE_VERSION__`
 # stamp (vite.config.ts, shown in the in-app support report) is the commit
-# instead of the timestamp fallback — the id then matches the OTA manifest's.
+# instead of the timestamp fallback — the build the OTA manifest's id starts with.
 MOBILE_OTA_BUILD_ID ?= $(shell git rev-parse --short=8 HEAD)
 
 # Mobile (Capacitor). The web bundle is built in a container (frontend-mobile,
-# which carries the env_file so the NEXT_PUBLIC_* vars are inlined) and synced
+# which carries the env_file its mobile-config.json is made from) and synced
 # into the native projects. The sync (not a bare copy) also regenerates the
 # gitignored capacitor-cordova-android-plugins/ scaffolding that Gradle needs,
 # so always run `make mobile-build` after a fresh checkout. The native compile /

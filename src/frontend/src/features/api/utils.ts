@@ -1,4 +1,5 @@
 import { getNativeCsrfToken } from "@/features/native/csrf";
+import { getMobileConfig } from "@/features/native/mobile-config";
 import { isNativePlatform } from "@/features/native/platform";
 import { getWebCsrfToken } from "./csrf";
 
@@ -32,6 +33,9 @@ export const isJson = (str: string) => {
 };
 
 export function getApiOrigin() {
+  if (isNativePlatform()) {
+    return getMobileConfig().apiOrigin;
+  }
   return import.meta.env.NEXT_PUBLIC_API_ORIGIN ||
     (typeof window !== "undefined" ? window.location.origin : "");
 }

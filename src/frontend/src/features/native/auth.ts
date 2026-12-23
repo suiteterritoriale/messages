@@ -7,22 +7,8 @@ import { AuthSessionCancelledError } from "./auth-errors";
 import { openAuthSession } from "./auth-session";
 import { setNativeCsrfToken } from "./csrf";
 import { nativeFetch } from "./fetch";
+import { getMobileConfig, loadMobileConfig } from "./mobile-config";
 import { computeCodeChallenge, generateCodeVerifier } from "./pkce";
-
-/**
- * Deep-link scheme ending the mobile OIDC flow. The backend allowlists it
- * through MOBILE_AUTH_CALLBACK_SCHEMES (a list, so several environments can be
- * served at once).
- *
- * Per-environment (MOBILE_AUTH_SCHEME) so staging and production builds can sit
- * side by side on one device: two installed apps claiming the same scheme would
- * make Android ask the user which one should receive the login callback, in the
- * middle of the auth flow. The same value must reach both native declarations —
- * the Android manifest through a gradle manifestPlaceholder, the iOS Info.plist
- * through the AUTH_CALLBACK_SCHEME build setting — and the default below must
- * stay in sync with theirs; sso-invariants.test.ts pins that wiring.
- */
-const AUTH_CALLBACK_SCHEME = import.meta.env.MOBILE_AUTH_SCHEME || "stmessages";
 
 type ExchangeResponse = {
   csrf_token: string;
@@ -140,17 +126,20 @@ const completeNativeLogin = async (callbackUrl: string): Promise<void> => {
  * of silently dropping the user back on the home screen. A link with no
  * pending login behind it belongs to no flow of ours and is dropped — leaving
  * it unconsumed is what used to feed it to the *next* attempt.
+ *
+ * The replay happens as soon as the listener is registered, so possibly before
+ * the bootstrap has loaded the mobile config: wait for it here.
  */
-export const resumeNativeLogin = (url: string): void => {
-  if (!url.startsWith(`${AUTH_CALLBACK_SCHEME}://auth`)) {
-    return;
-  }
-  if (!readPendingLogin()) {
-    return;
-  }
-  void completeNativeLogin(url).catch((error: unknown) => {
+export const resumeNativeLogin = async (url: string): Promise<void> => {
+  try {
+    const { authScheme } = await loadMobileConfig();
+    if (!url.startsWith(`${authScheme}://auth`) || !readPendingLogin()) {
+      return;
+    }
+    await completeNativeLogin(url);
+  } catch (error) {
     console.warn("Native login could not be resumed:", error);
-  });
+  }
 };
 
 /**
@@ -164,7 +153,7 @@ export const resumeNativeLogin = (url: string): void => {
  */
 export const nativeLogin = async (): Promise<void> => {
   try {
-    const scheme = AUTH_CALLBACK_SCHEME;
+    const scheme = getMobileConfig().authScheme;
     const codeVerifier = generateCodeVerifier();
     const codeChallenge = await computeCodeChallenge(codeVerifier);
 
@@ -203,7 +192,7 @@ export const nativeLogin = async (): Promise<void> => {
  * the logged-out state must happen even when a step fails.
  */
 export const nativeLogout = async (): Promise<void> => {
-  const scheme = AUTH_CALLBACK_SCHEME;
+  const scheme = getMobileConfig().authScheme;
   try {
     // Ends on a scheme://logout deep link once the IdP round-trip flushed
     // the server-side session.

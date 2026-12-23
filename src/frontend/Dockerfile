@@ -60,6 +60,43 @@ COPY --from=frontend-build /home/frontend/dist /app
 # frontend-deps, frontend-build, and frontend-build-output entirely
 FROM ${FRONTEND_IMAGE} AS frontend-source
 
+# ---- Mobile OTA publisher ----
+# The web build plus the scripts turning it into a signed OTA release (see
+# docs/mobile-release.md, "Publishing from a CI pipeline"). It holds no
+# environment: the job running it provides it, so one image serves every channel.
+#
+# Only the packages the scripts need, at their package-lock.json version. The Capgo
+# CLI also looks for the Capacitor config and the updater plugin, whose version
+# decides the checksum it computes.
+FROM frontend-dev-base AS mobile-ota-deps
+
+ARG DOCKER_USER=1000
+COPY --chown=${DOCKER_USER} package*.json .npmrc ./
+RUN node -e ' \
+    const fs = require("node:fs"); \
+    const pkg = JSON.parse(fs.readFileSync("package.json")); \
+    const all = { ...pkg.dependencies, ...pkg.devDependencies }; \
+    const pick = (name) => [name, all[name]]; \
+    pkg.dependencies = Object.fromEntries([ \
+      "@aws-sdk/client-s3", "@capgo/cli", "@capgo/capacitor-updater", \
+    ].map(pick)); \
+    delete pkg.devDependencies; \
+    fs.writeFileSync("package.json", JSON.stringify(pkg)); \
+  ' && npm install --ignore-scripts --no-audit --no-fund
+
+FROM frontend-dev-base AS mobile-ota
+
+ARG DOCKER_USER=1000
+ARG SOURCE_VERSION
+# The build id of the releases: must be the one the web build was stamped with.
+ENV SOURCE_VERSION=${SOURCE_VERSION}
+COPY --chown=${DOCKER_USER} --from=mobile-ota-deps /home/frontend/package.json ./
+COPY --chown=${DOCKER_USER} --from=mobile-ota-deps /home/frontend/node_modules ./node_modules
+COPY --chown=${DOCKER_USER} capacitor.config.ts ./
+COPY --chown=${DOCKER_USER} scripts ./scripts
+COPY --chown=${DOCKER_USER} src/features/native/*.mjs ./src/features/native/
+COPY --chown=${DOCKER_USER} --from=frontend-source /app ./dist
+
 FROM alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d AS tools-download
 ARG TARGETARCH
 
