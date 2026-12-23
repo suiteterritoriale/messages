@@ -270,7 +270,9 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
     }, [previousSearchParams, searchParams]);
     const mailboxQuery = useMailboxesList({
         query: {
-            refetchInterval: 30 * 1000, // 30 seconds
+            // Only the unread badge needs a hidden tab to poll: it can lag to
+            // spare the server. Coming back to the tab refetches at once.
+            refetchInterval: () => (document.hidden ? 5 : 1) * 60 * 1000,
             // React Query pauses `refetchInterval` on a hidden tab, which is
             // exactly when the unread badge (use-unread-badge) needs to spot
             // mail arriving. Web Push covers that window only for the few users
