@@ -711,7 +711,7 @@ and an "Add to contacts" button on addresses. See [contacts.md](contacts.md).
 | Variable | Default | Description | Required |
 |----------|---------|-------------|----------|
 | `CONTACTS_BASE_URL` | None | Base URL of the Contacts instance. The integration is off while unset, or without `OIDC_STORE_ACCESS_TOKEN` (and `OIDC_STORE_REFRESH_TOKEN` past the first token): Messages calls Contacts with the access token of the user's session. | Optional |
-| `CONTACTS_CHANNEL_ID` | None | Id of the Contacts channel that reports who users write to (scope `interactions:write`). Without a channel, nothing is reported. | Optional |
+| `CONTACTS_CHANNEL_ID` | None | Id of the Contacts channel that reports who users write to (scope `interactions:write`, and `users:create` to also report for the [users who never came to Contacts](contacts.md#users-who-never-came-to-contacts)). Without a channel, nothing is reported. | Optional |
 | `CONTACTS_CHANNEL_API_KEY` | None | API key of the Contacts channel. Supports `_FILE`. | Optional |
 | `CONTACTS_FRONTEND_URL` | None | URL of the Contacts app, where the user opens the full card of a contact (`<url>/contacts/<id>`). Without it, no link to Contacts is shown. Can differ from `CONTACTS_BASE_URL`, which the backend calls. | Optional |
 | `CONTACTS_TIMEOUT` | `2.0` | Timeout in seconds of a call to Contacts. The recipient field waits for it while the user types. | Optional |
@@ -722,7 +722,7 @@ The integration needs on the Contacts instance:
 | Contacts variable | Value | Why |
 |-------------------|-------|-----|
 | `OIDC_RS_ALLOWED_AUDIENCES` | Must include the OIDC client id of Messages | Contacts rejects tokens issued to other audiences. |
-| `OIDC_RS_CREATE_USER` | `True` | Without it, a user who never opened Contacts gets only the mailbox's suggestions, and their reports are dropped. |
+| `OIDC_RS_CREATE_USER` | `True` | Without it, a user who never opened Contacts gets only the mailbox's suggestions, and their reports are dropped, unless the channel holds `users:create`. |
 
 ### Identity Provider (Keycloak)
 
