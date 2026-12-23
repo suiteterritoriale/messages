@@ -42,9 +42,15 @@ UNAVAILABLE_CACHE_KEY = "contacts:unavailable"
 LOOKUP_LIMIT = 10
 # The people Contacts takes in one report from a channel.
 MAX_REPORTED_PEOPLE = 500
+# The dates Contacts takes in one call, all addresses together.
+MAX_HISTORY_DATES = 10_000
 # A report is sent from a worker: nobody waits for it, and Contacts records
 # it under a lock of the user.
 REPORT_TIMEOUT = 10
+# Contacts takes a few seconds to record a history of 500 new addresses.
+HISTORY_TIMEOUT = 60
+# The code of the refusal of a user Contacts does not know.
+UNKNOWN_USER = "unknown_user"
 # The photos the browser loads as they are. Contacts serves the ones it
 # stores over http in development.
 PHOTO_SCHEMES = ("https", "http")
@@ -55,10 +61,13 @@ class ContactsUnavailableError(Exception):
 
 
 class ContactsRefusedError(ContactsUnavailableError):
-    """Contacts refuses the token or the channel: trying again will not help.
+    """Contacts refuses the token or the channel: trying again will not help."""
 
-    Contacts takes a channel call only for a user it knows: one who never
-    opened it is refused.
+
+class ContactsUnknownUserError(ContactsRefusedError):
+    """Contacts does not know the user, and the channel may not create them.
+
+    The channel itself is fine: Contacts takes its calls for other users.
     """
 
 
@@ -200,6 +209,14 @@ class GroupMembers:
     count: int = 0
 
 
+def _error_code(response):
+    """The code Contacts gives to a refusal, or None."""
+    try:
+        return response.json()["errors"][0]["code"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
 def describe_error(error):
     """Name a failed call for the logs, without its message.
 
@@ -225,7 +242,7 @@ class TokenAuth:
         self.token = None
 
     def prepare(self):
-        """The headers and query parameters naming the user to Contacts."""
+        """The headers and body fields naming the user to Contacts."""
         self.token = get_fresh_access_token(self.request)
         if not self.token:
             raise ContactsUnavailableError("No usable access token in the session")
@@ -248,12 +265,16 @@ class ChannelAuth:
         self.user = user
 
     def prepare(self):
-        """The headers and query parameters naming the user to Contacts."""
-        return (
-            {"X-Channel-Id": self.channel_id, "X-API-Key": self.api_key},
-            # Contacts looks the user up by email, then by sub.
-            {"on_behalf_of": self.user.email},
-        )
+        """The headers and body fields naming the user to Contacts.
+
+        In the body: an address in the URL would end up in access logs.
+        """
+        identity = {"on_behalf_of": self.user.email}
+        if self.user.sub:
+            # Contacts looks the user up by sub, then by email, and needs the
+            # sub to create one who never came.
+            identity["sub"] = self.user.sub
+        return {"X-Channel-Id": self.channel_id, "X-API-Key": self.api_key}, identity
 
     def renew(self):
         """A channel key does not expire: nothing to renew."""
@@ -261,17 +282,24 @@ class ChannelAuth:
 
 
 class ContactsClient:
-    """The calls Messages makes to Contacts, for one user."""
+    """The calls Messages makes to Contacts, for one user.
 
-    def __init__(self, base_url, auth, timeout):
+    Once calls keep failing, Contacts is left alone for a while, for everyone.
+    A client without this *breaker* calls anyway, and its failures do not
+    count.
+    """
+
+    def __init__(self, base_url, auth, timeout, *, breaker=True):
         self.api_url = f"{base_url.rstrip('/')}{API_PATH}"
         self.auth = auth
         self.timeout = timeout
+        self.breaker = breaker
 
-    @staticmethod
-    def _record_failure(operation, reason):
+    def _record_failure(self, operation, reason):
         """Log a failure, and leave Contacts alone once they pile up."""
         logger.warning("Contacts %s failed: %s", operation, reason)
+        if not self.breaker:
+            return
         try:
             failures = cache.incr(FAILURES_CACHE_KEY)
         except ValueError:
@@ -289,16 +317,16 @@ class ContactsClient:
 
         Returns the status code and the decoded answer.
         """
-        if cache.get(UNAVAILABLE_CACHE_KEY):
+        if self.breaker and cache.get(UNAVAILABLE_CACHE_KEY):
             raise ContactsUnavailableError("Contacts failed recently")
         for attempt in range(2):
-            headers, auth_params = self.auth.prepare()
+            headers, identity = self.auth.prepare()
             try:
                 response = requests.request(
                     method,
                     f"{self.api_url}{path}",
-                    params={**(params or {}), **auth_params},
-                    json=json,
+                    params=params,
+                    json={**(json or {}), **identity} or None,
                     headers=headers,
                     timeout=self.timeout,
                 )
@@ -315,11 +343,17 @@ class ContactsClient:
         if response.status_code in (401, 403, 429):
             # This user's token or the channel is refused, or the user calls
             # too often: Contacts is not down for everyone.
+            code = _error_code(response)
             logger.warning(
-                "Contacts %s refused: HTTP %s", operation, response.status_code
+                "Contacts %s refused: HTTP %s (%s)",
+                operation,
+                response.status_code,
+                code,
             )
             if response.status_code == 429:
                 raise ContactsUnavailableError("Contacts asks to call less")
+            if code == UNKNOWN_USER:
+                raise ContactsUnknownUserError("Contacts does not know the user")
             raise ContactsRefusedError("Contacts refuses Messages")
         if response.status_code >= 400:
             try:
@@ -447,6 +481,19 @@ class ContactsClient:
             },
         )
 
+    def report_history(self, items):
+        """Give Contacts the whole history of the user with some addresses.
+
+        For each address, Contacts keeps the higher of what it has and what it
+        gets, never the sum: the same call can be sent again.
+        """
+        self._request(
+            "POST",
+            "/interactions/history/",
+            "report sent history",
+            json={"kind": "email_sent", "items": items},
+        )
+
 
 def is_contacts_enabled():
     """Whether Messages is set up to call Contacts as its users."""
@@ -466,7 +513,7 @@ def is_reporting_enabled():
     )
 
 
-def get_reporting_client(user):
+def get_reporting_client(user, *, timeout=REPORT_TIMEOUT, breaker=True):
     """The client reporting to Contacts what *user* did, through the channel."""
     if not is_reporting_enabled():
         raise ContactsUnavailableError("Reports to Contacts are not configured")
@@ -475,7 +522,8 @@ def get_reporting_client(user):
         ChannelAuth(
             settings.CONTACTS_CHANNEL_ID, settings.CONTACTS_CHANNEL_API_KEY, user
         ),
-        REPORT_TIMEOUT,
+        timeout,
+        breaker=breaker,
     )
 
 

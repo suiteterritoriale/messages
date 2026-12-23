@@ -1657,9 +1657,9 @@ class Base(Configuration):
     CONTACTS_BASE_URL = values.Value(
         None, environ_name="CONTACTS_BASE_URL", environ_prefix=None
     )
-    # The Contacts channel (interactions:write) that reports who users write
-    # to: they are sent from a worker, which has no session to take a token
-    # from.
+    # The Contacts channel (interactions:write, and users:create for the users
+    # Contacts does not know) that reports who users write to: they are sent
+    # from a worker, which has no session to take a token from.
     CONTACTS_CHANNEL_ID = values.Value(
         None, environ_name="CONTACTS_CHANNEL_ID", environ_prefix=None
     )

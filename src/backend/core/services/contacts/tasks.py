@@ -1,19 +1,15 @@
 """What Messages reports to Contacts, from a worker."""
 
-from django.core.exceptions import ValidationError
-from django.core.validators import validate_email
-
 from celery.utils.log import get_task_logger
 
 from core import models
-from core.mda.addresses import normalize_address
 from core.services.contacts.client import (
-    MAX_REPORTED_PEOPLE,
     ContactsRefusedError,
     ContactsRequestError,
     ContactsUnavailableError,
     get_reporting_client,
 )
+from core.services.contacts.sent_mail import sent_message_people
 
 from messages.celery_app import app as celery_app
 
@@ -22,44 +18,6 @@ logger = get_task_logger(__name__)
 # Contacts may be down for a while: the report waits 1, 5, then 25 minutes.
 MAX_REPORT_RETRIES = 3
 RETRY_DELAY = 60
-
-
-def sent_message_people(message):
-    """The people *message* was written to, as (address, name) pairs.
-
-    Those in To and Cc, whom the user chose to write to in the open; never
-    those in Bcc, nor the mailbox the message was sent from. Each address
-    once, under the name the mailbox knows it by, if any. A name made up
-    from the address goes as none: Contacts keeps the first name it gets,
-    and would never take the real one after it. An address Contacts would
-    refuse is left out, so that it does not refuse the others with it.
-    """
-    sender = normalize_address(message.sender.email)
-    people = {}
-    recipients = (
-        message.recipients.filter(
-            type__in=[
-                models.MessageRecipientTypeChoices.TO,
-                models.MessageRecipientTypeChoices.CC,
-            ]
-        )
-        .select_related("correspondent")
-        .order_by("type", "created_at")
-    )
-    for recipient in recipients:
-        email = recipient.correspondent.email
-        key = normalize_address(email)
-        if key == sender or key in people:
-            continue
-        try:
-            validate_email(email)
-        except ValidationError:
-            continue
-        name = recipient.correspondent.name
-        if models.Correspondent.is_name_made_up(name, email):
-            name = ""
-        people[key] = (email, name)
-    return list(people.values())[:MAX_REPORTED_PEOPLE]
 
 
 @celery_app.task(bind=True, max_retries=MAX_REPORT_RETRIES)

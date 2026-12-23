@@ -19,6 +19,7 @@ from core.services.contacts import (
     ContactsRefusedError,
     ContactsRequestError,
     ContactsUnavailableError,
+    ContactsUnknownUserError,
     is_contacts_enabled,
     is_reporting_enabled,
 )
@@ -92,7 +93,7 @@ def client():
 @pytest.fixture
 def channel_client():
     """A client calling Contacts through a channel, as reports do."""
-    user = SimpleNamespace(email="agent@brigny.example")
+    user = SimpleNamespace(email="agent@brigny.example", sub="agent-sub")
     return ContactsClient(
         "http://contacts.test/", ChannelAuth("channel-id", "secret", user), 2
     )
@@ -544,8 +545,11 @@ def test_report_sent(channel_client):
             {"email": "jean@perso.example", "name": "Jean Dupont"},
             {"email": "ana@x.example", "name": ""},
         ],
+        "on_behalf_of": "agent@brigny.example",
+        "sub": "agent-sub",
     }
-    assert "on_behalf_of=agent%40brigny.example" in request.url
+    # An address in the URL would end up in access logs.
+    assert request.url == f"{API}/interactions/"
     assert request.headers["X-Channel-Id"] == "channel-id"
     assert request.headers["X-API-Key"] == "secret"
 
@@ -563,6 +567,82 @@ def test_report_sent_refused(channel_client):
         channel_client.report_sent([("jean@perso.example", "")])
 
     assert cache.get(UNAVAILABLE_CACHE_KEY) is None
+
+
+@responses.activate
+def test_report_for_a_user_without_sub(channel_client):
+    """The email alone names a user Messages has no sub for."""
+    responses.post(f"{API}/interactions/", status=204)
+    channel_client.auth.user.sub = None
+
+    channel_client.report_sent([("jean@perso.example", "")])
+
+    body = json.loads(responses.calls[0].request.body)
+    assert body["on_behalf_of"] == "agent@brigny.example"
+    assert "sub" not in body
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    ("answer", "error"),
+    [
+        ({"json": {"errors": [{"code": "unknown_user"}]}}, ContactsUnknownUserError),
+        ({"json": {"errors": [{"code": "permission_denied"}]}}, ContactsRefusedError),
+        # Not from Contacts itself: a proxy in front of it.
+        ({"body": "Forbidden"}, ContactsRefusedError),
+        ({"json": {"errors": []}}, ContactsRefusedError),
+        ({"json": ["Forbidden"]}, ContactsRefusedError),
+    ],
+)
+def test_an_unknown_user_is_not_a_refused_channel(channel_client, answer, error):
+    """Only the code of Contacts tells that the next user may go through."""
+    responses.post(f"{API}/interactions/", status=403, **answer)
+
+    with pytest.raises(ContactsRefusedError) as raised:
+        channel_client.report_sent([("jean@perso.example", "")])
+
+    assert raised.type is error
+
+
+@responses.activate
+def test_report_history(channel_client):
+    """The history goes as it is, on behalf of the user."""
+    responses.post(f"{API}/interactions/history/", status=204)
+    items = [
+        {
+            "email": "jean@perso.example",
+            "name": "Jean Dupont",
+            "count": 1,
+            "last_at": "2026-12-01T09:00:00+00:00",
+            "recent": [{"at": "2026-12-01T09:00:00+00:00", "people": 2}],
+        }
+    ]
+
+    channel_client.report_history(items)
+
+    assert json.loads(responses.calls[0].request.body) == {
+        "kind": "email_sent",
+        "items": items,
+        "on_behalf_of": "agent@brigny.example",
+        "sub": "agent-sub",
+    }
+
+
+@responses.activate
+def test_a_client_without_breaker_stays_out_of_it(channel_client):
+    """Its failures do not make Contacts be left alone, nor stop its calls."""
+    channel_client.breaker = False
+    responses.post(f"{API}/interactions/history/", status=503)
+
+    for _ in range(FAILURES_THRESHOLD):
+        with pytest.raises(ContactsUnavailableError):
+            channel_client.report_history([])
+    assert not cache.get(UNAVAILABLE_CACHE_KEY)
+
+    cache.set(UNAVAILABLE_CACHE_KEY, True)
+    with pytest.raises(ContactsUnavailableError):
+        channel_client.report_history([])
+    assert len(responses.calls) == FAILURES_THRESHOLD + 1
 
 
 @pytest.mark.parametrize(

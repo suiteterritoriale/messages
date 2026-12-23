@@ -131,8 +131,61 @@ Reports need a Contacts channel holding `interactions:write`
 (`CONTACTS_CHANNEL_ID`, `CONTACTS_CHANNEL_API_KEY`): the worker has no
 session to take a token from. Without one, nothing is reported. While
 Contacts is unavailable, a report is tried again 1, 5 and 25 minutes later,
-then dropped. A report Contacts refuses is dropped at once: Contacts takes
-those of the users it knows only (see [Authentication](#authentication)).
+then dropped. A report Contacts refuses is dropped at once, such as the one of
+a user it does not know (see [Users who never came to
+Contacts](#users-who-never-came-to-contacts)).
+
+### The messages sent before
+
+Reports leave out the messages sent before Messages made them, those of an
+imported mailbox, and those dropped while Contacts was down. A command gives
+Contacts the whole history of each user:
+
+```bash
+python manage.py backfill_contacts --dry-run    # the volumes, without any call
+python manage.py backfill_contacts [--user EMAIL] [--limit N]
+```
+
+For each address, Messages sends the number of messages, the date of the last
+one, and the date and number of people of those of the last 12 months. Contacts
+computes the score, and keeps the higher of its own and this one, never the
+sum. So the command can be run again at any time, after an interruption or a
+new import, and Messages keeps no trace of it. An address the user removed from
+their other contacts comes back, though.
+
+The command leaves out the users who never logged in to Messages, known by
+their email only: without their `sub`, the history could go to someone else.
+Run it again once they have logged in.
+
+Each message goes to the address book of one user at most:
+
+| Sent message | Address book |
+| --- | --- |
+| With a known sender, from any mailbox | the one of this sender |
+| Imported into the mailbox that has the address of the user, if they have access to it | the one of this user |
+| Neither sender nor channel, dated before 2026-03-16, in that same mailbox | the one of this user |
+| Imported into a shared mailbox | none: nobody knows who sent it |
+| Sent through `/submit/`, automatic reply | none |
+
+2026-03-16 is the release of automatic replies: nothing tells them from the
+messages imported before imports kept a trace of their channel. Are also left
+out: spam, the addresses hidden from the suggestions of the mailbox, and the
+messages sent from Messages less than an hour ago, whose own report may still
+come.
+
+The command stops when Contacts refuses the channel, or fails for three users in
+a row. Its failures do not count as those of the recipient field (see [When
+Contacts is unavailable](#when-contacts-is-unavailable)).
+
+### Users who never came to Contacts
+
+Contacts refuses the reports of a user it does not know, unless the channel also
+holds `users:create`. It then creates their account from their `sub` and their
+email, and completes it at their first visit.
+
+Before granting this scope, check that Messages and Contacts get the same `sub`
+for the same person: otherwise their first login to Contacts may be refused. See
+the documentation of the external API of Contacts.
 
 ## Authentication
 
@@ -154,9 +207,10 @@ only with `OIDC_RS_CREATE_USER`. Without it, a user who never opened Contacts
 gets only the mailbox's own suggestions.
 
 Reports alone go through a channel, from a worker: Messages authenticates as
-itself (`X-Channel-Id` and `X-API-Key` headers) and names the user with
-`on_behalf_of` (their email). Contacts accepts a channel on `/interactions/`
-only, and for a user it already knows.
+itself (`X-Channel-Id` and `X-API-Key` headers) and names the user in the body,
+by their email (`on_behalf_of`) and their `sub`: an address in the URL would end
+up in access logs. Contacts accepts a channel on `/interactions/` and
+`/interactions/history/` only.
 
 ## When Contacts is unavailable
 
