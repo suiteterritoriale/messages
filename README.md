@@ -95,8 +95,8 @@ The easiest way to start working on the project is to use [GNU Make](https://www
 $ make bootstrap
 ```
 
-This command builds all required containers, installs dependencies, performs
-database migrations and compiles translations. Later it's a good idea to run
+This command builds all required containers, installs dependencies and performs
+database migrations. Later it's a good idea to run
 `make update` each time you are pulling code from the project repository to avoid
 dependency-related or migration-related issues.
 
@@ -104,7 +104,8 @@ Your Docker services should now be up and running 🎉
 
 You can access the project by going to <http://localhost:8900>.
 
-You will be prompted to log in. The default credentials are:
+You will be prompted to log in. These accounts live in the development Keycloak
+realm; the first login creates the matching user in Messages:
 
 ```
 email: user{1,2,3}@example.local
