@@ -1916,7 +1916,8 @@ class Base(Configuration):
             if value < 0:
                 raise ValueError(f"{name} must not be negative, got {value}")
         if (
-            self.MESSAGES_DKIM_VERIFY_OUTGOING_REQUIRE_DNSSEC
+            self.MESSAGES_DKIM_VERIFY_OUTGOING
+            and self.MESSAGES_DKIM_VERIFY_OUTGOING_REQUIRE_DNSSEC
             and self.DNS_RESOLVER_BACKEND != "recursive"
         ):
             # The system backend never reports a validated answer, so every

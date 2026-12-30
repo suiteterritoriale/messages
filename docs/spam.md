@@ -113,7 +113,7 @@ global → mail domain. (A future enhancement could add a per-mailbox layer.)
 |------------------|--------|---------|
 | `rspamd_url`     | string | Base URL of the rspamd HTTP endpoint (`/checkv2` is appended). Omit to disable rspamd. |
 | `rspamd_auth`    | string | Optional value for the `Authorization` header sent to rspamd. |
-| `inbound_auth`   | string | Sender-auth backend: `native`, `rspamd`, `arc`, or `authentication-results`. Omit/empty to disable DKIM/DMARC checks. |
+| `inbound_auth`   | string | Sender-auth backend: `native`, `rspamd`, `arc`, or `authentication-results`. Omit/empty to disable DKIM/DMARC checks. Any other value logs a warning and shows every external message as unverified. |
 | `inbound_auth_shadow` | string | A second sender-auth backend evaluated and logged only, for comparison (see [Shadow evaluation](#shadow-evaluation)). |
 | `trusted_relays` | int    | Number of sender-side `Received`/`Authentication-Results` blocks to trust, counting from the boundary our own MTA prepends. Default `0` (trust only our own hop). Raise this when a fixed upstream gateway sits in front. Not used by `inbound_auth: "arc"`. |
 | `trusted_arc_sealers` | list | ARC sealer `d=` allowlist. **Fail closed: `[]` (or absent) trusts nothing** — you must list your sealers. Used by `inbound_auth: "arc"` and by `arc_verdict` rules, and enables the ARC `RETRY`-on-DNS-failure hold (see [ARC relay-trust](#arc-relay-trust)). |
@@ -135,12 +135,50 @@ The inbound-auth step produces a **sender-auth verdict** independent of the spam
 verdict, stored in `postmark["auth"]` and surfaced in the UI (below):
 
 - `fail` → the message is a likely **forgery** (DMARC fail).
-- `none` → the sender's identity **could not be verified** (DKIM not passing,
-  no enforceable DMARC).
+- `none` → the sender's identity **could not be verified** (no valid aligned
+  DKIM signature, but no DMARC fail either).
 - `weak` (`native` only) → the From domain **signed it with a key too weak to
   trust**: an aligned signature verifies, but only with an RSA key below
   `MESSAGES_DKIM_VERIFY_MIN_RSA_KEY_SIZE`.
 - verified → nothing recorded (no banner).
+
+### What decides the verdict
+
+| Aligned DKIM signature | DMARC policy of the From domain | Aligned SPF | Verdict |
+|---|---|---|---|
+| valid | any, or no record | not needed | **verified** |
+| none valid | `quarantine` or `reject` | `pass` | **unverified** |
+| none valid | `quarantine` or `reject` | no `pass` | **forged** |
+| none valid | `none`, or no record | any | **unverified** |
+
+These are the main cases. Weak keys, failed lookups and repeated headers are
+covered [below](#rspamd-symbol--outcome-mode-rspamd).
+
+- **DKIM verifies.** Only an aligned signature proves that the domain sent the
+  message, and it covers the content. It does not prove that the person or the
+  content is honest.
+- **SPF only clears a message of forgery.** SPF tells that the domain allows the
+  sending IP address, and a domain may allow a host it shares with others, or
+  anyone (`+all`). A DMARC pass on SPF alone is therefore unverified, in every
+  mode. This is stricter than DMARC on purpose: a sender with SPF and no aligned
+  DKIM signature keeps the warning. An SPF fail does not matter when DKIM is
+  valid: forwarding breaks SPF.
+- **DMARC tells forged from unverified.** Without a policy that asks for
+  `quarantine` or `reject`, a missing or broken signature proves nothing.
+  Publishing a DMARC record never makes a message verified, it can only make the
+  verdict stricter.
+- **Aligned** means the same organizational domain, per the Public Suffix List:
+  `mail.example.com` can sign for `example.com`, and the reverse. This is the
+  DMARC default, also used without a DMARC record. A domain that publishes
+  `adkim=s` accepts only its exact name. Only `native` mode reads `adkim`; in the
+  other modes it counts through the upstream DMARC result.
+
+The verdict does not reject a message or move it to Junk. A forged message shows
+a red banner, does not join an existing thread by default
+(`MESSAGES_THREADING_MIN_SENDER_AUTH`), and its calendar reply is not applied.
+[`sender_trust` rules](#trusted-senders) need a verified message.
+
+### Modes
 
 The backend is selected by `SPAM_CONFIG["inbound_auth"]`:
 
@@ -187,18 +225,15 @@ otherwise an aligned signature that only verifies with a short RSA key yields
 **weak** (`auth = "weak"`, native mode); otherwise if DMARC is `undecided` or
 DKIM is not an aligned `pass`, **unverified** (`auth = "none"`); otherwise
 verified. A DMARC lookup that
-failed, or a broken record, is not a forgery, but it does not tell us the
-`adkim` the domain asks for. A message with several `From:` domains, or a
+failed, or a broken record (which `native` mode reads as `p=none` instead), is
+not a forgery, but it does not tell us the `adkim` the domain asks for. A
+message with several `From:` domains, or a
 repeated header field that may occur only once (`From:`, `Sender:`,
 `Reply-To:`, `To:`, `Cc:`, `Bcc:`, `Subject:`, `Date:`, `Message-ID:`,
 `In-Reply-To:`, `References:`, `MIME-Version:`, `Content-Type:`,
 `Content-Transfer-Encoding:`), is never verified: the UI shows the first
 field, while a DKIM signature covers the last one. Apart from `From:`, the
 From domain is still evaluated, so a DMARC fail still shows as forged.
-
-> **SPF is not surfaced as a standalone verdict.** It feeds DMARC (natively in
-> `native` mode, inside rspamd in `rspamd` mode). The user-facing auth verdict
-> is DKIM + DMARC only.
 
 ### Native mode (DKIM + SPF + DMARC)
 
@@ -282,14 +317,6 @@ The requested policy is deterministic: `pct` below 100 and RFC 9989's `t=y` are
 read as "not selected", i.e. the next weaker policy (`reject` → `quarantine`,
 `quarantine` → `none`). So `p=reject; pct=10` still flags, `p=quarantine; pct=50`
 does not.
-
-A DMARC pass through aligned SPF alone, with no aligned DKIM signature, is
-shown as `none` (unverified), not verified: the final rule above wants DKIM,
-the same as in `rspamd` mode.
-
-> **These two choices are provisional** and may evolve once native mode has
-> been compared with rspamd on real traffic (see
-> [Shadow evaluation](#shadow-evaluation)).
 
 **Forwarded mail.** Mailing lists and forwarders break SPF by design and DKIM
 often, so legitimate forwarded mail from a `p=reject` domain fails DMARC on
@@ -590,12 +617,11 @@ Like any other rule, `inbox` ends the evaluation when it matches: put the rules
 that must also apply to known correspondents (e.g. a `drop`) before it.
 
 The From address is chosen by the sender, so only an authenticated one can be
-trusted: inbound authentication must be enabled for the domain and prove that
-the From domain sent the message, through a DMARC pass (modes `rspamd`, `arc`
-and `authentication-results`) or a DKIM signature of the From domain itself
-(modes `native` and `rspamd`). A verified verdict alone is not enough: outside
-`native` mode it accepts a DKIM signature of any domain when the From domain
-publishes no DMARC policy, so anyone could pose as such a correspondent. A
+trusted: inbound authentication must be enabled for the domain and the message
+must be verified, which takes an aligned DKIM signature. A DMARC pass on SPF
+alone is not enough. Outside `native` mode, a verified message also needs a
+DMARC pass, or in `rspamd` mode a signature of the From domain itself: without
+either, only a domain related to the From domain (e.g. a subdomain) signed it. A
 `sender_trust` rule without `inbound_auth` therefore sees every sender as
 `unknown`, and logs a warning. The rule needs that verdict before rspamd runs,
 so it computes it on demand, once: the inbound authentication step reuses it. A
@@ -682,7 +708,7 @@ and weak senders, and a `gpp_bad` icon for forged senders.
 |-------------------|---------------|-------------|
 | Forged / Unverified sender | `postmark["auth"]` = `fail` / `none` | Inbound-auth step (DKIM/DMARC) — for mode `rspamd`, from the symbol table above |
 | Suspected spam    | `postmark["spam"]` = `possible` / `likely` | rspamd **action** `add header` → possible, `rewrite subject` → likely; `quarantine` / `reject` on a message an `inbox` rule matched (e.g. a [trusted sender](#trusted-senders)), except an antivirus `reject` → likely |
-| Processing failed | `postmark["processing"]` = `fail` | Deferral-window expiry force-delivery (any persistently failing step) |
+| Processing failed | `postmark["processing"]` = `fail` | Deferral-window expiry force-delivery (any persistently failing step). When that step came before the inbound-auth one, the message is also marked unverified |
 
 Note the two-tier design: rspamd's mid-confidence actions (`add header`,
 `rewrite subject`) produce an **inbox banner**, while its high-confidence actions

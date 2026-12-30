@@ -653,7 +653,7 @@ class TestDNSChecking:  # pylint: disable=too-many-public-methods
 
             result = check_single_record(maildomain, expected_record)
 
-            assert result["status"] != "insecure"
+            assert result["status"] == "correct"
 
     def test_check_single_record_dmarc_lookalike_is_not_a_dmarc_record(
         self, maildomain_factory

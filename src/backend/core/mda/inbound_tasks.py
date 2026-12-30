@@ -30,6 +30,7 @@ from core.mda.dispatch_webhooks import (
     load_cached_webhook_results,
     persist_cached_webhook_results,
 )
+from core.mda.inbound_auth import VERDICT_UNVERIFIED, get_inbound_auth_mode
 from core.mda.inbound_create import (
     _create_message_from_inbound,
     _record_divergent_rcpt,
@@ -554,6 +555,14 @@ def process_inbound_message_task(self, inbound_message_id: str):
                 age,
             )
             _stamp_processing_failed(ctx)
+            if (
+                get_inbound_auth_mode(ctx.spam_config)
+                and not ctx.auth_checked
+                and not inbound_message.is_internal
+            ):
+                # The failed step came before the auth check. No verdict would
+                # read as verified, for threading among others.
+                ctx.postmark["auth"] = VERDICT_UNVERIFIED
             deferral_expired = True
             # The message is being forced to the inbox, so it is no longer
             # treated as spam. Normalize ctx.is_spam so downstream consumers

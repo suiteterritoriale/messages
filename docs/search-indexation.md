@@ -182,7 +182,7 @@ full reindex (`search_reindex --all`).
 by the scheduled drains, the management command, and the deferrer:
 
 - Prefetches `accesses`, `messages → sender`, and `messages → recipients →
-  contact` in one pass to avoid N+1 queries.
+  correspondent` in one pass to avoid N+1 queries.
 - Iterates threads with `iterator(chunk_size=OPENSEARCH_BULK_CHUNK_SIZE)`
   (default `50`) to cap memory usage on large result sets and bound the
   per-request payload sent to the cluster.

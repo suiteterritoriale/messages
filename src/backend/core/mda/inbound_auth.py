@@ -20,7 +20,9 @@ Rules applied for every backend:
   - Else, if the best aligned DKIM signature only verifies with a short RSA
     key (``native``), return ``"weak"``.
   - Else, if DMARC is ``temperror`` or ``permerror``, return ``"none"``.
-  - If DMARC is absent or passes, DKIM alone decides.
+  - If DMARC is absent or passes, DKIM alone decides. A DMARC pass on SPF
+    alone is not forged, but never verified: the SPF record may allow a shared
+    host, or anyone (``+all``).
 
 The backend is picked by ``SPAM_CONFIG["inbound_auth"]``:
   - ``"native"``: full local evaluation. DKIM verified locally, SPF
@@ -42,6 +44,7 @@ The backend is picked by ``SPAM_CONFIG["inbound_auth"]``:
   ``header.d`` (or ``header.i``) of the ``dkim=pass`` result. These backends
   do not tell us ``adkim``, so alignment is relaxed.
   - missing / ``None``: disabled, always returns ``None``.
+  - any other value: ``"none"``, with a log warning.
 
 Backend failures (DNS lookup blowing up, rspamd unreachable, no AR header from
 any trusted relay) collapse to ``"none"`` — we never claim a sender is
@@ -565,8 +568,11 @@ def get_inbound_auth_mode(
     Empty or missing values become an empty string. Callers can treat the
     result with ``if not mode`` as "disabled" and compare directly against
     the supported mode names. ``key`` reads ``inbound_auth_shadow`` instead.
+
+    A value that is not a string (``true``) reads as an unknown mode: raising
+    here would hold every message of the domain.
     """
-    return (spam_config.get(key) or "").strip().lower()
+    return str(spam_config.get(key) or "").strip().lower()
 
 
 def trusted_arc_sealers(spam_config: dict[str, Any]) -> set[str]:
@@ -658,6 +664,8 @@ def from_is_authenticated(
     message. Outside native mode, a verified verdict only needs a DKIM
     signature in relaxed alignment with the From domain. This function asks
     more: DMARC passes, or the From domain itself signed the message.
+
+    A DMARC pass on SPF alone is unverified, so it is not enough here either.
 
     Returns False when inbound authentication is disabled or the mode is
     unknown.
@@ -780,8 +788,9 @@ def check_inbound_authentication(
             dkim = _ar_dkim_outcome(ar_values, from_domain)
             dmarc = _ar_outcome("dmarc", ar_values)
     else:
+        # Nothing was checked: ``None`` would read as verified.
         logger.warning("Unknown inbound_auth mode: %s", mode)
-        return None
+        return VERDICT_UNVERIFIED
 
     logger.info("Inbound auth: mode=%s dkim=%s dmarc=%s", mode, dkim, dmarc)
 

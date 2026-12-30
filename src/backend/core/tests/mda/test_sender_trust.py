@@ -177,7 +177,7 @@ class TestLocalSenderTrustBackend:
         assert trust == SenderTrust.UNKNOWN
 
     def test_unicode_domain_matches_its_a_label(self):
-        """The sender arrives as an A-label, the contact as it was typed."""
+        """The sender arrives as an A-label, the correspondent as it was typed."""
         mailbox = factories.MailboxFactory()
         _write_to(mailbox, "Bob@München.example")
 
@@ -587,15 +587,15 @@ class TestSenderTrustPipeline:
     @pytest.mark.parametrize(
         "symbols,trusted",
         [
-            # Another domain signed a From of a domain without DMARC: the
-            # verdict is verified, yet anyone could have sent it.
-            ({"R_DKIM_ALLOW": {"options": ["attacker.example:s=sel"]}}, False),
+            # A subdomain signed, and no DMARC result accepts it for the From
+            # domain.
+            ({"R_DKIM_ALLOW": {"options": ["sub.partner.example:s=sel"]}}, False),
             # The From domain signed the message itself.
             (SENDER_DOMAIN_SIGNED, True),
             # DMARC passes: the signature is aligned with the From domain.
             (
                 {
-                    "R_DKIM_ALLOW": {"options": ["attacker.example:s=sel"]},
+                    "R_DKIM_ALLOW": {"options": ["sub.partner.example:s=sel"]},
                     "DMARC_POLICY_ALLOW": {},
                 },
                 True,
@@ -615,6 +615,29 @@ class TestSenderTrustPipeline:
         assert ctx.from_authenticated is trusted
         assert ctx.keep_out_of_junk is trusted
         assert ctx.is_spam is not trusted
+
+    @pytest.mark.parametrize(
+        "dkim",
+        [{}, {"R_DKIM_ALLOW": {"options": ["esp.example:s=sel"]}}],
+        ids=["unsigned", "signed by another domain"],
+    )
+    def test_dmarc_pass_on_spf_alone_is_not_trusted(self, dkim):
+        """The SPF record may allow anyone (``+all``, a shared host). The auth
+        check is not mocked."""
+        mailbox = factories.MailboxFactory()
+        _write_to(mailbox, SENDER)
+        ctx = self._ctx(
+            mailbox, spam_config=self._config(TRUSTED_TO_INBOX, inbound_auth="rspamd")
+        )
+        ctx.parsed_email["headers"] = [{"name": "From", "value": SENDER}]
+        result = {"action": "reject", "symbols": {"DMARC_POLICY_ALLOW": {}, **dkim}}
+
+        with patch("core.mda.spam.call_rspamd", return_value=("reject", None, result)):
+            run_inbound_pipeline(build_inbound_pipeline(ctx), ctx)
+
+        assert ctx.postmark["auth"] == "none"
+        assert ctx.from_authenticated is False
+        assert ctx.is_spam is True
 
     def test_rspamd_outage_matches_no_rule(self):
         """An unanswered auth check is no evidence: held for retry, not junked."""

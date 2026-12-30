@@ -631,7 +631,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
             transaction.set_rollback(True)
             return None
 
-    # --- 6. Create Recipient Contacts and Links --- #
+    # --- 6. Create Recipient Correspondents and Links --- #
     # deduplicate recipients
     recipient_types_to_process = []
     for type_choice, type_name in [

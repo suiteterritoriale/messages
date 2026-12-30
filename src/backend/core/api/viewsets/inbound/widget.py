@@ -41,8 +41,8 @@ class WidgetChannelThrottle(SimpleRateThrottle):
     so it offers no secrecy — anyone who scrapes it can POST. Keying the
     throttle on the channel (not the source IP) caps the total inbound volume
     a single widget can push into its mailbox regardless of how many IPs the
-    caller rotates through, bounding mailbox/blob/Contact/Thread growth and
-    per-message AI labeling cost.
+    caller rotates through, bounding mailbox/blob/Correspondent/Thread growth
+    and per-message AI labeling cost.
     """
 
     scope = "widget_inbound_channel"

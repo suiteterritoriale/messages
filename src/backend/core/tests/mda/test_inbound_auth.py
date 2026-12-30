@@ -83,11 +83,14 @@ class TestCheckInboundAuthenticationDisabled:
     def test_empty_string_returns_none(self):
         assert check_inbound_authentication(RAW_EMAIL, {}, {"inbound_auth": ""}) is None
 
-    def test_unknown_mode_returns_none(self):
-        """An unrecognised mode is treated as disabled (with a log warning)."""
+    @pytest.mark.parametrize("mode", ["natve", True])
+    def test_unknown_mode_is_unverified(self, mode, caplog):
+        """Nothing was checked: a typo must not look like a verified sender."""
         assert (
-            check_inbound_authentication(RAW_EMAIL, {}, {"inbound_auth": "wat"}) is None
+            check_inbound_authentication(RAW_EMAIL, {}, {"inbound_auth": mode})
+            == VERDICT_UNVERIFIED
         )
+        assert "Unknown inbound_auth mode" in caplog.text
 
 
 def _sig(domain, result="pass"):
@@ -1778,6 +1781,86 @@ class TestProcessInboundMessageAuthIntegration:
             process_inbound_message_task.run(str(inbound_message.id))
 
         assert mock_create_message.call_args[1]["postmark"]["auth"] == "none"
+
+    @override_settings(
+        SPAM_CONFIG={
+            "inbound_auth": "authentication-results",
+            "inbound_auth_shadow": True,
+        }
+    )
+    @patch("core.mda.inbound_tasks._create_message_from_inbound")
+    def test_shadow_value_of_the_wrong_type_does_not_break_delivery(
+        self, mock_create_message
+    ):
+        """The per-domain settings schema does not check it."""
+        mailbox = factories.MailboxFactory()
+        inbound_message = _queue_inbound(mailbox)
+        mock_create_message.return_value = True
+
+        with patch.object(process_inbound_message_task, "update_state", Mock()):
+            result = process_inbound_message_task.run(str(inbound_message.id))
+
+        assert result["success"] is True
+        assert mock_create_message.call_args[1]["postmark"]["auth"] == "none"
+
+    @pytest.mark.parametrize(
+        "origin,mode,expected",
+        [
+            (enums.InboundOrigin.MTA, "native", "none"),
+            (enums.InboundOrigin.MTA, "", None),
+            (enums.InboundOrigin.INTERNAL, "native", None),
+        ],
+        ids=["external", "auth disabled", "internal"],
+    )
+    def test_forced_delivery_without_the_auth_check(self, origin, mode, expected):
+        """A step before the auth check kept failing past the deferral window:
+        no verdict would read as verified."""
+        mailbox = factories.MailboxFactory()
+        inbound_message = _queue_inbound(mailbox)
+        models.InboundMessage.objects.filter(pk=inbound_message.pk).update(
+            created_at=timezone.now() - DEFERRAL_MAX_AGE - timedelta(hours=1),
+            envelope={**MTA_ENVELOPE, "origin": origin},
+        )
+
+        with (
+            override_settings(SPAM_CONFIG={"inbound_auth": mode}),
+            patch(
+                "core.mda.inbound_tasks.run_inbound_pipeline",
+                return_value=(Decision.RETRY, "webhook"),
+            ),
+            patch.object(process_inbound_message_task, "update_state", Mock()),
+        ):
+            process_inbound_message_task.run(str(inbound_message.id))
+
+        message = models.Message.objects.get(mime_id="abc@example.com")
+        assert message.postmark["processing"] == "fail"
+        assert message.postmark.get("auth") == expected
+
+    def test_forced_delivery_does_not_join_a_thread_kept_to_verified_senders(self):
+        mailbox = factories.MailboxFactory()
+        parent = factories.MessageFactory(
+            thread=factories.ThreadAccessFactory(mailbox=mailbox).thread,
+            mime_id="parent@example.com",
+        )
+        inbound_message = _queue_inbound(
+            mailbox, b"In-Reply-To: <parent@example.com>\r\n" + RAW_EMAIL
+        )
+        models.InboundMessage.objects.filter(pk=inbound_message.pk).update(
+            created_at=timezone.now() - DEFERRAL_MAX_AGE - timedelta(hours=1)
+        )
+
+        with (
+            override_settings(
+                SPAM_CONFIG={"inbound_auth": "native", "rspamd_url": "http://rspamd"},
+                MESSAGES_THREADING_MIN_SENDER_AUTH=enums.ThreadingSenderAuth.VERIFIED,
+            ),
+            patch("core.mda.spam.call_rspamd", return_value=(None, "down", None)),
+            patch.object(process_inbound_message_task, "update_state", Mock()),
+        ):
+            process_inbound_message_task.run(str(inbound_message.id))
+
+        message = models.Message.objects.get(mime_id="abc@example.com")
+        assert message.thread_id != parent.thread_id
 
     @override_settings(
         SPAM_CONFIG={

@@ -291,7 +291,7 @@ class TestApiMessages:
             role=enums.ThreadAccessRoleChoices.EDITOR,
         )
 
-        # Contacts
+        # Correspondents
         sender_correspondent1 = factories.CorrespondentFactory(
             email="sender1@example.com", mailbox=mailbox
         )

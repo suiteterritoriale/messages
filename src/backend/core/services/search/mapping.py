@@ -59,7 +59,7 @@ MESSAGE_MAPPING = {
                 "type": "text",
                 "fields": {"keyword": {"type": "keyword", "ignore_above": 256}},
             },
-            # Contacts
+            # Correspondents
             "sender_name": {
                 "type": "text",
                 "analyzer": "email_analyzer",

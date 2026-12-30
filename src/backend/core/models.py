@@ -2258,8 +2258,8 @@ class Correspondent(BaseModel):
     def is_name_made_up(name, email):
         """Whether *name* says nothing the address does not already say.
 
-        Contacts used to be created with the local part of their address, as
-        written, or the address itself, as their name, and the Contacts app
+        Correspondents used to be created with the local part of their address,
+        as written, or the address itself, as their name, and the Contacts app
         names the people it has no name for after their address. Such a name
         went out in the headers of the messages sent to them as if someone
         had chosen it. A name only made of letters and digits, such as

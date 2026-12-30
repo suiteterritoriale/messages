@@ -355,7 +355,7 @@ draft is threaded under the inbound message, ``Re:``-prefixed, and
 addressed to the original sender — the user reviews and refines it
 in the UI, then sends with a click. **We do not auto-send.**
 
-Implementation reuses the autoreply pipeline (sender contact, subject
+Implementation reuses the autoreply pipeline (sender correspondent, subject
 prefix, message + recipient creation, signature resolution); the only
 difference is the body lands in `draft_blob` (the rich-text editor's
 JSON shape, from the template's `raw_body`), not in `blob`. The

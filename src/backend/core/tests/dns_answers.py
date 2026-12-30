@@ -52,7 +52,7 @@ def txt_answer(*values, name="example.com", secure=False, ttl=DEFAULT_TTL):
     A value longer than 255 octets is split across chunks the way an
     authoritative server must, so callers do not have to think about the limit.
     """
-    return txt_answer_chunked(
+    return txt_answer_raw(
         *[_split_chunks(v) for v in values], name=name, secure=secure, ttl=ttl
     )
 
@@ -114,10 +114,6 @@ def _escape(value):
 
 
 def _split_chunks(value):
+    """``value`` as character-strings of at most 255 octets."""
     encoded = value.encode()
-    if len(encoded) <= 255:
-        return [value]
-    return [
-        encoded[i : i + 255].decode("utf-8", "surrogateescape")
-        for i in range(0, len(encoded), 255)
-    ]
+    return [encoded[i : i + 255] for i in range(0, len(encoded), 255)] or [b""]

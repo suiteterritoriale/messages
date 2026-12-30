@@ -75,6 +75,7 @@ def test_require_dnssec_needs_the_recursive_backend():
         """Fake test settings."""
 
         DNS_RESOLVER_BACKEND = "system"
+        MESSAGES_DKIM_VERIFY_OUTGOING = True
         MESSAGES_DKIM_VERIFY_OUTGOING_REQUIRE_DNSSEC = True
 
     with pytest.raises(ValueError, match="REQUIRE_DNSSEC"):
@@ -84,9 +85,23 @@ def test_require_dnssec_needs_the_recursive_backend():
         """Fake test settings."""
 
         DNS_RESOLVER_BACKEND = "recursive"
+        MESSAGES_DKIM_VERIFY_OUTGOING = True
         MESSAGES_DKIM_VERIFY_OUTGOING_REQUIRE_DNSSEC = True
 
     RecursiveSettings()
+
+
+def test_require_dnssec_is_inert_without_the_outgoing_check():
+    """A sub-option left set must not stop startup once its parent is off."""
+
+    class TestSettings(Base):
+        """Fake test settings."""
+
+        DNS_RESOLVER_BACKEND = "system"
+        MESSAGES_DKIM_VERIFY_OUTGOING = False
+        MESSAGES_DKIM_VERIFY_OUTGOING_REQUIRE_DNSSEC = True
+
+    TestSettings()
 
 
 @pytest.mark.parametrize("backend", ["system", "recursive"])

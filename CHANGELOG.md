@@ -34,14 +34,16 @@ and this project adheres to
   sends the SMTP context (sender, client address, HELO) with each recipient
   check.
 - `inbound_auth: "native"` now evaluates SPF (RFC 7208) and DMARC (RFC 7489)
-  locally, so it can flag forged mail without rspamd. SPF allows 30 DNS
+  locally, so it can flag forged mail without rspamd. SPF can clear a message
+  of forgery, but only an aligned DKIM signature verifies it. SPF allows 30 DNS
   lookups like rspamd, instead of the RFC's 10. A trusted ARC sealer's
   `dmarc=pass` overrides the forgery verdict for forwarded mail
 - `SPAM_CONFIG["inbound_auth_shadow"]` evaluates a second sender-auth backend
   and logs its verdict next to the primary one, to compare them on real traffic
 - `DNS_RESOLVER_BACKEND` selects the system stub resolver (default) or a
-  recursive, DNSSEC-validating resolver for every DNS lookup.
-  `DNS_RESOLVER_CACHE_MAX_TTL`, `DNS_RESOLVER_CACHE_NEGATIVE_TTL` and
+  recursive, DNSSEC-validating resolver for mail delivery, sender
+  authentication and the DNS check, not for outgoing HTTP requests or IMAP
+  imports. `DNS_RESOLVER_CACHE_MAX_TTL`, `DNS_RESOLVER_CACHE_NEGATIVE_TTL` and
   `DNS_RESOLVER_CACHE_FAILURE_TTL` (SERVFAIL and timeouts, 30 s) bound the
   Redis cache used for SPF, DMARC and inbound DKIM key lookups
 - `MESSAGES_THREADING_MIN_SENDER_AUTH` (default `unverified`): an inbound
@@ -88,12 +90,22 @@ and this project adheres to
 - The DNS check reads SPF/DKIM/DMARC records with RFC-conformant parsing
 - In `rspamd`, `arc` and `authentication-results` modes, a DKIM pass verifies
   the sender only when its signing domain aligns with `From`, and a failing
-  extra signature no longer cancels it
-- A DMARC lookup failure or a broken DMARC record shows the message as
-  unverified, in every mode: `DMARC_DNSFAIL` and `DMARC_BAD_POLICY` (rspamd),
-  `dmarc=temperror` and `dmarc=permerror` (arc, authentication-results; they
+  extra signature no longer cancels it. ⚠️ In `arc` and
+  `authentication-results` modes, the relay must write `header.d=` or
+  `header.i=` next to `dkim=pass`: without it, all its mail shows as unverified
+- ⚠️ An ARC sealer whose key is not in the DNS makes the chain untrusted at
+  once, instead of holding the message for retry. An `arc_verdict: "untrusted"`
+  rule with action `drop` then discards it. Timeouts and SERVFAIL still hold
+- A DMARC lookup failure shows the message as unverified, in every mode:
+  `DMARC_DNSFAIL` (rspamd), `dmarc=temperror` (arc, authentication-results; it
   read as forged before), and a failed `_dmarc` lookup in native mode (an
-  aligned DKIM signature verified before)
+  aligned DKIM signature verified before). So does a broken DMARC record
+  (`DMARC_BAD_POLICY`, `dmarc=permerror`), except in native mode, which reads
+  it as `p=none`
+- A message delivered after `MESSAGES_INBOUND_DEFERRAL_MAX_AGE` without its
+  sender-auth check shows as unverified, next to the processing warning
+- An unknown `inbound_auth` mode shows messages as unverified, instead of
+  without a warning like verified ones
 - Inbound DKIM key lookups go through the shared DNS cache
 - DKIM and ARC verification refuse ed25519 keys (RFC 8463), a local policy
   following the December 2026 NSA post-quantum advisory, keys in testing mode

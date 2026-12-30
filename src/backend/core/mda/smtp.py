@@ -287,11 +287,10 @@ def send_smtp_mail(
             return error_for_all_recipients(tls_result, True)
 
         if smtp_username and smtp_password:
-            # Refuse to send SMTP AUTH over an unencrypted connection — this
-            # covers both an explicit ``smtp_tls_security_level="none"`` config
-            # and the recursive cleartext retry taken after a "may"-level
-            # STARTTLS failure. Without this guard, a network attacker who can
-            # strip or fail STARTTLS would harvest cleartext relay credentials.
+            # No SMTP AUTH at level "none": an explicit config, or the cleartext
+            # retry after a failed STARTTLS at level "may". At "may", a server
+            # that does not offer STARTTLS (or an attacker hiding the offer)
+            # still gets the credentials in cleartext: only "secure" prevents it.
             if smtp_tls_security_level == "none":
                 _quit()
                 logger.error(

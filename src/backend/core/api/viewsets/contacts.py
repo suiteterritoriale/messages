@@ -41,10 +41,10 @@ class CorrespondentViewSet(
         ).first()
 
     def get_queryset(self):
-        """Restrict results to contacts of mailboxes the current user has access to.
+        """Restrict results to correspondents of the mailboxes the user can access.
 
         A suggestion hidden or shown for the mailbox given by ``mailbox_id`` may
-        also be an address of its domain, a contact of another mailbox.
+        also be an address of its domain, a correspondent of another mailbox.
         """
         if self.action == "partial_update" and self.request.query_params.get(
             "mailbox_id"
@@ -268,7 +268,7 @@ class CorrespondentViewSet(
         return Response(output.data)
 
     def filter_by_search(self, queryset, search_query):
-        """Search contacts by name or email (case insensitive)."""
+        """Search correspondents by name or email (case insensitive)."""
         search_words = search_query.strip().split()
         if search_words:
             search_filters = Q()

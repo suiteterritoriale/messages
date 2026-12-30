@@ -128,7 +128,6 @@ class DMARCPolicy:
         be deterministic, so any ``pct`` below 100 is read as "not selected"
         (6.6.4: apply the next least strict policy), as is RFC 9989's
         ``t=y``. Errs towards a weaker verdict on a domain still rolling out.
-        Provisional (see docs/spam.md), may change after shadow comparison.
         """
         if self.tags.get("t", "").strip().lower() == "y":
             return True
