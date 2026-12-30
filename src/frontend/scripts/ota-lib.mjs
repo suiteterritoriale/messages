@@ -5,9 +5,12 @@
 // frontend artifact.
 import {
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
+
+import { mobileConfigFromEnv, releaseId } from "./mobile-config.mjs";
 
 /** Read a required env var or fail fast with a clear message. */
 export const requireEnv = (name) => {
@@ -79,10 +82,41 @@ export const validateVersion = (version) => {
 };
 
 /**
+ * What this environment publishes: the mobile config to ship and the id of the
+ * release carrying it. Computed from the environment alone, so the job staging a
+ * release and the one promoting it agree on the id without handing it over.
+ *
+ * The build id is the web build's own stamp, pinned to 8 characters like
+ * `__SOURCE_VERSION__` (vite.config.ts), unless `--version` overrides it.
+ *
+ * @param {string | undefined} versionOption
+ */
+export const otaRelease = (versionOption) => {
+  const buildId = validateVersion(
+    versionOption ?? requireEnv("SOURCE_VERSION").slice(0, 8),
+  );
+  // The default scheme is right for a dev app only. Elsewhere a forgotten
+  // variable ships a bundle that cannot log in, which nobody notices until a
+  // session expires.
+  if (!process.env.MOBILE_ALLOW_CLEARTEXT_FOR_DEV) {
+    requireEnv("MOBILE_AUTH_SCHEME");
+  }
+  try {
+    // Always enabled: a bundle saying otherwise would be the last one its
+    // devices ever accept.
+    const config = mobileConfigFromEnv(process.env, { otaEnabled: true });
+    return { version: releaseId(buildId, config), config };
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
+  }
+};
+
+/**
  * S3 key of a channel's manifest — the mutable pointer the apps poll. Each
  * channel is self-contained (its bundles live under `channels/<channel>/`
- * too): builds inline the NEXT_PUBLIC_* env, so bundles are never shared or
- * copied across channels.
+ * too): a bundle embeds the mobile config of its environment, so bundles are
+ * never shared or copied across channels.
  */
 export const manifestKey = (prefix, channel) => {
   return `${prefix}channels/${channel}/manifest.json`;
@@ -131,6 +165,16 @@ export const readJson = async ({ client, bucket }, key) => {
   }
 };
 
+/** Whether an object exists. Any failure reads as "no". */
+export const objectExists = async ({ client, bucket }, key) => {
+  try {
+    await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 /** Write a channel manifest. */
 export const writeManifest = async ({ client, bucket }, key, manifest) => {
   await client.send(
@@ -155,4 +199,55 @@ export const writeRelease = async ({ client, bucket }, key, release) => {
       ContentType: "application/json",
     }),
   );
+};
+
+/**
+ * Point a channel at a release already in the bucket, under a higher `sequence`
+ * so that every device follows, whichever way the build ids go. Shared by the
+ * promotion of a staged release and by the rollback.
+ *
+ * Exits when the release is incomplete, returns null when the channel already
+ * points at it.
+ */
+export const repointChannel = async (channel, version, extraFields = {}) => {
+  const { client, bucket, prefix } = otaConfig();
+  const env = { client, bucket };
+
+  const release = await readJson(env, releaseKey(prefix, channel, version));
+  if (!release) {
+    console.error(
+      `No release metadata for ${version} on channel '${channel}' ` +
+        `('${releaseKey(prefix, channel, version)}' not found): it was never ` +
+        "published there, or before releases were archived.",
+    );
+    process.exit(1);
+  }
+
+  // The zip is what devices will actually download: make sure it is there
+  // before pointing the whole channel at it.
+  if (!(await objectExists(env, bundleKey(prefix, channel, version)))) {
+    console.error(
+      `Bundle '${bundleKey(prefix, channel, version)}' is missing from ` +
+        `'${bucket}': the release metadata points at nothing. Publish the ` +
+        "version again.",
+    );
+    process.exit(1);
+  }
+
+  const existing = await readJson(env, manifestKey(prefix, channel));
+  if (existing?.version === version) {
+    console.warn(
+      `Channel '${channel}' already points at ${version} ` +
+        `(sequence ${existing.sequence ?? "none"}); nothing to do.`,
+    );
+    return null;
+  }
+
+  const manifest = {
+    ...release,
+    sequence: computeNextSequence(existing),
+    ...extraFields,
+  };
+  await writeManifest(env, manifestKey(prefix, channel), manifest);
+  return { sequence: manifest.sequence, previousVersion: existing?.version };
 };

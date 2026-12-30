@@ -1,5 +1,7 @@
 # The API origin is the only build-time variable left: it is needed to reach
 # the backend /config endpoint that provides the rest of the configuration.
+# Mobile bundles do not inline it: they read it from their mobile-config.json,
+# written from this variable once the build is done (scripts/mobile-config.mjs).
 NEXT_PUBLIC_API_ORIGIN=http://localhost:8901
 NEXT_PUBLIC_FEEDBACK_WIDGET_API_URL=
 NEXT_PUBLIC_FEEDBACK_WIDGET_PATH=
@@ -60,9 +62,8 @@ MOBILE_ALLOW_CLEARTEXT_FOR_DEV=1
 ## read URL written into the manifest (RustFS host port, see adb reverse).
 ## MOBILE_OTA_S3_KEY_PREFIX stays empty for a dedicated bucket root. MOBILE_OTA_CHANNEL is the
 ## default publish target: `dev` locally so experiments never look like a real
-## release; the deploy pipeline uses `staging` and `prod`, each with its own
-## build (NEXT_PUBLIC_* vars are inlined at build time — bundles are never
-## copied across channels).
+## release; the deploy pipeline uses `staging` and `prod`. A bundle embeds the
+## mobile config of its environment, so it is never copied across channels.
 # MOBILE_OTA_CHANNEL=dev
 # MOBILE_OTA_S3_ENDPOINT=http://objectstorage:9000
 # MOBILE_OTA_S3_BUCKET=messages-ota

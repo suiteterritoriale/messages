@@ -30,37 +30,22 @@ if [ -z "${MOBILE_OTA_S3_BUCKET:-}" ]; then
   exit 0
 fi
 
-# The last two are not used here but MUST have been inlined into the vite build
-# (envPrefix), because this hook is the last barrier before publication and each
-# of them, left to its default, ships a bundle that is broken on device only:
-#
-# - MOBILE_OTA_SIGNING_PUBLIC_KEY_B64: ota.ts refuses any update when the
-#   running bundle embeds no verification key, so a key-less bundle strands
-#   every device that applies it.
-# - MOBILE_AUTH_SCHEME: auth.ts falls back to the generic "stmessages" deep-link
-#   scheme, which an environment-specific backend rejects (400 on
-#   /authenticate/) and an environment-specific app would not route back — the
-#   bundle then cannot log in at all. Its absence is invisible until a session
-#   expires, hence the explicit requirement even where the default is correct.
+# NEXT_PUBLIC_API_ORIGIN and MOBILE_AUTH_SCHEME go into the mobile-config.json
+# publish-ota.mjs adds to the bundle. The web app does without either, so nothing
+# else would tell they are missing.
 for v in MOBILE_OTA_S3_ENDPOINT MOBILE_OTA_S3_ACCESS_KEY MOBILE_OTA_S3_SECRET_KEY \
          MOBILE_OTA_CHANNEL MOBILE_OTA_PUBLIC_BASE_URL \
-         MOBILE_OTA_SIGNING_PRIVATE_KEY_B64 MOBILE_OTA_SIGNING_PUBLIC_KEY_B64 \
-         MOBILE_AUTH_SCHEME \
+         MOBILE_OTA_SIGNING_PRIVATE_KEY_B64 \
+         NEXT_PUBLIC_API_ORIGIN MOBILE_AUTH_SCHEME \
          SOURCE_VERSION; do
   [ -n "${!v:-}" ] || { echo "OTA enabled (MOBILE_OTA_S3_BUCKET set) but $v is missing" >&2; exit 1; }
 done
 
-# Bare short sha, the same id `make mobile-build` stamps into the builtin
-# bundle (Makefile pins `git rev-parse --short=8` precisely so both sides
-# produce identical strings).
-OTA_VERSION="${SOURCE_VERSION:0:8}"
-echo "-----> Staging OTA bundle ${OTA_VERSION} (channel ${MOBILE_OTA_CHANNEL})"
-node scripts/publish-ota.mjs --stage-only \
-  --version "$OTA_VERSION" --channel "$MOBILE_OTA_CHANNEL" --dist ./dist
-
-# Marker consumed by the postdeploy flip (scalingo_ota_promote.py), written at
-# the repo root where build/ survives scalingo_postcompile — and only after a
-# successful stage, so the flip can trust its content.
+# The release id file is the marker consumed by the postdeploy flip
+# (scalingo_ota_promote.py). It is written at the repo root, where build/ survives
+# scalingo_postcompile — and only after a successful stage, so the flip can trust
+# its content.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 mkdir -p "$REPO_ROOT/build"
-printf '%s %s\n' "$OTA_VERSION" "$MOBILE_OTA_CHANNEL" > "$REPO_ROOT/build/ota-release-id"
+echo "-----> Staging OTA bundle of ${SOURCE_VERSION} (channel ${MOBILE_OTA_CHANNEL})"
+node scripts/publish-ota.mjs --stage-only --release-id-file "$REPO_ROOT/build/ota-release-id"

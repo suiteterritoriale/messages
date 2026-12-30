@@ -61,9 +61,9 @@ first, then:
 
 ## First run
 
-Every `make mobile-*` target builds the web bundle **in the container** (so the
-`NEXT_PUBLIC_*` / `MOBILE_*` vars from `deploy/env/frontend.{defaults,local}`
-are inlined) and then runs the native step **on the host**.
+Every `make mobile-*` target builds the web bundle **in the container** (which
+has the `NEXT_PUBLIC_*` / `MOBILE_*` vars from
+`deploy/env/frontend.{defaults,local}`) and then runs the native step **on the host**.
 
 **Android** — start an emulator (or plug a device with USB debugging on), then:
 
@@ -176,7 +176,8 @@ app?" is `isNativePlatform()` (`platform.ts`). `main.tsx` also tags
 | Android push banner strings | `src/frontend/android/app/src/main/res/values{,-fr}/strings.xml` |
 | Backend mobile-aware OIDC views | `src/backend/core/authentication/views.py` |
 | Backend token → session exchange & mobile logout | `src/backend/core/api/viewsets/mobile_auth.py` |
-| OTA publish scripts | `src/frontend/scripts/publish-ota.mjs`, `create-ota-bucket.mjs`, `ota-lib.mjs` |
+| Mobile config (per-environment part of a bundle) | read by `src/frontend/src/features/native/mobile-config.ts`, written by `src/frontend/scripts/mobile-config.mjs` |
+| OTA publish scripts | `src/frontend/scripts/publish-ota.mjs`, `promote-ota.mjs`, `rollback-ota.mjs`, `create-ota-bucket.mjs`, `ota-lib.mjs` |
 | Scalingo OTA staging + flip | `deploy/paas/scalingo_stage_ota`, `deploy/paas/scalingo_ota_promote.py` |
 
 ## When things go wrong
@@ -186,7 +187,7 @@ app?" is `isNativePlatform()` (`platform.ts`). `main.tsx` also tags
 | App is blank | Dev stack down (`make start`), or on Android the tunnel dropped (`make mobile-android-reverse`) |
 | Requests fail after an emulator reboot | Tunnel dropped → `make mobile-android-reverse` |
 | Gradle / Xcode can't find a Capacitor plugin | Plugin paths point into `src/frontend/node_modules/.store/…` → `make install-frozen-front` then `make mobile-build` (see *Why the plugin paths* below) |
-| Login opens the browser and never comes back | `MOBILE_AUTH_SCHEME` mismatch between Vite and the native build (use the `make` targets, never a bare `./gradlew`), scheme missing from the backend `MOBILE_AUTH_CALLBACK_SCHEMES`, or not lowercase |
+| Login opens the browser and never comes back | `MOBILE_AUTH_SCHEME` mismatch between the mobile config and the native build (use the `make` targets, never a bare `./gradlew`), scheme missing from the backend `MOBILE_AUTH_CALLBACK_SCHEMES`, or not lowercase |
 | Second La Suite app asks for credentials again (Android) | Emulator without Play services → use a Google Play / Google APIs image |
 | Second La Suite app asks for credentials again (iOS) | IdP cookie is not persistent (tick "Remember me"), or the `eidas1` ACR mapping was removed from the dev realm |
 | `localhost:8900` "logs in silently" so SSO must work | False positive: that is the Django session cookie, not IdP SSO. Only the mobile flow proves it |
@@ -398,7 +399,7 @@ schemes can be claimed by other apps.
 The return scheme (`MOBILE_AUTH_SCHEME`, default `stmessages`) must be
 registered natively on **both** platforms — both substitute it at build time
 from that one variable, and `sso-invariants.test.ts` pins the wiring (source of
-truth: `AUTH_CALLBACK_SCHEME` in `auth.ts`): an `intent-filter` in
+truth: `DEFAULT_AUTH_SCHEME` in `scripts/mobile-config.mjs`): an `intent-filter` in
 `AndroidManifest.xml`, and `CFBundleURLTypes` in the iOS `Info.plist` — the
 latter is required because `ASWebAuthenticationSession` runs with
 `prefersEphemeralWebBrowserSession = false` (needed to share the IdP cookie), and
@@ -559,8 +560,8 @@ into the app at `cap sync` time (`capacitor.config.ts`, `publicKey` ←
 `MOBILE_OTA_SIGNING_PUBLIC_KEY_B64`), the private half signs at publish time
 (`MOBILE_OTA_SIGNING_PRIVATE_KEY_B64`, CI-only). A substituted zip therefore
 fails native verification instead of running arbitrary code. `ota.ts` refuses to
-apply a manifest when the build embeds no public key, so an OTA-enabled app can
-never apply an unverified bundle.
+apply a manifest when the app embeds no public key (`otaEnabled` in the mobile
+config below), so an OTA-enabled app can never apply an unverified bundle.
 
 **Consume** (`src/features/native/ota.ts`, called at startup and on app
 foreground with a 30 min throttle):
@@ -589,9 +590,39 @@ foreground with a 30 min throttle):
 
 **Channels.** Each app follows exactly one channel through the manifest URL its
 backend serves (`channels/<channel>/manifest.json`): `dev` locally, `staging`
-and `prod` in the pipeline. The `NEXT_PUBLIC_*` vars are inlined into the bundle
-at build time, so a bundle is never promoted across channels — each is rebuilt
-for its environment.
+and `prod` in the pipeline. The same web build can be published on several
+channels, but a bundle embeds the mobile config of its environment, so it is
+never copied from one channel to another.
+
+## Mobile config
+
+The web build knows nothing about its environment: the web app calls the origin
+that serves it and gets everything else from `/config`. A mobile bundle has no
+such origin, so it carries `mobile-config.json` next to its `index.html`:
+
+```json
+{ "apiOrigin": "https://messages.example.org", "authScheme": "stmessages.prod", "otaEnabled": true }
+```
+
+| Key | From | Purpose |
+| --- | --- | --- |
+| `apiOrigin` | `NEXT_PUBLIC_API_ORIGIN` | Backend origin |
+| `authScheme` | `MOBILE_AUTH_SCHEME` | Deep-link scheme ending the login |
+| `otaEnabled` | `MOBILE_OTA_SIGNING_PUBLIC_KEY_B64` is set (always true in an OTA bundle) | Whether the native app can verify an OTA bundle; false ignores any manifest |
+
+The file is added **after** the build, so one build serves every environment:
+by `make mobile-build` for the bundle embedded in the apps, by `publish-ota.mjs`
+for an OTA bundle (before it is signed), and by the Vite dev server during a hot
+reload session. All of them go through `scripts/mobile-config.mjs`.
+
+The bootstrap reads it before anything else (`src/features/native/mobile-config.ts`)
+and stops when it is missing or invalid. The bundle is then never confirmed by
+`notifyOtaAppReady()`, so a broken OTA bundle is reverted on its own. The
+builtin bundle has nothing to revert to, which is why `make mobile-build` fails
+on an environment it cannot make a valid config from.
+
+`getApiOrigin()` throws in the native shell until the file is read: call it (and
+`getRequestUrl()`) from functions, never while a module loads.
 
 ## App versions
 
@@ -631,16 +662,16 @@ Mobile-specific environment variables (full reference in [env.md](./env.md)):
 | `MOBILE_APP_ID` | Store/OS bundle identifier (default `local.suitenumerique.messages`). Read by `cap sync` (container) **and** the native builds — gradle reads the host env (the `mobile-android-*` targets export it), Xcode reads the gitignored `ios/App/generated.xcconfig` written by `make mobile-build`. Release builds fail on a divergence from the synced config on both platforms (gradle guard / "Check synced Capacitor identity" build phase). Independent of the auth scheme (`MOBILE_AUTH_SCHEME`) |
 | `MOBILE_IOS_TEAM_ID` | Apple Team ID signing both iOS targets, written as `DEVELOPMENT_TEAM` into the gitignored `generated.xcconfig` by `make mobile-build` so it never lands in `project.pbxproj` |
 | `MOBILE_APP_NAME` | Displayed application name (default `ST Messages`, a neutral placeholder an organisation overrides with its own). Reaches the native builds through the same two channels as `MOBILE_APP_ID` (gradle `resValue app_name` / iOS `PRODUCT_DISPLAY_NAME` in the generated xcconfig), with the same release-time divergence guards |
-| `MOBILE_AUTH_SCHEME` | OIDC deep-link scheme (default `stmessages`). Read by Vite **and** the native builds (Android `manifestPlaceholders` from the host env, iOS `AUTH_CALLBACK_SCHEME` from the generated xcconfig). Give each environment its own so two builds can coexist on a device |
+| `MOBILE_AUTH_SCHEME` | OIDC deep-link scheme (default `stmessages`). Written into the [mobile config](#mobile-config) **and** read by the native builds (Android `manifestPlaceholders` from the host env, iOS `AUTH_CALLBACK_SCHEME` from the generated xcconfig). Give each environment its own so two builds can coexist on a device |
 | `MOBILE_AUTH_CALLBACK_SCHEMES` | Backend allowlist: JSON list of accepted deep-link schemes (e.g. `["stmessages"]`); empty disables mobile login. Must contain every `MOBILE_AUTH_SCHEME` in use |
 | `MOBILE_DEV_SERVER_URL` | Dev only: Vite dev server URL baked as Capacitor `server.url` at `cap sync` (hot reload). Set to `http://localhost:8900` in `frontend.defaults`; disable with an empty value in `frontend.local`; never set for release builds (see *Hot reload*) |
 | `MOBILE_ALLOW_CLEARTEXT_FOR_DEV` | Dev only: baked as Capacitor `server.cleartext` at `cap sync` (`android:usesCleartextTraffic`), allowing plain HTTP to the dev backend / Vite / RustFS. Set to `1` in `frontend.defaults`; never set for release builds — the manifest then stays cleartext-free |
 | `MOBILE_AUTH_TOKEN_TTL` | Lifetime (s) of the one-time exchange token (default 60) |
-| `NEXT_PUBLIC_API_ORIGIN` | API base URL — **must be set explicitly and absolute** for mobile builds (no meaningful `window.location.origin` in the WebView) |
+| `NEXT_PUBLIC_API_ORIGIN` | API base URL, written into the [mobile config](#mobile-config) — **must be set, and https outside dev** (no meaningful `window.location.origin` in the WebView) |
 | `MOBILE_OTA_MANIFEST_URL` | Backend setting served through `/config`: OTA channel manifest polled at startup and on app foreground (30 min throttle) — the followed channel changes without a new native build; unset disables OTA (deprecated build-time fallback: `NEXT_PUBLIC_MOBILE_OTA_MANIFEST_URL`) |
 | `MOBILE_OTA_CHANNEL` | Release channel `mobile-ota-publish` targets (`dev` locally, `staging`/`prod` in the pipeline); must match the channel the build follows |
 | `MOBILE_OTA_S3_*`, `MOBILE_OTA_PUBLIC_BASE_URL` | OTA publish: S3 write credentials/endpoint (frontend env, not Django) and the device-reachable public base URL written into the manifest |
-| `MOBILE_OTA_SIGNING_PUBLIC_KEY_B64` | Base64 PEM public key baked into the app (`capacitor.config.ts`, native verification) and inlined by Vite (`ota.ts` refuses a server-provided manifest URL without it); required for any OTA-enabled build |
+| `MOBILE_OTA_SIGNING_PUBLIC_KEY_B64` | Base64 PEM public key baked into the app (`capacitor.config.ts`, native verification), which also turns on `otaEnabled` in the [mobile config](#mobile-config); required for any OTA-enabled app build |
 | `MOBILE_OTA_SIGNING_PRIVATE_KEY_B64` | Base64 PEM private key that signs bundles at publish time (`publish-ota.mjs`, CI-only) |
 
 ## Production hardening / known gaps

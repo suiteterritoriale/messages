@@ -4,7 +4,8 @@
 // key before upload. The native updater verifies it against the public key
 // baked into the app (see capacitor.config.ts, `publicKey`).
 //
-// Flow: `capgo bundle zip` (→ plaintext sha256) → `capgo bundle encrypt`
+// Flow: add `mobile-config.json` to a copy of the web build (see
+// mobile-config.mjs) → `capgo bundle zip` (→ plaintext sha256) → `capgo bundle encrypt`
 // (→ encrypted `*_encrypted.zip`, an encrypted checksum and an ivSessionKey) →
 // upload the encrypted zip as `channels/<channel>/bundles/<version>.zip` →
 // archive the release metadata as `channels/<channel>/releases/<version>.json`
@@ -13,24 +14,26 @@
 // monotonic `sequence`, which the app passes back to
 // CapacitorUpdater.download() (see src/features/native/ota.ts).
 //
-// Each channel is a self-contained folder, bundles included: the NEXT_PUBLIC_*
-// vars are inlined into the web bundle at build time, so a staging build is NOT
-// a prod build — never copy a bundle across channels, rebuild and republish for
-// each. Keeping the zips under the channel also stops two channels publishing
-// the same commit (same sha-derived id) from overwriting each other.
+// Each channel is a self-contained folder, bundles included. The same web build
+// can be published on several channels, but each bundle embeds the config of its
+// environment: never copy a bundle across channels, publish the build on each.
 //
 // `--stage-only` uploads the bundle and archives the release metadata but
-// leaves the channel manifest untouched — the Scalingo deploy pipeline stages
-// during the build (a failure fails the deploy) and only flips the manifest
-// once the deployment succeeded (deploy/paas/scalingo_ota_promote.py, the
-// postdeploy hook). The downgrade guard and the sequence bump both belong to
-// the manifest write, so the mode skips them (`--force` is meaningless there).
+// leaves the channel manifest untouched — a deploy pipeline stages before the
+// deployment and only flips the manifest once it succeeded (promote-ota.mjs, or
+// deploy/paas/scalingo_ota_promote.py on Scalingo). The downgrade guard and the
+// sequence bump both belong to the manifest write, so the mode skips them. A
+// release already staged is left as it is, unless `--force` is passed.
 //
-// Usage: node scripts/publish-ota.mjs --version <x.y.z> [--channel <name>]
-//        [--dist ./dist] [--force] [--stage-only]
-// The channel falls back to the MOBILE_OTA_CHANNEL env var.
+// Usage: node scripts/publish-ota.mjs [--version <build id>] [--channel <name>]
+//        [--dist ./dist] [--force] [--stage-only] [--release-id-file <path>]
+// The build id falls back to the SOURCE_VERSION env var, the channel to
+// MOBILE_OTA_CHANNEL. The id of the release is the build id followed by a digest
+// of the config; `--release-id-file` saves it with the channel, for a flip that
+// cannot compute it.
 import { execFileSync } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -45,16 +48,18 @@ import { parseArgs } from "node:util";
 import { PutObjectCommand } from "@aws-sdk/client-s3";
 
 import { compareVersionCounts } from "../src/features/native/ota-version.mjs";
+import { writeMobileConfig } from "./mobile-config.mjs";
 import {
   bundleKey,
   computeNextSequence,
   manifestKey,
+  objectExists,
   otaConfig,
+  otaRelease,
   readJson,
   releaseKey,
   requireEnv,
   validateChannel,
-  validateVersion,
   writeManifest,
   writeRelease,
 } from "./ota-lib.mjs";
@@ -66,23 +71,14 @@ const { values } = parseArgs({
     dist: { type: "string", default: "./dist" },
     force: { type: "boolean", default: false },
     "stage-only": { type: "boolean", default: false },
+    "release-id-file": { type: "string" },
   },
 });
 const stageOnly = values["stage-only"];
 
-const channel = values.channel ?? process.env.MOBILE_OTA_CHANNEL;
-if (!values.version || !channel) {
-  console.error(
-    "Usage: node scripts/publish-ota.mjs --version <x.y.z> --channel <name> " +
-      "[--dist ./dist] [--force] [--stage-only]\n" +
-      "The channel may also come from the MOBILE_OTA_CHANNEL env var.",
-  );
-  process.exit(1);
-}
-validateChannel(channel);
-validateVersion(values.version);
-
-const { version, dist } = values;
+const channel = validateChannel(values.channel ?? requireEnv("MOBILE_OTA_CHANNEL"));
+const { version, config: mobileConfig } = otaRelease(values.version);
+const { dist } = values;
 
 if (!existsSync(dist) || !statSync(dist).isDirectory()) {
   console.error(`Dist directory not found: ${dist}`);
@@ -108,6 +104,28 @@ const encryptedZip = `${zipName}_encrypted.zip`;
 
 const { client, bucket, prefix } = otaConfig();
 const channelManifestKey = manifestKey(prefix, channel);
+const channelBundleKey = bundleKey(prefix, channel, version);
+
+const saveReleaseId = () => {
+  if (values["release-id-file"]) {
+    writeFileSync(values["release-id-file"], `${version} ${channel}\n`);
+  }
+};
+
+// Every encryption draws a new session key. When the same version is deployed
+// again the channel already points at it, and the manifest keeps the session key
+// of the first upload: replacing the zip would make it undecryptable for all the
+// devices that have yet to download it.
+if (
+  stageOnly &&
+  !values.force &&
+  (await objectExists({ client, bucket }, channelBundleKey)) &&
+  (await objectExists({ client, bucket }, releaseKey(prefix, channel, version)))
+) {
+  saveReleaseId();
+  console.log(`OTA bundle ${version} is already staged on channel '${channel}'.`);
+  process.exit(0);
+}
 
 // Both blocks below belong to the manifest write, which --stage-only leaves to
 // the postdeploy flip: the guard's role there is played by "the flip only runs
@@ -144,6 +162,7 @@ if (!stageOnly) {
 }
 
 let keyDir;
+let bundleDir;
 try {
   // Decode the base64 PEM private key into a locked-down temp file: the CLI
   // takes a key path, and base64 keeps the multi-line PEM to a single env
@@ -160,13 +179,19 @@ try {
     { mode: 0o600 },
   );
 
-  // 1. Zip `dist/` (index.html at the root) and get its plaintext sha256.
+  // The config goes in before the zip is signed, so it is covered by the
+  // signature. Into a copy: `dist` may still have to be served by the web app.
+  bundleDir = mkdtempSync(join(tmpdir(), "ota-bundle-"));
+  cpSync(dist, bundleDir, { recursive: true });
+  writeMobileConfig(bundleDir, mobileConfig);
+
+  // 1. Zip the bundle (index.html at the root) and get its plaintext sha256.
   const { checksum: plainChecksum } = capgo([
     "bundle",
     "zip",
     appId,
     "--path",
-    dist,
+    bundleDir,
     "--name",
     zipName,
     "--key-v2",
@@ -189,7 +214,6 @@ try {
   // 3. Upload the *encrypted* zip under the channel (see the header comment:
   //    channels never share bundles).
   const body = readFileSync(encryptedZip);
-  const channelBundleKey = bundleKey(prefix, channel, version);
   await client.send(
     new PutObjectCommand({
       Bucket: bucket,
@@ -226,7 +250,7 @@ try {
     console.log(
       `Staged signed OTA bundle ${version} (${body.length} bytes) to ` +
         `'${bucket}/${channelBundleKey}' (channel '${channel}'); manifest ` +
-        "untouched — the flip happens at postdeploy (scalingo_ota_promote.py).",
+        "untouched until the release is promoted.",
     );
   } else {
     await writeManifest({ client, bucket }, channelManifestKey, {
@@ -240,11 +264,15 @@ try {
         `'${channelManifestKey}' (channel '${channel}').`,
     );
   }
+
+  saveReleaseId();
 } finally {
   for (const path of [zipName, encryptedZip]) {
     rmSync(path, { force: true });
   }
-  if (keyDir) {
-    rmSync(keyDir, { recursive: true, force: true });
+  for (const dir of [keyDir, bundleDir]) {
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 }

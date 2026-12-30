@@ -10,10 +10,9 @@ OTA channel therefore can never advertise a version that is not serving, and
 redeploying an old commit re-flips the manifest backward (the manifest
 `sequence` counter, not the build id, orders releases).
 
-Python mirror of `manifestKey`/`releaseKey`/`bundleKey`/`computeNextSequence`/
-`validateChannel`/`validateVersion` and of the manifest-write step of
-`publish-ota.mjs`, all in `src/frontend/scripts/ota-lib.mjs` — kept in sync by
-hand: node and `src/` no longer exist in the postdeploy container (see
+Python mirror of `repointChannel` and of the helpers it uses in
+`src/frontend/scripts/ota-lib.mjs` (what `promote-ota.mjs` runs elsewhere) — kept
+in sync by hand: node and `src/` no longer exist in the postdeploy container (see
 scalingo_postcompile), while boto3 ships with the backend dependencies.
 """
 

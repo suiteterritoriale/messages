@@ -35,14 +35,6 @@ interface ImportMetaEnv {
   // Mobile hot reload: Vite dev server URL baked as the WebView's server.url
   // (capacitor.config.ts). Exposed so ota.ts can skip OTA during such a session.
   readonly MOBILE_DEV_SERVER_URL?: string;
-  // OTA bundle-verification public key, also baked natively at `cap sync`
-  // (capacitor.config.ts). Exposed so ota.ts can refuse a server-provided
-  // manifest URL on a build that embeds no key.
-  readonly MOBILE_OTA_SIGNING_PUBLIC_KEY_B64?: string;
-  // OIDC deep-link scheme, per environment so two builds can coexist on a
-  // device. Also declared natively (Android manifestPlaceholder, iOS build
-  // setting) from the same variable — see auth.ts.
-  readonly MOBILE_AUTH_SCHEME?: string;
 }
 
 interface ImportMeta {

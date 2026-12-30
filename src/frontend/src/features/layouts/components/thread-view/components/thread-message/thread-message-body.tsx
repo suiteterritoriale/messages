@@ -26,7 +26,9 @@ import { isHostTrusted } from "./is-host-trusted";
 import { useLinkConfirmation } from "./use-link-confirmation";
 import { ThreadMessageBodyProps } from "./types";
 
-const CSP = [
+// A function because the origin is not known yet when this module loads in the
+// native shell (see features/native/mobile-config.ts).
+const buildCsp = () => [
     // Allow images from our domain, data URIs, and API endpoints. Inside the
     // native shell, blob and proxied images go through the bridge's HTTP
     // interceptor on the shell origin — which is only 'self' when the page is
@@ -187,7 +189,7 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
         return `
             <html style="${ROOT_SIZING_GUARD}">
             <head>
-                <meta http-equiv="Content-Security-Policy" content="${CSP}">
+                <meta http-equiv="Content-Security-Policy" content="${buildCsp()}">
                 <base target="_blank">
                 <style>
                 html, body {

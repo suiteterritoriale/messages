@@ -1,6 +1,8 @@
 import type { CapacitorConfig } from "@capacitor/cli";
 import type { KeyboardResize } from "@capacitor/keyboard";
 
+import { embedsOtaKey, mobileConfigFromEnv, releaseId } from "./scripts/mobile-config.mjs";
+
 // OTA signing public key, per-instance and injected at `cap sync` time from a
 // base64-encoded PEM (single line, so it survives docker env_file / CI secrets).
 // The matching private key signs bundles at publish time (see publish-ota.mjs);
@@ -31,10 +33,16 @@ if (process.env.NEXT_PUBLIC_MOBILE_OTA_MANIFEST_URL && !otaPublicKey) {
 // Release id stamped into the *builtin* bundle so a fresh store install reports
 // the same version an OTA manifest advertises — otherwise the builtin reports
 // the literal "builtin" and the first launch always re-downloads (see
-// docs/mobile-release.md, "Bundle versioning"). Derived from git at build time
-// (Makefile MOBILE_OTA_BUILD_ID); unset (e.g. web-only build) ⇒ the plugin falls back
-// to the native versionName.
+// docs/mobile-release.md, "Bundle versioning"). Made like the published ids, from
+// the git sha (Makefile MOBILE_OTA_BUILD_ID) and the mobile config of this build;
+// unset (e.g. web-only build) ⇒ the plugin falls back to the native versionName.
 const otaBuildId = process.env.MOBILE_OTA_BUILD_ID;
+const builtinVersion =
+  otaBuildId &&
+  releaseId(
+    otaBuildId,
+    mobileConfigFromEnv(process.env, { otaEnabled: embedsOtaKey(process.env) }),
+  );
 
 // Dev-only hot reload: when set, the WebView loads the app straight from the
 // Vite dev server instead of the embedded dist/, so JS/CSS changes apply
@@ -148,7 +156,7 @@ const config: CapacitorConfig & { appVersion: string } = {
       ...(otaPublicKey ? { publicKey: otaPublicKey } : {}),
       // Report this id (not "builtin") for the shipped bundle, so the OTA
       // freshness check can match a manifest published from the same commit.
-      ...(otaBuildId ? { version: otaBuildId } : {}),
+      ...(builtinVersion ? { version: builtinVersion } : {}),
     },
   },
 };

@@ -7,6 +7,8 @@ import { visualizer } from 'rollup-plugin-visualizer';
 import path from 'node:path';
 
 import pkg from './package.json';
+import { embedsOtaKey, mobileConfigFromEnv } from './scripts/mobile-config.mjs';
+import { MOBILE_CONFIG_FILENAME } from './src/features/native/mobile-config-format.mjs';
 
 // Single source of truth for supported browsers; drives which polyfills the
 // legacy plugin injects (see the `legacy` plugin below).
@@ -36,6 +38,25 @@ const sourceVersion =
     }
   })();
 
+// A bundle gets its mobile config after the build (see scripts/mobile-config.mjs),
+// so during a hot reload session nobody writes it: serve it from the env instead.
+const serveMobileConfig = (): Plugin => ({
+  name: 'serve-mobile-config',
+  configureServer(server) {
+    server.middlewares.use(`/${MOBILE_CONFIG_FILENAME}`, (_req, res, next) => {
+      try {
+        const config = mobileConfigFromEnv(process.env, {
+          otaEnabled: embedsOtaKey(process.env),
+        });
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(config));
+      } catch (error) {
+        next(error);
+      }
+    });
+  },
+});
+
 export default defineConfig({
   define: {
     __SOURCE_VERSION__: JSON.stringify(sourceVersion),
@@ -48,6 +69,7 @@ export default defineConfig({
     // See ./tsr.config.json for tanstackRouter config
     tanstackRouter(),
     react(),
+    serveMobileConfig(),
     // Polyfill runtime APIs missing from our oldest supported browsers (see the
     // `browserslist` field in package.json — floor is Chromium 109 on Windows 7).
     // Those browsers still support ES modules, so they load the modern bundle;
@@ -94,16 +116,9 @@ export default defineConfig({
   // Vite which env vars to expose to client code at build time.
   // MOBILE_DEV_SERVER_URL (exact-name "prefix") lets ota.ts detect a mobile
   // hot reload session (see capacitor.config.ts) and skip the OTA check there.
-  // MOBILE_OTA_SIGNING_PUBLIC_KEY_B64 (public key, safe to inline) lets ota.ts
-  // refuse a server-provided manifest URL on a build that can't verify bundles.
-  // MOBILE_AUTH_SCHEME must match the scheme the native projects declare, so
-  // auth.ts builds its callback URL with the one the OS will actually route.
-  envPrefix: [
-    'NEXT_PUBLIC_',
-    'MOBILE_DEV_SERVER_URL',
-    'MOBILE_OTA_SIGNING_PUBLIC_KEY_B64',
-    'MOBILE_AUTH_SCHEME',
-  ],
+  // What a mobile bundle needs to know about its environment does not belong
+  // here: it goes through mobile-config.json, so one build serves them all.
+  envPrefix: ['NEXT_PUBLIC_', 'MOBILE_DEV_SERVER_URL'],
   build: {
     outDir: 'dist',
     sourcemap: false,

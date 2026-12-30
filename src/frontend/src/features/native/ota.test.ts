@@ -35,6 +35,9 @@ vi.mock("@capgo/capacitor-updater", () => ({
 vi.mock("./platform", () => ({
   isNativePlatform: vi.fn(),
 }));
+vi.mock("./mobile-config", () => ({
+  getMobileConfig: vi.fn(),
+}));
 
 const MANIFEST_URL = "http://ota.test/channels/dev/manifest.json";
 const SEQUENCE_KEY = "ota-applied-sequence";
@@ -57,6 +60,7 @@ type OtaTestContext = {
   >;
   app: { addListener: ReturnType<typeof vi.fn> };
   isNative: ReturnType<typeof vi.fn>;
+  setOtaEnabled: (otaEnabled: boolean) => void;
 };
 
 const loadOta = async (): Promise<OtaTestContext> => {
@@ -64,9 +68,6 @@ const loadOta = async (): Promise<OtaTestContext> => {
   // Stub unconditionally: a developer's frontend.local (hot reload enabled) or
   // shell env would otherwise leak into import.meta.env and flip these branches.
   vi.stubEnv("MOBILE_DEV_SERVER_URL", "");
-  // Baked verification key: without it checkAndStageOtaUpdate refuses to
-  // apply anything (see the key-less refusal test, which re-stubs it empty).
-  vi.stubEnv("MOBILE_OTA_SIGNING_PUBLIC_KEY_B64", "test-public-key");
   // Re-import everything in the same fresh module graph so the mock instances
   // observed here are the ones the ota module holds. SEQUENTIALLY: concurrent
   // dynamic imports right after resetModules race and can instantiate a mocked
@@ -75,9 +76,17 @@ const loadOta = async (): Promise<OtaTestContext> => {
   const { App } = await import("@capacitor/app");
   const { CapacitorHttp } = await import("@capacitor/core");
   const { CapacitorUpdater } = await import("@capgo/capacitor-updater");
+  const { getMobileConfig } = await import("./mobile-config");
   const { isNativePlatform } = await import("./platform");
   const isNative = vi.mocked(isNativePlatform);
   isNative.mockReturnValue(true);
+  const setOtaEnabled = (otaEnabled: boolean) =>
+    vi.mocked(getMobileConfig).mockReturnValue({
+      apiOrigin: "https://messages.test",
+      authScheme: "stmessages",
+      otaEnabled,
+    });
+  setOtaEnabled(true);
   return {
     ota,
     http: vi.mocked(CapacitorHttp as unknown as typeof CapacitorHttpType),
@@ -88,6 +97,7 @@ const loadOta = async (): Promise<OtaTestContext> => {
       addListener: ReturnType<typeof vi.fn>;
     },
     isNative,
+    setOtaEnabled,
   };
 };
 
@@ -222,14 +232,14 @@ describe("checkAndStageOtaUpdate", () => {
     expect(ctx.http.get).not.toHaveBeenCalled();
   });
 
-  it("refuses a manifest URL when the build embeds no verification key", async () => {
+  it("refuses a manifest URL when the app embeds no verification key", async () => {
     const ctx = await loadOta();
-    vi.stubEnv("MOBILE_OTA_SIGNING_PUBLIC_KEY_B64", "");
+    ctx.setOtaEnabled(false);
     const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await ctx.ota.checkAndStageOtaUpdate(MANIFEST_URL);
     expect(ctx.http.get).not.toHaveBeenCalled();
     expect(consoleWarn).toHaveBeenCalledWith(
-      "OTA manifest URL configured but this build embeds no signing public " +
+      "OTA manifest URL configured but this app embeds no signing public " +
         "key (MOBILE_OTA_SIGNING_PUBLIC_KEY_B64); skipping unverifiable update.",
     );
   });
