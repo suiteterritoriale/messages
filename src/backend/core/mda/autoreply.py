@@ -8,7 +8,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from jmap_email import find_header, find_headers, first_address_email, has_header
+from jmap_email import find_header, find_headers, has_header, single_from_address
 from jmap_email.types import JmapEmail
 
 from core import models
@@ -136,10 +136,12 @@ def should_send_autoreply(
     if _is_auto_reply_message(parsed_email, envelope):
         return None
 
-    # 3. Self-reply prevention: skip if sender == mailbox email
-    sender_email = normalize_address(first_address_email(parsed_email.get("from")))
-    if not sender_email:
+    # 3. Self-reply prevention: skip if sender == mailbox email. A message
+    #    without a single From address has no one to answer.
+    sender = single_from_address(parsed_email)
+    if sender is None:
         return None
+    sender_email = normalize_address(sender["email"])
 
     mailbox_email = normalize_address(str(mailbox))
     if sender_email == mailbox_email:

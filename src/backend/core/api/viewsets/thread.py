@@ -864,7 +864,11 @@ class ThreadViewSet(
         )
 
         with transaction.atomic():
-            new_subject = split_message.subject or old_thread.subject
+            # Locked as reparse_messages locks it to rename a thread and its
+            # messages together: the subjects read here are current.
+            locked = models.Thread.objects.select_for_update().get(id=old_thread.id)
+            split_message.refresh_from_db(fields=["subject"])
+            new_subject = split_message.subject or locked.subject
 
             # Create new thread
             new_thread = models.Thread.objects.create(subject=new_subject)

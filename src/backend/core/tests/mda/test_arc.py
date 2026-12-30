@@ -4,6 +4,8 @@
 # pylint: disable=protected-access,unused-argument
 
 import base64
+import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import override_settings
@@ -323,6 +325,15 @@ class TestArcResultRealCrypto:
         assert out["dnsfail"] is False
         verify.assert_not_called()
 
+    def test_white_space_runs_in_the_body_are_verified_in_linear_time(self):
+        """dkimpy's own regex takes 7 s for each run below."""
+        raw = self.SEALED + (b" " * 65_000 + b"x\r\n") * 10
+        start = time.process_time()
+        with patch("core.mda.arc.resolve_txt_values", return_value=[_PUBKEY_TXT]):
+            out = arc.arc_result(raw, {"relay.example"})
+        assert time.process_time() - start < 5.0
+        assert out["trusted"] is False
+
     def test_bare_cr_is_refused_unverified(self):
         """dkimpy and the parser displaying the message would read different
         headers: the chain is not even checked."""
@@ -395,37 +406,13 @@ class TestArcResultRealCrypto:
 class TestArcDnsLookupBudget:
     """The cap that actually bounds a forged chain's DNS cost.
 
-    ``_MAX_ARC_INSTANCES`` bounds instances, but ``ARC.verify`` looks up both
-    the AMS and the AS key per instance, and only the outermost ``d=`` is
-    checked against the allowlist, so the inner ones are attacker-chosen
-    names that may point at deliberately slow authoritative servers.
+    ``_MAX_ARC_INSTANCES`` bounds instances, but each seal names a key, and
+    only the outermost ``d=`` is checked against the allowlist, so the inner
+    ones are attacker-chosen names that may point at deliberately slow
+    authoritative servers.
     """
 
     SEALED = base64.b64decode(_SEALED_B64)
-
-    def test_lookups_are_capped_per_message(self):
-        """The cap bites before the chain is done with it.
-
-        Pinned to 1 rather than asserting against the real cap: this fixture
-        is a single-instance chain that wants two lookups (the AMS key and the
-        AS key), so it never approaches 8 and the assertion would hold with
-        the cap removed entirely.
-        """
-        calls = []
-
-        def _counting(name, timeout=5):
-            calls.append(name)
-            return _PUBKEY_TXT.encode()
-
-        with (
-            patch("core.mda.arc._MAX_ARC_DNS_LOOKUPS", 1),
-            patch("core.mda.arc.arc_dns_txt", _counting),
-        ):
-            out = arc.arc_result(self.SEALED, {"relay.example"})
-
-        assert len(calls) == 1
-        assert out["trusted"] is False
-        assert out["dnsfail"] is False
 
     def test_exhausted_budget_settles_untrusted_rather_than_holding(self):
         """A refused lookup must not read as "we could not reach DNS".
@@ -445,6 +432,122 @@ class TestArcDnsLookupBudget:
 
         assert out["trusted"] is False
         assert out["dnsfail"] is False
+
+
+class _AuthResults:
+    """What dkimpy's ``arc_sign`` needs of ``authres``, which is not installed:
+    ``Authentication-Results: mx.test; arc=<cv>``, read."""
+
+    core = SimpleNamespace(SyntaxError=ValueError)
+
+    class AuthenticationResultsHeader:
+        @staticmethod
+        def parse(field):
+            authserv_id, result = field.split(": ", 1)[1].split("; ")
+
+            class Result(SimpleNamespace):
+                def __str__(self):
+                    return result
+
+            return SimpleNamespace(
+                authserv_id=authserv_id,
+                results=[Result(method="arc", result=result.partition("=")[2])],
+            )
+
+
+class TestArcChainCost:
+    """What a chain of several hops costs: lookups and hashes of the body."""
+
+    MESSAGE = b"From: a@x.test\r\nSubject: t\r\n\r\nbody\r\n"
+
+    @pytest.fixture(scope="class", name="key")
+    def fixture_key(self):
+        """The private key of every sealer, and its record."""
+        private_pem, public_b64 = signing.generate_dkim_key(key_size=2048)
+        return private_pem.encode(), f"v=DKIM1; k=rsa; p={public_b64}".encode()
+
+    @staticmethod
+    def _seal(message, domains, key):
+        """*message* sealed by each of *domains*, the first one first."""
+        for index, domain in enumerate(domains):
+            result = b"Authentication-Results: mx.test; arc=%s\r\n" % (
+                b"pass" if index else b"none"
+            )
+            with patch("dkim.authres", _AuthResults, create=True):
+                headers = dkim.arc_sign(
+                    result + message, b"s", domain.encode(), key[0], b"mx.test"
+                )
+            message = b"".join(headers) + message
+        return message
+
+    @staticmethod
+    def _verify(message, key):
+        """The result, the names looked up, and how often the body was hashed."""
+        names = []
+
+        def _lookup(name, timeout=5):
+            names.append(name)
+            return key[1]
+
+        hashed = patch.object(
+            dkim.CanonicalizationPolicy,
+            "canonicalize_body",
+            autospec=True,
+            side_effect=dkim.CanonicalizationPolicy.canonicalize_body,
+        )
+        with patch("core.mda.arc.arc_dns_txt", _lookup), hashed as bodies:
+            out = arc.arc_result(message, {"relay.example"})
+        return out, names, bodies.call_count
+
+    def test_a_key_is_looked_up_once(self, key):
+        """However many hops share it."""
+        message = self._seal(self.MESSAGE, ["relay.example"] * 10, key)
+
+        out, names, hashes = self._verify(message, key)
+
+        assert out["trusted"] is True
+        assert names == [b"s._domainkey.relay.example."]
+        assert hashes == 1
+
+    @pytest.mark.parametrize(("hops", "trusted"), [(8, True), (9, False)])
+    def test_distinct_keys_are_capped(self, key, hops, trusted):
+        """8 lookups whatever the chain names, then it is untrusted."""
+        inner = [f"hop{index}.test" for index in range(hops - 1)]
+        message = self._seal(self.MESSAGE, [*inner, "relay.example"], key)
+
+        out, names, _ = self._verify(message, key)
+
+        assert out["trusted"] is trusted
+        assert out["dnsfail"] is False
+        assert len(names) == len(set(names)) == 8
+
+    @pytest.mark.parametrize("header", [b"ARC-Seal", b"ARC-Message-Signature"])
+    def test_a_forged_outermost_instance_ends_the_chain(self, key, header):
+        """No key an inner instance names is looked up."""
+        message = self._seal(self.MESSAGE, ["evil.test"] * 5 + ["relay.example"], key)
+        start = message.index(b"b=", message.index(b"%s: i=6" % header))
+        # Past the "b=" of the signature, not of "bh=".
+        start = message.index(b" b=", start - 1) + 10
+        forged = b"A" if message[start : start + 1] != b"A" else b"B"
+
+        out, names, hashes = self._verify(
+            message[:start] + forged + message[start + 1 :], key
+        )
+
+        assert out["trusted"] is False
+        assert out["dnsfail"] is False
+        assert names == [b"s._domainkey.relay.example."]
+        assert hashes == 1
+
+    def test_a_forged_inner_seal_is_untrusted(self, key):
+        """The outermost sealer vouches for its own seal only."""
+        message = self._seal(self.MESSAGE, ["hop.test", "relay.example"], key)
+        start = message.index(b" b=", message.index(b"ARC-Seal: i=1")) + 10
+        forged = b"A" if message[start : start + 1] != b"A" else b"B"
+
+        out, _, _ = self._verify(message[:start] + forged + message[start + 1 :], key)
+
+        assert out["trusted"] is False
 
 
 class TestArcDnsTxt:

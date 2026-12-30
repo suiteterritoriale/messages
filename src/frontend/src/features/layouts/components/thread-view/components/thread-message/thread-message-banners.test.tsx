@@ -84,6 +84,10 @@ describe("useMessageStateBanners", () => {
         })).toEqual(["trashed", "unverified-sender", "processing-failed", "suspected-spam"]);
     });
 
+    it("should warn when part of the message could not be read safely", () => {
+        expect(getBannerKeys({ stmsg_headers: { "encoding-problem": "true" } })).toEqual(["encoding-problem"]);
+    });
+
     it("should tell a forged sender from an unverified one", () => {
         expect(getBannerKeys({ stmsg_headers: { "sender-auth": "fail" } })).toEqual(["forged-sender"]);
     });

@@ -23,6 +23,8 @@ type AttachmentItemProps = {
     canPreview?: boolean;
     variant?: "error" | "default";
     errorMessage?: string;
+    /** A warning shown under the name, the item staying usable. */
+    notice?: string;
     errorAction?: () => void;
     onDelete?: () => void;
     /**
@@ -43,7 +45,7 @@ export const isInlineImage = (attachment: Attachment | File | DriveFile): boolea
     return isAttachment(attachment) && !!attachment.cid;
 }
 
-export const AttachmentItem = ({ attachment, isLoading = false, canDownload = true, canPreview = true, variant = "default", errorMessage, errorAction, onDelete, onPreview }: AttachmentItemProps) => {
+export const AttachmentItem = ({ attachment, isLoading = false, canDownload = true, canPreview = true, variant = "default", errorMessage, notice, errorAction, onDelete, onPreview }: AttachmentItemProps) => {
     const { t, i18n } = useTranslation();
     const { openPreview } = useAttachmentPreview();
     const downloadNatively = useNativeDownload();
@@ -117,6 +119,7 @@ export const AttachmentItem = ({ attachment, isLoading = false, canDownload = tr
             <div className="attachment-item-content">
                 <p className="attachment-item-name">{attachment.name}</p>
                 {errorMessage && <p className="attachment-item-error-message">{errorMessage}</p>}
+                {notice && <p className="attachment-item-notice">{notice}</p>}
             </div>
             <div className="attachment-item-actions">
                 {isLoading ? (
@@ -148,6 +151,9 @@ export const AttachmentItem = ({ attachment, isLoading = false, canDownload = tr
                                         {...(shouldDownloadNatively
                                             ? { onClick: triggerNativeDownload }
                                             : { href: downloadUrl, download: attachment.name })}
+                                        // Another origin, where `download` has no effect: the
+                                        // link would replace the app.
+                                        {...(isDriveFile(attachment) && { target: "_blank", rel: "noopener noreferrer" })}
                                     />
                                     {isAttachment(attachment) && <DriveUploadButton attachment={attachment} />}
                                 </>

@@ -114,6 +114,33 @@ describe("cleanEventForDisplay", () => {
         });
         expect(r).toEqual({ description: "Agenda", location: "Room 42", url: "" });
     });
+
+    const MARKER = "-::~:~::~:~:~::~:~::-";
+    const clean = (description: string) => cleanEventForDisplay({ description, location: "", url: "" });
+
+    it.each([
+        ["no line break after the marker", `${MARKER} https://meet.google.com/a\n${MARKER}`],
+        ["no closing marker", `${MARKER}\nhttps://meet.google.com/a\nJoin`],
+        ["a closing marker on the line of the URL", `${MARKER}\nhttps://meet.google.com/a ${MARKER}\nJoin`],
+        ["no URL", `${MARKER}\nJoin\n${MARKER}`],
+        ["the URL after the block", `${MARKER}\nJoin\n${MARKER} https://meet.google.com/a`],
+    ])("keeps a block with %s", (_, description) => {
+        expect(clean(description)).toEqual({ description, location: "", url: "" });
+    });
+
+    it("keeps what is around the block", () => {
+        expect(clean(`Before ${MARKER} \n\nJoin: https://meet.google.com/a now\nor call\n${MARKER} after`))
+            .toEqual({ description: "Before  after", location: "", url: "https://meet.google.com/a" });
+    });
+
+    it.each([
+        `${MARKER}\n`, `${MARKER}\nhttps://a\n`, "https://a\n", "-::~:~::~:~", ":~", `${MARKER} `, `${MARKER}\nhttps://`,
+    ])("reads a description made of %j without freezing", (unit) => {
+        const start = performance.now();
+        clean(`${MARKER}\n${unit.repeat(200_000 / unit.length)}x`);
+        clean(`${unit.repeat(200_000 / unit.length)}x`);
+        expect(performance.now() - start).toBeLessThan(1000);
+    });
 });
 
 describe("extractUrl", () => {

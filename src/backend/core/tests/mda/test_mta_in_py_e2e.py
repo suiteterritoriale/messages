@@ -5,7 +5,7 @@ side talks to a stand-in for the other: pymta's suite to a mock MDA, this
 suite to a hand-built request.
 
 It needs the stack up and is skipped otherwise. Run it with
-``make test-mta-in-py-e2e``, which starts pymta and a backend against a
+``make test-mta-in-e2e``, which starts pymta and a backend against a
 throwaway database, and points this test at them. The test reads that same
 database, so it must never run against one that holds real data: it only
 does when ``MTA_E2E_HOST`` is set, which only that target does.
@@ -26,7 +26,7 @@ from core import factories, models
 MTA_HOST = os.environ.get("MTA_E2E_HOST", "")
 
 pytestmark = pytest.mark.skipif(
-    not MTA_HOST, reason="needs pymta and the backend running: make test-mta-in-py-e2e"
+    not MTA_HOST, reason="needs pymta and the backend running: make test-mta-in-e2e"
 )
 
 HELO = "mx.sender.example"
@@ -174,6 +174,50 @@ def test_the_sender_cannot_supply_our_trace(recipient, django_db_blocker):
     ours = raw.split(b"X-Spam: Ham", 1)[0]
     assert b"forged" not in ours
     assert ours.count(b"Received:") == 1
+
+
+@pytest.mark.parametrize(
+    ("second_line", "why"),
+    [
+        ("From: ceo@bank.example", b"duplicate headers"),
+        # RFC 5322 §4.5 syntax for a second From.
+        ("From :ceo@bank.example", b"duplicate headers"),
+        # rspamd skips it and reads on; the parser ends the headers there.
+        ("Not a field", b"malformed headers"),
+    ],
+)
+def test_a_message_readers_disagree_on_is_refused_in_the_session(
+    recipient, second_line, why
+):
+    """The backend refuses it and pymta tells the sender why, as Gmail does."""
+    message = (
+        f"From: Alice <{SENDER}>\r\n{second_line}\r\nTo: <{recipient}>\r\n"
+        f"Subject: refused\r\nDate: {email.utils.formatdate()}\r\n\r\nbody\r\n"
+    ).encode()
+    with smtplib.SMTP(MTA_HOST, 25, local_hostname=HELO, timeout=30) as client:
+        with pytest.raises(smtplib.SMTPDataError) as refused:
+            client.sendmail(SENDER, [recipient], message)
+    assert refused.value.smtp_code == 550
+    assert refused.value.smtp_error == b"5.7.1 Message not RFC 5322 compliant: " + why
+
+
+def test_a_message_starting_with_a_folded_line_is_refused_in_the_session(
+    recipient,
+):
+    """It would extend the Received line the backend adds."""
+    message = (
+        f" X-Folded: ceo@bank.example\r\nFrom: Alice <{SENDER}>\r\n"
+        f"To: <{recipient}>\r\nSubject: refused\r\n"
+        f"Date: {email.utils.formatdate()}\r\n\r\nbody\r\n"
+    ).encode()
+    with smtplib.SMTP(MTA_HOST, 25, local_hostname=HELO, timeout=30) as client:
+        with pytest.raises(smtplib.SMTPDataError) as refused:
+            client.sendmail(SENDER, [recipient], message)
+    assert refused.value.smtp_code == 550
+    assert (
+        refused.value.smtp_error
+        == b"5.7.1 Message not RFC 5322 compliant: malformed headers"
+    )
 
 
 @pytest.mark.parametrize(

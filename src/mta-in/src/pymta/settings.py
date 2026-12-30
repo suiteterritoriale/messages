@@ -69,8 +69,8 @@ def _env_fraction(name: str, default: float) -> float:
 def _env_name(name: str, legacy: str) -> str:
     """Which variable to read: the prefixed one, or the Postfix image's.
 
-    Both images can run from one env file during a switchover. The prefixed
-    name wins when set; use of the old one is recorded for the startup warning.
+    An env file written for that image keeps working. The prefixed name wins
+    when set; use of the old one is recorded for the startup warning.
     """
     if not os.environ.get(name, "").strip() and os.environ.get(legacy, "").strip():
         LEGACY_IN_USE.add((legacy, name))
@@ -123,8 +123,7 @@ MDA_API_JWT_TTL = _env_int("MDA_API_JWT_TTL", MDA_API_TIMEOUT + 90, minimum=1)
 # Circuit breaker on the MDA calls: after this many consecutive failures
 # (timeout, transport error, 5xx that is not the MDA's verdict on a message),
 # calls are answered 451 without being made for ``MDA_BREAKER_COOLDOWN``
-# seconds, so sessions do not pile up against a dead MDA. pymta only: the
-# milter does not read these.
+# seconds, so sessions do not pile up against a dead MDA.
 #
 # A threshold of 0 switches it off. The cooldown is at least 1: at 0 the
 # breaker would open and let the very next call through.
@@ -275,8 +274,8 @@ PYMTA_SHUTDOWN_TIMEOUT = _env_int("PYMTA_SHUTDOWN_TIMEOUT", 25, minimum=0)
 # refused a slot at DATA.
 #
 # Not read from the environment, but prefixed like the settings of this server
-# (MDA_ is for the channel to the MDA, a bare name is shared with the Postfix
-# image).
+# (MDA_ is for the channel to the MDA, a bare name is a fallback from the
+# Postfix image).
 #
 # PYMTA_MAX_CONCURRENT_DATA=0 makes this 0 and switches both refusals off in
 # IPGate, which dev and tests rely on.
@@ -587,8 +586,8 @@ if PYMTA_REQUIRE_TLS and not PYMTA_TLS_CERT_PAIRS:
 
 # Oldest TLS version accepted on STARTTLS: 1.0, 1.1, 1.2 or 1.3.
 #
-# 1.0 by default, as the large mail providers and the Postfix image this
-# replaces do. A sender that only speaks 1.0 or 1.1 and is refused fails the
+# 1.0 by default, as the large mail providers do and the Postfix image this
+# replaced did. A sender that only speaks 1.0 or 1.1 and is refused fails the
 # handshake, then either retries in clear or gives up, so on an inbound MX an
 # old protocol is better than none. The cost: a minimum below 1.2 drops
 # OpenSSL to security level 0 for every handshake on this listener, because

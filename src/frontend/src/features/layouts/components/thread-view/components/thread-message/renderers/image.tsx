@@ -3,25 +3,29 @@
  * Content is base64 encoded by the backend.
  */
 
-import { renderToStaticMarkup } from "react-dom/server";
-
 /**
- * Render an image body part to HTML.
+ * The image of a body part, in `doc`.
  * If cid is provided and found in the map, uses blob URL; otherwise creates data URL from base64.
  */
-export function renderImage(
+export function imageNode(
+    doc: Document,
     type: string,
     content: string,
     cid: string | undefined,
     cidToBlobUrlMap: Map<string, string>
-): string {
+): HTMLImageElement | null {
+    let src: string | undefined;
     if (cid && cidToBlobUrlMap.has(cid)) {
-        return renderToStaticMarkup(<img src={cidToBlobUrlMap.get(cid)} loading="lazy" alt="" />);
+        src = cidToBlobUrlMap.get(cid);
+    } else if (content) {
+        src = `data:${type};base64,${content}`;
     }
-
-    if (content) {
-        return renderToStaticMarkup(<img src={`data:${type};base64,${content}`} loading="lazy" alt="" />);
+    if (!src) {
+        return null;
     }
-
-    return "";
+    const image = doc.createElement("img");
+    image.setAttribute("src", src);
+    image.setAttribute("loading", "lazy");
+    image.setAttribute("alt", "");
+    return image;
 }

@@ -18,7 +18,7 @@ import logging
 
 from django.core.management.base import BaseCommand, CommandError
 
-from jmap_email import ComposeError, compose_email, parse_address
+from jmap_email import ComposeError, compose_email, is_valid_addr_spec
 
 from core import models
 from core.mda.addresses import (
@@ -78,26 +78,19 @@ class Command(BaseCommand):
         from_email = options.get("from_email")
         dry_run = options.get("dry_run", False)
 
-        # Validate email addresses through the same parser the rest of
-        # the inbound / outbound pipeline uses. ``parse_address`` is
-        # strict by default: ``("", "")`` on anything that isn't a real
-        # addr-spec.
-        _, parsed_to = parse_address(to_email)
-        if not parsed_to:
+        to_email = to_email.strip()
+        if not is_valid_addr_spec(to_email):
             raise CommandError(f"Invalid recipient email address: {to_email}")
-        to_email = parsed_to
 
         if from_email:
-            _, parsed_from = parse_address(from_email)
-            if not parsed_from:
+            from_email = from_email.strip()
+            if not is_valid_addr_spec(from_email):
                 raise CommandError(f"Invalid sender email address: {from_email}")
-            from_email = parsed_from
 
         # Get sender mailbox or use minimal setup
         sender_mailbox = None
         maildomain_custom_settings = {}
 
-        # ``parse_address`` above already guaranteed a real addr-spec.
         from_parts = split_address(from_email) if from_email else None
 
         if from_parts:

@@ -92,7 +92,7 @@ def test_proxy_protocol_prefers_its_own_name(monkeypatch, env, enabled):
 
 
 def test_the_postfix_name_still_works_and_is_reported(monkeypatch):
-    """The old name keeps working so one env file can drive both images.
+    """An env file written for the Postfix image keeps working.
 
     Recorded rather than silent: startup names it and says what to set instead,
     which is what turns a switchover into a migration that finishes.
