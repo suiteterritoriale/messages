@@ -19,6 +19,7 @@ from core import enums, models
 from core.mda.addresses import normalize_address, split_address
 from core.services.contacts.client import (
     HISTORY_TIMEOUT,
+    MAX_HISTORY_ADDRESSES,
     MAX_HISTORY_DATES,
     MAX_REPORTED_PEOPLE,
     get_reporting_client,
@@ -203,7 +204,7 @@ def history_calls(items):
     call, dates = [], 0
     for item in items:
         if call and (
-            len(call) == MAX_REPORTED_PEOPLE
+            len(call) == MAX_HISTORY_ADDRESSES
             or dates + len(item["recent"]) > MAX_HISTORY_DATES
         ):
             yield call

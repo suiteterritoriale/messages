@@ -305,7 +305,7 @@ def test_messages_that_do_not_tell_who_sent_them(user, own_mailbox):
 
 
 def test_calls_fit_the_limits_of_contacts():
-    """500 addresses and 10,000 dates a call at most, nothing lost."""
+    """100 addresses and 10,000 dates a call at most, nothing lost."""
 
     def items(count, dates):
         return [
@@ -313,7 +313,7 @@ def test_calls_fit_the_limits_of_contacts():
         ]
 
     assert not list(history_calls([]))
-    assert [len(call) for call in history_calls(items(1001, 1))] == [500, 500, 1]
+    assert [len(call) for call in history_calls(items(201, 1))] == [100, 100, 1]
     assert [len(call) for call in history_calls(items(5, 4000))] == [2, 2, 1]
     assert [len(call) for call in history_calls(items(2, 10_000))] == [1, 1]
     many = items(700, 30)
@@ -342,7 +342,7 @@ def test_sync(user, own_mailbox):
     responses.post(HISTORY_URL, status=204)
     sent(own_mailbox, "ana@x.example", "bob@x.example", "c@x.example", sender_user=user)
 
-    with patch.object(sent_mail, "MAX_REPORTED_PEOPLE", 2):
+    with patch.object(sent_mail, "MAX_HISTORY_ADDRESSES", 2):
         assert sync_other_contacts(user) == 3
 
     bodies = [json.loads(call.request.body) for call in responses.calls]

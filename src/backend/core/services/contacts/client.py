@@ -47,7 +47,9 @@ MAX_HISTORY_DATES = 10_000
 # A report is sent from a worker: nobody waits for it, and Contacts records
 # it under a lock of the user.
 REPORT_TIMEOUT = 10
-# Contacts takes a few seconds to record a history of 500 new addresses.
+# The addresses sent in one history call, under the 500 that Contacts takes.
+# Contacts records them one by one: on a slow server, 100 took up to 45 s.
+MAX_HISTORY_ADDRESSES = 100
 HISTORY_TIMEOUT = 60
 # The code of the refusal of a user Contacts does not know.
 UNKNOWN_USER = "unknown_user"
