@@ -11,8 +11,9 @@ library's dependency surface.
 import logging
 import re
 import uuid
+from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import StrEnum
 from urllib.parse import quote, unquote, urljoin, urlparse
 from xml.sax.saxutils import escape as xml_escape
@@ -27,8 +28,19 @@ from icalendar import Calendar as ICalendar
 from icalendar.parser import Contentlines
 
 from core.mda.addresses import ascii_lower
+from core.services.calendar.answer import (
+    check_invitation,
+    finish_reply,
+    merge_answer,
+    prepare_reply,
+    set_answer,
+    set_schedule_agent_client,
+)
 from core.services.calendar.attendees import attendee_key
-from core.services.calendar.ics_rebuild import rebuild_for_storage
+from core.services.calendar.ics_rebuild import (
+    UnstorableCalendarError,
+    rebuild_for_storage,
+)
 from core.services.calendar.reply import ReplyOutcome, answers_by_key, parse_reply
 from core.services.calendar.reply_order import (
     ReplyOrder,
@@ -106,6 +118,26 @@ def _format_utc(dt):
     return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+_UNUSABLE = object()
+
+
+def _event_date(component, name):
+    """The date or datetime of ``component``'s ``name`` property.
+
+    None when absent. ``_UNUSABLE`` when it cannot be read: repeated (a list),
+    unparseable (icalendar raises on access), or not a single date or
+    datetime (``VALUE=PERIOD``).
+    """
+    prop = component.get(name)
+    if prop is None:
+        return None
+    try:
+        value = prop.dt
+    except Exception:  # pylint: disable=broad-exception-caught
+        return _UNUSABLE
+    return value if isinstance(value, date) else _UNUSABLE
+
+
 class CalDAVError(Exception):
     """CalDAV protocol or server error.
 
@@ -144,6 +176,14 @@ def _no_change_reason(outcomes):
     if ReplyOutcome.APPLIED in outcomes:
         return ReplyOutcome.SUPERSEDED
     return outcomes[0]
+
+
+def _rebuild(cal):
+    """``rebuild_for_storage``, with a refusal as a CalDAVError."""
+    try:
+        return rebuild_for_storage(cal)
+    except UnstorableCalendarError as exc:
+        raise CalDAVError("This event cannot be stored: its data is invalid.") from exc
 
 
 class CalDAVService:  # pylint: disable=too-many-instance-attributes
@@ -674,11 +714,11 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         return out
 
     def _put_resource(self, resource_url, ics_data, etag=None):
-        """PUT to an existing resource URL, optionally If-Match ``etag``.
+        """This method returns the ETag from the PUT response or an empty string.
 
-        Raises ``CalDAVError(status_code=412)`` when the precondition fails.
-        Also raises CalDAVError for an answer that is not 2xx: redirects are
-        not followed, so a 3xx answer does not prove the write.
+        If the caller supplies an ETag, the request includes If-Match.
+        The method raises CalDAVError for a non-2xx response. This includes
+        redirects and failed preconditions (412).
         """
         data = ics_data.encode("utf-8") if isinstance(ics_data, str) else ics_data
         headers = {"Content-Type": "text/calendar; charset=utf-8"}
@@ -690,6 +730,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                 f"PUT {resource_url} failed: HTTP {resp.status_code}",
                 status_code=resp.status_code,
             )
+        return (resp.headers.get("ETag") or "").strip()
 
     def _get_resource(self, resource_url):
         """Return ``(ics_text, etag)`` for a resource, or ``(None, None)`` if gone.
@@ -720,8 +761,13 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             logger.warning("Could not parse conflicting event", exc_info=True)
             return None
         for comp in cal.walk("VEVENT"):
-            dtstart = comp.get("DTSTART")
-            dtend = comp.get("DTEND")
+            start = _event_date(comp, "DTSTART")
+            end = _event_date(comp, "DTEND")
+            if _UNUSABLE in (start, end):
+                # Unreadable, repeated or of the wrong type: one such event
+                # in a calendar must not fail every conflict check.
+                logger.warning("Skipping conflicting event with an unusable date")
+                continue
             uid = comp.get("UID")
             # All-day events carry a ``date`` (not ``datetime``) — surface
             # the distinction so the UI can format without TZ conversion.
@@ -729,17 +775,12 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             # converts to local time; for users west of UTC the date can
             # display as the day *before*. The ``all_day`` flag lets the
             # client opt into a date-only formatter for those.
-            all_day = bool(
-                dtstart
-                and hasattr(dtstart, "dt")
-                and not isinstance(dtstart.dt, datetime)
-            )
             return {
                 "uid": str(uid) if uid else None,
                 "summary": str(comp.get("SUMMARY") or "Untitled event"),
-                "start": dtstart.dt.isoformat() if dtstart else None,
-                "end": dtend.dt.isoformat() if dtend else None,
-                "all_day": all_day,
+                "start": start.isoformat() if start else None,
+                "end": end.isoformat() if end else None,
+                "all_day": bool(start) and not isinstance(start, datetime),
                 "calendar_name": calendar_name,
             }
         return None
@@ -756,17 +797,10 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             raise CalDAVError(
                 "An answer to an invitation cannot be added to a calendar."
             )
-        cal = rebuild_for_storage(cal)
-        # Suppress server-side iTIP REQUEST fan-out. sabre/dav's Schedule
-        # plugin (used by suitenumerique/calendars) auto-dispatches one
-        # iTIP REQUEST per ATTENDEE on any PUT where the calendar owner is
-        # the ORGANIZER — turning a single /add/ call into a mass-mailer.
-        # RFC 6638 §7.1 SCHEDULE-AGENT=CLIENT on ORGANIZER tells the server
-        # the client owns scheduling, so the server takes no action.
-        # /add/ is a personal-calendar copy, not an invitation send, so
-        # this is always the right value here. The RSVP path keeps
-        # SCHEDULE-AGENT=SERVER so the REPLY reaches the organizer.
-        self._set_schedule_agent_client(cal)
+        cal = _rebuild(cal)
+        # A personal import must not send invitations to every attendee
+        # when the calendar owner is the organizer.
+        set_schedule_agent_client(cal)
         self._put_event(
             self._pick_calendar_url(calendar_id),
             cal.to_ical().decode("utf-8"),
@@ -774,64 +808,134 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         return True
 
     def respond_to_event(self, ics_data, response, attendee_email, calendar_id=None):
-        """Store an RSVP'd copy of the event on the user's calendar.
+        """Save the RSVP in the selected calendar, even for a decline.
 
-        Relies on the CalDAV server's scheduling extension (RFC 6638) to
-        dispatch the iTIP REPLY back to the organizer — ORGANIZER keeps
-        its default SCHEDULE-AGENT=SERVER, so the broker emits the REPLY
-        on PUT. This includes ``DECLINED``: until the organizer removes
-        the user from ATTENDEEs, they remain invited, so the canonical
-        place to record the decline is a stored copy with
-        ``PARTSTAT=DECLINED``. The user can re-accept later by changing
-        PARTSTAT on the same event.
+        Try the calendar owner's address first, then the mailbox address.
+        Raise CalDAVError before the write if neither address matches.
 
-        When ``calendar_id`` points to a calendar whose owner principal is
-        itself an ATTENDEE on the event, the PARTSTAT update targets that
-        owner address rather than ``attendee_email``. This is how a user
-        viewing an invite from their *personal* mailbox can RSVP on behalf
-        of a *shared mailbox* by picking the mailbox calendar: the iTIP
-        REPLY is then sent from the right identity (the mailbox, not the
-        personal address). Falls back to ``attendee_email`` when the
-        calendar's owner is not on the invite or the CalDAV server doesn't
-        expose owner info.
-
-        Raises ``CalDAVError`` if neither candidate is on the ATTENDEE
-        list — without that, the iTIP REPLY would never reach the
-        organizer (the broker uses ATTENDEE matching to decide who to
-        notify) and the user would see a "Response saved" toast for a
-        no-op write.
+        Return True when the server accepts the write. The server controls
+        delivery of the iTIP REPLY to the organizer.
         """
         cal = ICalendar.from_ical(ics_data)
+        reason = check_invitation(cal)
+        if reason:
+            raise CalDAVError(f"{reason} The answer was not saved.")
         calendar = self._pick_calendar(calendar_id)
 
-        # Prefer the selected calendar's owner address — that's the identity
-        # this RSVP speaks for. Fall back to the mailbox address passed in
-        # by the viewset for backends that don't expose owner info.
-        candidates = []
-        owner = calendar.get("owner_email")
-        if owner:
-            candidates.append(owner)
-        if attendee_email and attendee_email not in candidates:
-            candidates.append(attendee_email)
-
-        # Update PARTSTAT on the input first, then rebuild — the rebuild
-        # preserves ATTENDEE entries (with our updated PARTSTAT) and
-        # drops everything else.
-        if not any(
-            self._update_partstat(cal, candidate, response) for candidate in candidates
-        ):
+        events = cal.walk("VEVENT")
+        for identity in (calendar.get("owner_email"), attendee_email):
+            if identity and set_answer(events, identity, response):
+                break
+        else:
             raise CalDAVError(
                 "Mailbox is not an attendee of this event; "
                 "RSVP would not notify the organizer."
             )
 
-        cal = rebuild_for_storage(cal)
+        cal = _rebuild(cal)
 
-        self._put_event(
-            calendar["id"],
-            cal.to_ical().decode("utf-8"),
-        )
+        self._write_answer(calendar["id"], cal, identity, response)
         return True
+
+    def _write_answer(self, calendar_url, cal, identity, response):
+        """Update the first copy with the requested UID or create one.
+
+        The server can choose its own filename for the invitation.
+        Each update uses If-Match with the ETag of the copy.
+
+        If the merge fails, Messages writes nothing. If the operation stops
+        between PUTs, the calendar can contain the new schedule without
+        the answer.
+        """
+        uid = next((str(c.get("UID") or "") for c in cal.walk("VEVENT")), "")
+        copies = self._find_by_uid(calendar_url, uid) if uid else ()
+        for resource_url, etag, stored in copies:
+            # The filename alone cannot identify the event. An unrelated
+            # resource needs no ETag or second read.
+            copy = ICalendar.from_ical(stored) if stored else None
+            if copy is not None and not self._event_has_uid(copy, uid):
+                continue
+            # A second read must supply both the event and its ETag.
+            version = etag
+            if not version:
+                data, version = self._get_resource(resource_url)
+                copy = ICalendar.from_ical(data) if data else None
+                if copy is not None and not self._event_has_uid(copy, uid):
+                    continue
+            if copy is None or not version:
+                raise CalDAVError(
+                    "The calendar gives no version of the event. "
+                    "The answer was not saved."
+                )
+            old = deepcopy(copy)
+            reason = merge_answer(copy, cal, identity, response)
+            if reason:
+                raise CalDAVError(f"{reason} The answer was not saved.")
+            held = prepare_reply(copy, old, identity)
+            if held is not None:
+                copy, version = self._write_held_update(
+                    resource_url, held, version, copy, identity
+                )
+            self._put_resource(resource_url, copy.to_ical().decode("utf-8"), version)
+            return
+        self._create_event(calendar_url, uid, cal.to_ical().decode("utf-8"))
+
+    def _write_held_update(self, resource_url, held, version, answer, identity):
+        """Save the schedule and return the copy and ETag for the final PUT.
+
+        If the first PUT gives no strong ETag, read the event again.
+        Apply the answer to that copy only if all entries still match
+        the schedule and participation state from the first PUT.
+        """
+        body = held.to_ical().decode("utf-8")
+        written = self._put_resource(resource_url, body, version)
+        if written and not written.startswith("W/"):
+            return answer, written
+        data, version = self._get_resource(resource_url)
+        if not data or not version or version.startswith("W/"):
+            raise CalDAVError(
+                "The calendar gives no version of the event. The answer was not saved."
+            )
+        current = ICalendar.from_ical(data)
+
+        if not finish_reply(current, held, answer, identity):
+            raise CalDAVError(
+                "The event changed in the calendar. The answer was not saved."
+            )
+        return current, version
+
+    def _create_event(self, calendar_url, uid, ics_data):
+        """The request uses If-None-Match: * to protect existing events.
+
+        Messages uses a random filename if the UID is unsafe in a URL path.
+        """
+        url = self._event_url(calendar_url, uid) or self._event_url(
+            calendar_url, str(uuid.uuid4())
+        )
+        try:
+            resp = self._request(
+                "PUT",
+                url,
+                data=ics_data.encode("utf-8"),
+                headers={
+                    "Content-Type": "text/calendar; charset=utf-8",
+                    "If-None-Match": "*",
+                },
+            )
+        except CalDAVError as exc:
+            if exc.status_code not in (409, 412):
+                raise
+            raise CalDAVError(
+                "The calendar already has another event with this name or "
+                "UID. The answer was not saved.",
+                status_code=exc.status_code,
+            ) from exc
+        # Messages does not follow redirects. A 3xx response cannot confirm the write.
+        if not 200 <= resp.status_code < 300:
+            raise CalDAVError(
+                f"PUT {url} failed: HTTP {resp.status_code}",
+                status_code=resp.status_code,
+            )
 
     def apply_reply(
         self, ics_data, attendee_email, organizer_email=None, received_at=None
@@ -1033,56 +1137,6 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             if str(comp.get("UID") or "") == uid:
                 return True
         return False
-
-    @staticmethod
-    def _set_schedule_agent_client(cal):
-        """Stamp ``SCHEDULE-AGENT=CLIENT`` on every ORGANIZER (RFC 6638 §7.1).
-
-        Tells the CalDAV server's scheduling extension that the client is
-        handling iTIP delivery itself, so the server MUST NOT auto-dispatch
-        REQUEST/REPLY/CANCEL messages on this PUT. Used by ``add_event``
-        to keep "save a personal copy of this invite" from turning into a
-        mass-mailer via the server's scheduling plugin.
-
-        **Call only from import paths.** The RSVP path
-        (``respond_to_event``) *wants* the server to dispatch the iTIP
-        REPLY back to the organizer, so it must NOT call this helper —
-        flipping SCHEDULE-AGENT to CLIENT there would silently suppress
-        decline/accept notifications while leaving the PUT itself
-        successful (and the user's success toast unchanged). The
-        ``test_rsvp_stores_sanitized_copy`` regression test pins the
-        invariant; do not relax it without replacing the notification
-        channel.
-        """
-        for comp in cal.walk("VEVENT"):
-            organizer = comp.get("ORGANIZER")
-            if organizer is not None:
-                organizer.params["SCHEDULE-AGENT"] = "CLIENT"
-
-    @staticmethod
-    def _update_partstat(cal, attendee_email, new_partstat):
-        """Update PARTSTAT (and drop RSVP=TRUE) for the given attendee, in-place.
-
-        Returns True if at least one matching ATTENDEE was updated, False
-        otherwise. The boolean lets callers distinguish "RSVP recorded"
-        from "no-op write" — for ``respond_to_event``, a False result
-        means the iTIP REPLY would never reach the organizer.
-        """
-        target = attendee_key(attendee_email)
-        updated = False
-        for comp in cal.walk("VEVENT"):
-            attendees = comp.get("ATTENDEE")
-            if attendees is None:
-                continue
-            if not isinstance(attendees, list):
-                attendees = [attendees]
-            for att in attendees:
-                if attendee_key(att) != target:
-                    continue
-                att.params["PARTSTAT"] = new_partstat
-                att.params.pop("RSVP", None)
-                updated = True
-        return updated
 
     def _pick_calendar(self, calendar_id):
         """Resolve ``calendar_id`` to the matching calendar dict.

@@ -2,7 +2,10 @@
 
 # pylint: disable=too-many-lines
 
+import datetime
+import time
 from datetime import timedelta
+from email.utils import format_datetime
 from unittest.mock import patch
 
 from django.db.utils import DataError, InterfaceError, OperationalError
@@ -14,14 +17,118 @@ from jmap_email import parse_email
 from kombu.exceptions import OperationalError as BrokerError
 
 from core import enums, factories, models
+from core.mda.addresses import UNKNOWN_SENDER
 from core.mda.inbound import DeliveryUnavailable, deliver_inbound_message
 from core.mda.inbound_create import (
+    _SUBJECT_NOISE_RE,
+    _canonicalize_subject,
     _create_message_from_inbound,
+    _message_date,
     _record_divergent_rcpt,
     _record_transport_security,
+    _sent_at_utc,
     find_thread_for_message,
+    sender_may_thread,
 )
 from core.mda.inbound_tasks import process_inbound_messages_queue_task
+
+
+class TestCanonicalizeSubject:
+    """What two messages must share to be considered the same topic."""
+
+    @pytest.mark.parametrize(
+        "subject",
+        [
+            "Q3 invoice",
+            "Re: Q3 invoice",
+            "RE:Q3 invoice",  # mobile clients omit the space
+            "Re: Re: Fwd: Q3 invoice",
+            "AW: Q3 invoice",  # German
+            "SV: Q3 invoice",  # Danish / Norwegian / Swedish
+            "Antw: Q3 invoice",  # Dutch, four letters
+            "Doorst: Q3 invoice",  # Dutch forward, six
+            "Odp: Q3 invoice",  # Polish
+            "YNT: Q3 invoice",  # Turkish
+            "Rép : Q3 invoice",  # French, accented, spaced colon
+            "Re[2]: Q3 invoice",  # Lotus / older Outlook
+            "Re [2] : Q3 invoice",
+            "[dev] Q3 invoice",  # RFC 8621 names [List-Tag]
+            "Re: [dev] Q3 invoice",
+            "[dev] Re: Q3 invoice",
+            "Q3   invoice",  # RFC 8621 compares ignoring white space
+            "  Q3 invoice  ",
+        ],
+    )
+    def test_all_spellings_of_one_topic_agree(self, subject):
+        assert _canonicalize_subject(subject) == _canonicalize_subject("Q3 invoice")
+
+    def test_case_is_folded_including_accents(self):
+        """A subject is prose, not an identity: Unicode folding is wanted."""
+        assert _canonicalize_subject("RÉUNION") == _canonicalize_subject("réunion")
+
+    @pytest.mark.parametrize("other", ["Q4 invoice", "Q3 invoices", "invoice Q3", ""])
+    def test_different_topics_stay_apart(self, other):
+        assert _canonicalize_subject(other) != _canonicalize_subject("Q3 invoice")
+
+    @pytest.mark.parametrize(
+        "all_noise", ["Re:", "Re: Re:", "[dev]", "Fwd:", "AW:", "Re: [dev]"]
+    )
+    def test_never_strips_to_nothing(self, all_noise):
+        """RFC 5256 2.1: otherwise every all-prefix subject equals every other,
+        and equals a message with no subject at all."""
+        assert _canonicalize_subject(all_noise) != ""
+
+    def test_all_noise_subjects_stay_distinct(self):
+        canonical = {_canonicalize_subject(s) for s in ("Re:", "[dev]", "Fwd:", "AW:")}
+        assert len(canonical) == 4
+
+    def test_pathological_subject_is_cheap(self):
+        """A sender-built subject of thousands of prefixes stays linear."""
+        start = time.monotonic()
+        _canonicalize_subject("a:" * 50_000 + "x")
+        assert time.monotonic() - start < 0.5
+
+    def test_noise_pattern_does_not_backtrack_on_spaces(self):
+        """A prefix word, then a long run of spaces and no colon."""
+        start = time.monotonic()
+        assert _SUBJECT_NOISE_RE.match("antw" + " " * 60_000) is None
+        assert time.monotonic() - start < 0.5
+
+    @pytest.mark.parametrize("absent", [None, "", "   "])
+    def test_an_absent_subject_is_empty_and_matches_only_another(self, absent):
+        assert _canonicalize_subject(absent) == ""
+        assert _canonicalize_subject(absent) != _canonicalize_subject("Re:")
+
+
+class TestSenderMayThread:
+    """``MESSAGES_THREADING_MIN_SENDER_AUTH`` against ``postmark["auth"]``."""
+
+    @pytest.mark.parametrize(
+        ("minimum", "verdict", "allowed"),
+        [
+            ("forged", "fail", True),
+            ("forged", "none", True),
+            ("forged", None, True),
+            ("unverified", "fail", False),
+            ("unverified", "none", True),
+            ("unverified", None, True),
+            ("verified", "fail", False),
+            ("verified", "none", False),
+            ("verified", None, True),
+            # A weak signature ranks like an unverified sender, never verified.
+            ("forged", "weak", True),
+            ("unverified", "weak", True),
+            ("verified", "weak", False),
+        ],
+    )
+    def test_threshold(self, settings, minimum, verdict, allowed):
+        settings.MESSAGES_THREADING_MIN_SENDER_AUTH = minimum
+        assert sender_may_thread(verdict) is allowed
+
+    def test_default_refuses_only_forged(self):
+        """The shipped default: unverified mail (most unsigned mail) threads."""
+        assert sender_may_thread("none") is True
+        assert sender_may_thread("fail") is False
 
 
 class TestRecordDivergentRcpt:
@@ -364,6 +471,39 @@ class TestFindThread:
         found_thread = find_thread_for_message(parsed_new_email, self.mailbox)
         assert found_thread is None
 
+    @pytest.mark.parametrize(
+        ("minimum", "verdict", "threads"),
+        [
+            ("unverified", "fail", False),
+            ("unverified", "none", True),
+            ("verified", "none", False),
+            ("forged", "fail", True),
+        ],
+    )
+    def test_sender_auth_threshold(self, settings, minimum, verdict, threads):
+        """Below the threshold, sender-chosen headers place nothing."""
+        settings.MESSAGES_THREADING_MIN_SENDER_AUTH = minimum
+        parent_mime_id = "q3.thread@example.com"
+        thread = factories.ThreadFactory(subject="Q3 invoice")
+        factories.ThreadAccessFactory(
+            mailbox=self.mailbox,
+            thread=thread,
+            role=enums.ThreadAccessRoleChoices.EDITOR,
+        )
+        factories.MessageFactory(
+            thread=thread, mime_id=parent_mime_id, subject="Q3 invoice"
+        )
+        reply = {
+            "subject": "Re: Q3 invoice",
+            "inReplyTo": [parent_mime_id],
+            "from": [{"email": "colleague@example.com"}],
+        }
+
+        # Same message threads normally when the sender is not in doubt.
+        assert find_thread_for_message(reply, self.mailbox) == thread
+        found = find_thread_for_message(reply, self.mailbox, sender_auth=verdict)
+        assert found == (thread if threads else None)
+
 
 @pytest.mark.django_db
 class TestDeliverInboundMessage:
@@ -420,12 +560,31 @@ class TestDeliverInboundMessage:
         )
 
         assert success is True
-        mock_find_thread.assert_called_once_with(sample_parsed_email, target_mailbox)
+        mock_find_thread.assert_called_once_with(
+            sample_parsed_email, target_mailbox, sender_auth=None
+        )
 
         assert models.Thread.objects.count() == 1
         assert models.Message.objects.count() == 1
         # Sender + Recipient correspondents created associated with the target mailbox
         assert models.Correspondent.objects.count() == 2
+
+    @patch("core.mda.inbound_create.find_thread_for_message")
+    def test_sender_auth_verdict_reaches_threading(
+        self, mock_find_thread, target_mailbox, sample_parsed_email, raw_email_data
+    ):
+        """The pipeline's ``postmark["auth"]`` gates thread lookup."""
+        mock_find_thread.return_value = None
+        _create_message_from_inbound(
+            recipient_email=str(target_mailbox),
+            parsed_email=sample_parsed_email,
+            raw_data=raw_email_data,
+            mailbox=target_mailbox,
+            postmark={"auth": "fail"},
+        )
+        mock_find_thread.assert_called_once_with(
+            sample_parsed_email, target_mailbox, sender_auth="fail"
+        )
 
         thread = models.Thread.objects.first()
         access = thread.accesses.first()
@@ -437,7 +596,8 @@ class TestDeliverInboundMessage:
         assert message.thread == thread
         assert message.subject == sample_parsed_email["subject"]
         assert message.sender.email == "sender@test.com"
-        assert message.sender.name == "Test Sender"
+        # A forged message names no one.
+        assert message.sender.name is None
         assert message.sender.mailbox == target_mailbox
         assert message.blob.get_content() == raw_email_data
         assert message.mime_id == sample_parsed_email["messageId"][0]
@@ -449,7 +609,7 @@ class TestDeliverInboundMessage:
         msg_recipient = message.recipients.first()
         assert msg_recipient.type == models.MessageRecipientTypeChoices.TO
         assert msg_recipient.correspondent.email == "recipient@deliver.test"
-        assert msg_recipient.correspondent.name == "Recipient Name"
+        assert msg_recipient.correspondent.name is None
         assert msg_recipient.correspondent.mailbox == target_mailbox
 
     def test_divergent_envelope_rcpt_recorded_in_postmark(self, target_mailbox):
@@ -552,7 +712,9 @@ class TestDeliverInboundMessage:
         )
 
         assert success is True
-        mock_find_thread.assert_called_once_with(sample_parsed_email, target_mailbox)
+        mock_find_thread.assert_called_once_with(
+            sample_parsed_email, target_mailbox, sender_auth=None
+        )
         assert models.Thread.objects.count() == 1  # No new thread
         assert models.Message.objects.count() == 1
         message = models.Message.objects.first()
@@ -649,17 +811,34 @@ class TestDeliverInboundMessage:
         assert success is True  # Should still succeed using fallback
         message = models.Message.objects.first()
         assert message is not None
-        fallback_sender_email = f"invalid-sender@{target_mailbox.domain.name}"
-        assert message.sender.email == fallback_sender_email
-        assert message.sender.name == "Invalid Sender Address"
+        assert message.sender.email == UNKNOWN_SENDER
+        assert message.sender.name == "Unknown Sender"
         assert models.Correspondent.objects.filter(
-            email=fallback_sender_email, mailbox=target_mailbox
+            email=UNKNOWN_SENDER, mailbox=target_mailbox
         ).exists()
 
-    def test_no_sender_email(self, target_mailbox, sample_parsed_email, raw_email_data):
-        """Test delivery uses fallback sender if From header is missing."""
+    @pytest.mark.parametrize(
+        "from_value",
+        [
+            None,
+            [],
+            [
+                {"name": "Test Sender", "email": "sender@test.com"},
+                {"name": "Bank", "email": "victim@bank.example"},
+            ],
+        ],
+    )
+    def test_no_single_sender_email(
+        self, target_mailbox, sample_parsed_email, raw_email_data, from_value
+    ):
+        """Without exactly one From address, the sender is nobody's address,
+        never one picked among several, nor one in our own domain (which the
+        correspondent suggestions would offer as a colleague)."""
         recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
-        del sample_parsed_email["from"]  # Remove From header
+        if from_value is None:
+            del sample_parsed_email["from"]
+        else:
+            sample_parsed_email["from"] = from_value
 
         success = deliver_inbound_message(
             recipient_addr, sample_parsed_email, raw_email_data, is_import=True
@@ -668,12 +847,67 @@ class TestDeliverInboundMessage:
         assert success is True
         message = models.Message.objects.first()
         assert message is not None
-        fallback_sender_email = f"unknown-sender@{target_mailbox.domain.name}"
-        assert message.sender.email == fallback_sender_email
+        assert message.sender.email == UNKNOWN_SENDER
         assert message.sender.name == "Unknown Sender"
         assert models.Correspondent.objects.filter(
-            email=fallback_sender_email, mailbox=target_mailbox
+            email=UNKNOWN_SENDER, mailbox=target_mailbox
         ).exists()
+        assert not models.Correspondent.objects.filter(
+            email__in=["sender@test.com", "victim@bank.example"]
+        ).exists()
+
+    def test_long_sender_name_is_cut(
+        self, target_mailbox, sample_parsed_email, raw_email_data
+    ):
+        """A display name longer than the column keeps its sender, cut."""
+        recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
+        sample_parsed_email["from"] = [{"name": "A" * 300, "email": "sender@test.com"}]
+
+        assert deliver_inbound_message(
+            recipient_addr, sample_parsed_email, raw_email_data, is_import=True
+        )
+
+        sender = models.Message.objects.get().sender
+        assert sender.email == "sender@test.com"
+        assert sender.name == "A" * 255
+
+    def test_long_recipient_name_is_cut(
+        self, target_mailbox, sample_parsed_email, raw_email_data
+    ):
+        """A display name longer than the column keeps its recipient, cut."""
+        recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
+        sample_parsed_email["cc"] = [{"name": "B" * 300, "email": "cc@test.com"}]
+
+        assert deliver_inbound_message(
+            recipient_addr, sample_parsed_email, raw_email_data, is_import=True
+        )
+
+        recipient = models.MessageRecipient.objects.get(
+            correspondent__email="cc@test.com"
+        )
+        assert recipient.type == models.MessageRecipientTypeChoices.CC
+        assert recipient.correspondent.name == "B" * 255
+
+    def test_message_id_longer_than_a_line_is_stored_without_it(self, target_mailbox):
+        """A Message-ID no line can hold (RFC 5322 §2.1.1) is not kept, so
+        the message is stored instead of failing on the column."""
+        recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
+        raw = (
+            b"From: Test Sender <sender@test.com>\r\n"
+            b"To: recipient@deliver.test\r\n"
+            b"Subject: Long id\r\n"
+            b"Message-ID: <" + b"m" * 1200 + b"@example.com>\r\n"
+            b"\r\n"
+            b"Body."
+        )
+
+        assert deliver_inbound_message(
+            recipient_addr, parse_email(raw), raw, is_import=True
+        )
+
+        message = models.Message.objects.get()
+        assert message.subject == "Long id"
+        assert message.mime_id is None
 
     def test_invalid_recipient_email_skipped(
         self, target_mailbox, sample_parsed_email, raw_email_data
@@ -1131,6 +1365,379 @@ class TestDeliverInboundMessage:
         assert not error_calls, (
             f"Expected no error logs for recipient creation, but got: {error_calls}"
         )
+
+
+def _utc(*args):
+    return datetime.datetime(*args, tzinfo=datetime.UTC)
+
+
+class TestSentAtUtc:
+    """``_sent_at_utc`` turns any ``sentAt`` into a UTC datetime PostgreSQL
+    accepts and Python can read back, or None."""
+
+    @pytest.mark.parametrize(
+        ("sent_at", "expected"),
+        [
+            ("2026-11-09T18:30:11+00:00", _utc(2026, 11, 9, 18, 30, 11)),
+            ("2026-11-09T18:30:11Z", _utc(2026, 11, 9, 18, 30, 11)),
+            ("2026-11-09T18:30:11+02:00", _utc(2026, 11, 9, 16, 30, 11)),
+            # Past PostgreSQL's ±15:59 but accepted by Python.
+            ("2026-11-09T18:30:11+16:00", _utc(2026, 11, 9, 2, 30, 11)),
+            ("2026-11-09T18:30:11-16:00", _utc(2026, 11, 10, 10, 30, 11)),
+            ("2026-11-09T18:30:11+23:59", _utc(2026, 11, 8, 18, 31, 11)),
+            ("2026-11-09T18:30:11-23:59", _utc(2026, 11, 10, 18, 29, 11)),
+            # Sub-minute offset.
+            ("2026-11-09T18:30:11+05:30:15", _utc(2026, 11, 9, 12, 59, 56)),
+            # No offset: assumed UTC.
+            ("2026-11-09T18:30:11", _utc(2026, 11, 9, 18, 30, 11)),
+            # Edges of the calendar that stay in range once in UTC.
+            ("0001-01-01T00:00:00-05:00", _utc(1, 1, 1, 5, 0, 0)),
+            ("9999-12-31T23:59:59+05:00", _utc(9999, 12, 31, 18, 59, 59)),
+            ("0001-01-01T00:00:00+00:00", _utc(1, 1, 1, 0, 0, 0)),
+            (
+                "9999-12-31T23:59:59.999999+00:00",
+                _utc(9999, 12, 31, 23, 59, 59, 999999),
+            ),
+        ],
+    )
+    def test_normalized_to_utc(self, sent_at, expected):
+        """The instant is kept and the offset is UTC."""
+        result = _sent_at_utc(sent_at)
+        assert result == expected
+        assert result.utcoffset() == timedelta(0)
+
+    @pytest.mark.parametrize(
+        "sent_at",
+        [
+            # Out of datetime's range once in UTC.
+            "9999-12-31T23:59:59-16:00",
+            "9999-12-31T23:59:59-00:01",
+            "0001-01-01T00:00:00+16:00",
+            "0001-01-01T00:00:00+00:01",
+            # Unparseable or absent.
+            "2026-11-09T18:30:11+24:00",
+            "not a date",
+            "",
+            None,
+            12345,
+        ],
+    )
+    def test_unusable_returns_none(self, sent_at):
+        """Out-of-range or invalid values give None instead of raising."""
+        assert _sent_at_utc(sent_at) is None
+
+    def test_datetime_instance(self):
+        """A datetime (not a string) is converted the same way."""
+        value = datetime.datetime(
+            2026, 11, 9, 18, 30, 11, tzinfo=datetime.timezone(timedelta(hours=16))
+        )
+        assert _sent_at_utc(value) == _utc(2026, 11, 9, 2, 30, 11)
+        overflow = datetime.datetime.max.replace(
+            tzinfo=datetime.timezone(timedelta(hours=-16))
+        )
+        assert _sent_at_utc(overflow) is None
+
+
+_NOW = _utc(2026, 11, 17, 12, 0, 0)
+_RECEIVED = (
+    "from mx.example.com (mx.example.com [192.0.2.1])\r\n"
+    "\tby mail.example.org with ESMTPS id abc\r\n"
+    "\tfor <user@example.org>; {}"
+)
+
+
+def _email(sent_at, *received):
+    headers = [{"name": "Received", "value": _RECEIVED.format(r)} for r in received]
+    return {"sentAt": sent_at, "headers": headers}
+
+
+class TestMessageDate:
+    """``_message_date`` is the ``sent_at`` stored: the ``Date:`` when usable
+    and not in the future, else for an import its server's reception date,
+    else ``now``."""
+
+    @pytest.mark.parametrize("is_import", [False, True])
+    @pytest.mark.parametrize(
+        ("sent_at", "expected"),
+        [
+            ("2026-11-17T12:00:00+00:00", _NOW),
+            (
+                "2026-11-17T11:59:59.999999+00:00",
+                _utc(2026, 11, 17, 11, 59, 59, 999999),
+            ),
+            # After ``now`` in local time, before it in UTC.
+            ("2026-11-17T13:00:00+16:00", _utc(2026, 11, 16, 21, 0, 0)),
+            ("0001-01-01T00:00:00+00:00", _utc(1, 1, 1, 0, 0, 0)),
+        ],
+    )
+    def test_date_kept(self, sent_at, expected, is_import):
+        """``now`` itself and anything before it are kept, even with a
+        ``Received:`` that says otherwise."""
+        parsed = _email(sent_at, "Mon, 09 Nov 2026 18:30:11 +0000")
+        assert _message_date(parsed, _NOW, is_import=is_import) == expected
+
+    @pytest.mark.parametrize(
+        "sent_at",
+        [
+            "2026-11-17T12:00:00.000001+00:00",
+            "2026-11-18T12:00:00+00:00",
+            "2099-01-01T00:00:00+00:00",
+            "9999-12-31T23:59:59.999999+00:00",
+            # Before ``now`` in local time, after it in UTC.
+            "2026-11-17T11:00:00-16:00",
+            # Unusable.
+            "9999-12-31T23:59:59-05:00",
+            "not a date",
+            None,
+        ],
+    )
+    def test_delivery_uses_now(self, sent_at):
+        """A delivery with a future or unusable date is dated now, whatever
+        its ``Received:`` (which a sender could write too)."""
+        parsed = _email(sent_at, "Mon, 09 Nov 2026 18:30:11 +0000")
+        result = _message_date(parsed, _NOW, is_import=False)
+        assert result == _NOW
+        assert result.utcoffset() == timedelta(0)
+
+    @pytest.mark.parametrize(
+        "sent_at",
+        ["2099-01-01T00:00:00+00:00", "9999-12-31T23:59:59-05:00", "garbage", None],
+    )
+    def test_import_uses_topmost_received(self, sent_at):
+        """An import with a future or unusable date is dated by the topmost
+        ``Received:``, the hop that reached the recipient's own server."""
+        parsed = _email(
+            sent_at,
+            "Mon, 09 Nov 2026 18:30:11 +0100 (CET)",
+            "Mon, 09 Nov 2026 17:00:00 +0000",
+        )
+        assert _message_date(parsed, _NOW, is_import=True) == _utc(
+            2026, 11, 9, 17, 30, 11
+        )
+
+    @pytest.mark.parametrize(
+        "received",
+        [
+            # In the future, out of range, unparseable, without a date.
+            ["Fri, 01 Jan 2099 00:00:00 +0000"],
+            ["Fri, 31 Dec 9999 23:59:59 -0500"],
+            ["not a date"],
+            [],
+        ],
+    )
+    def test_import_without_usable_received_uses_now(self, received):
+        """No usable ``Received:`` either: the import time."""
+        parsed = _email("2099-01-01T00:00:00+00:00", *received)
+        assert _message_date(parsed, _NOW, is_import=True) == _NOW
+
+    def test_received_without_date(self):
+        """A ``Received:`` with no ``;`` part has no date."""
+        parsed = {
+            "sentAt": None,
+            "headers": [{"name": "Received", "value": "from somewhere"}],
+        }
+        assert _message_date(parsed, _NOW, is_import=True) == _NOW
+
+
+@pytest.mark.django_db
+class TestDeliverExtremeSentAt:
+    """End to end: a message whose ``Date:`` or ``sentAt`` is at the edge of
+    what Python or PostgreSQL accept is delivered, not left in the queue, and
+    can be read back from the database."""
+
+    @pytest.fixture
+    def recipient_addr(self):
+        """Address of a freshly created mailbox."""
+        domain = factories.MailDomainFactory(name="deliver.test")
+        mailbox = factories.MailboxFactory(local_part="recipient", domain=domain)
+        return f"{mailbox.local_part}@{domain.name}"
+
+    @staticmethod
+    def _raw(recipient_addr, date_header):
+        return (
+            b"From: sender@test.com\r\n"
+            b"To: " + recipient_addr.encode() + b"\r\n"
+            b"Date: " + date_header.encode() + b"\r\n"
+            b"Subject: Extreme date\r\n"
+            b"Message-ID: <extreme.date@example.com>\r\n\r\nbody"
+        )
+
+    @staticmethod
+    def _reload():
+        # A fresh query: values Python cannot represent fail here, not on save.
+        return models.Message.objects.get(mime_id="extreme.date@example.com")
+
+    @pytest.mark.parametrize(
+        ("date_header", "expected"),
+        [
+            ("Mon, 09 Nov 2026 18:30:11 +1600", _utc(2026, 11, 9, 2, 30, 11)),
+            ("Mon, 09 Nov 2026 18:30:11 -1600", _utc(2026, 11, 10, 10, 30, 11)),
+            ("Mon, 09 Nov 2026 18:30:11 +2359", _utc(2026, 11, 8, 18, 31, 11)),
+            ("Mon, 09 Nov 2026 18:30:11 -2359", _utc(2026, 11, 10, 18, 29, 11)),
+        ],
+    )
+    def test_date_header_extreme_offset(self, recipient_addr, date_header, expected):
+        """An offset PostgreSQL rejects is stored as the same instant in UTC."""
+        raw = self._raw(recipient_addr, date_header)
+        assert deliver_inbound_message(recipient_addr, parse_email(raw), raw) is True
+        assert self._reload().sent_at == expected
+
+    @pytest.mark.parametrize(
+        "date_header",
+        [
+            # Overflows datetime once in UTC. With -0500 PostgreSQL would
+            # store year 10000, which Python cannot read back.
+            "Fri, 31 Dec 9999 23:59:59 -1600",
+            "Fri, 31 Dec 9999 23:59:59 -0500",
+            # Rejected by the parser.
+            "Mon, 09 Nov 2026 18:30:11 +9999",
+        ],
+    )
+    def test_date_header_unusable_falls_back_to_now(self, recipient_addr, date_header):
+        """Like a missing ``Date:``, the delivery time is used."""
+        raw = self._raw(recipient_addr, date_header)
+        before = timezone.now()
+        assert deliver_inbound_message(recipient_addr, parse_email(raw), raw) is True
+        message = self._reload()
+        assert before <= message.sent_at <= timezone.now()
+        assert message.sent_at <= message.created_at
+
+    @pytest.mark.parametrize(
+        "ahead",
+        [timedelta(minutes=5), timedelta(days=20), timedelta(days=365 * 50)],
+    )
+    def test_date_header_in_future_clamped(self, recipient_addr, ahead):
+        """A future ``Date:`` is stored as the delivery time."""
+        date_header = format_datetime(timezone.now() + ahead)
+        raw = self._raw(recipient_addr, date_header)
+        before = timezone.now()
+        assert deliver_inbound_message(recipient_addr, parse_email(raw), raw) is True
+        message = self._reload()
+        assert before <= message.sent_at <= timezone.now()
+        assert message.sent_at <= message.created_at
+        # The claimed date is still in the stored message.
+        assert date_header.encode() in message.blob.get_content()
+
+    def test_date_header_in_past_kept(self, recipient_addr):
+        """A past ``Date:`` is stored as is (to the second, as sent)."""
+        sent = (timezone.now() - timedelta(days=3)).replace(microsecond=0)
+        raw = self._raw(recipient_addr, format_datetime(sent))
+        assert deliver_inbound_message(recipient_addr, parse_email(raw), raw) is True
+        assert self._reload().sent_at == sent
+
+    @pytest.mark.parametrize(
+        ("sent_at", "expected"),
+        [
+            ("2026-11-09T18:30:11+16:00", _utc(2026, 11, 9, 2, 30, 11)),
+            ("0001-01-01T00:00:00-05:00", _utc(1, 1, 1, 5, 0, 0)),
+            # In the future: clamped.
+            ("9999-12-31T23:59:59+05:00", None),
+            ("2099-01-01T00:00:00+00:00", None),
+            # Year 0 in UTC: PostgreSQL would store it, Python could not
+            # read it back.
+            ("0001-01-01T00:00:00+05:00", None),
+            # Year 10000 in UTC.
+            ("9999-12-31T23:59:59-05:00", None),
+        ],
+    )
+    def test_import_sent_at(self, recipient_addr, sent_at, expected):
+        """Imports pass ``sentAt`` as is and also set ``created_at`` from it.
+        None means the import time."""
+        raw = self._raw(recipient_addr, "Mon, 09 Nov 2026 18:30:11 +0000")
+        parsed = parse_email(raw)
+        parsed["sentAt"] = sent_at
+        before = timezone.now()
+        assert (
+            deliver_inbound_message(recipient_addr, parsed, raw, is_import=True) is True
+        )
+        message = self._reload()
+        if expected is None:
+            assert before <= message.sent_at <= timezone.now()
+        else:
+            assert message.sent_at == expected
+        assert message.created_at == message.sent_at
+
+    @pytest.mark.parametrize(
+        "date_header",
+        ["Fri, 01 Jan 2099 00:00:00 +0000", "Fri, 31 Dec 9999 23:59:59 -0500"],
+    )
+    def test_import_with_bad_date_uses_received(self, recipient_addr, date_header):
+        """An archived message with a forged or broken ``Date:`` is dated by
+        its server's reception, not the import time that would make it the
+        newest of the mailbox."""
+        raw = (
+            b"Received: from mx.example.com (mx.example.com [192.0.2.1])\r\n"
+            b"\tby mail.example.org with ESMTPS id abc\r\n"
+            b"\tfor <" + recipient_addr.encode() + b">;"
+            b" Mon, 09 Nov 2026 18:30:11 +0100 (CET)\r\n"
+            b"Received: from sender.example.com by mx.example.com;"
+            b" Fri, 01 Jan 2099 00:00:00 +0000\r\n"
+        ) + self._raw(recipient_addr, date_header)
+        assert deliver_inbound_message(
+            recipient_addr, parse_email(raw), raw, is_import=True
+        )
+        message = self._reload()
+        assert message.sent_at == _utc(2026, 11, 9, 17, 30, 11)
+        assert message.created_at == message.sent_at
+        assert message.thread.messaged_at == message.sent_at
+
+    def test_import_starred_at_is_the_latest_starred_message(self, recipient_addr):
+        """Like a re-import, two starred messages of a thread leave
+        ``starred_at`` at the later one, whatever their import order."""
+        later = (
+            b"From: sender@test.com\r\n"
+            b"To: " + recipient_addr.encode() + b"\r\n"
+            b"Date: Tue, 10 Nov 2026 10:00:00 +0000\r\n"
+            b"Subject: Re: Extreme date\r\n"
+            b"Message-ID: <extreme.date.later@example.com>\r\n"
+            b"In-Reply-To: <extreme.date@example.com>\r\n\r\nlater"
+        )
+        earlier = self._raw(recipient_addr, "Mon, 09 Nov 2026 18:30:11 +0000")
+        for raw in (earlier, later):
+            assert deliver_inbound_message(
+                recipient_addr,
+                parse_email(raw),
+                raw,
+                is_import=True,
+                imap_labels=["Starred"],
+            )
+        access = self._reload().thread.accesses.get()
+        assert access.starred_at == _utc(2026, 11, 10, 10, 0, 0)
+
+    def test_import_in_future_does_not_hide_new_mail(self, recipient_addr):
+        """A read message imported with a future date must not set ``read_at``
+        or the thread dates in the future, which would show later mail in
+        the thread as read and pin the thread at the top."""
+        raw = self._raw(recipient_addr, "Fri, 01 Jan 2099 00:00:00 +0000")
+        assert deliver_inbound_message(
+            recipient_addr,
+            parse_email(raw),
+            raw,
+            is_import=True,
+            imap_flags=["\\Seen"],
+        )
+        message = self._reload()
+        thread = message.thread
+        access = thread.accesses.get()
+        now = timezone.now()
+        assert access.read_at is not None
+        assert access.read_at <= now
+        assert thread.messaged_at <= now
+
+        reply = (
+            b"From: sender@test.com\r\n"
+            b"To: " + recipient_addr.encode() + b"\r\n"
+            b"Subject: Re: Extreme date\r\n"
+            b"Message-ID: <extreme.date.reply@example.com>\r\n"
+            b"In-Reply-To: <extreme.date@example.com>\r\n\r\nreply"
+        )
+        assert deliver_inbound_message(recipient_addr, parse_email(reply), reply)
+        reply_message = models.Message.objects.get(
+            mime_id="extreme.date.reply@example.com"
+        )
+        assert reply_message.thread_id == thread.id
+        access.refresh_from_db()
+        assert reply_message.created_at > access.read_at
 
 
 @pytest.mark.django_db

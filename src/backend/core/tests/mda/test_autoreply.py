@@ -10,6 +10,7 @@ from django.test import override_settings
 from django.utils import timezone
 
 import pytest
+from jmap_email import parse_email
 from rest_framework.exceptions import ValidationError
 
 from core import factories, models
@@ -338,6 +339,64 @@ class TestIsActiveAutoreply:
         autoreply_template.save()
         assert autoreply_template.is_active_autoreply() is True
 
+    @pytest.mark.parametrize("tz", ["localtime", "Factory"])
+    def test_stored_zone_unknown_to_browsers_is_utc(self, tz):
+        """As the frontend reads it: "localtime" would depend on the server."""
+        assert models._autoreply_tz({"timezone": tz}).key == "UTC"  # pylint: disable=protected-access
+
+    @pytest.mark.parametrize("tz", [None, 123, "", ["UTC"], "Invalid/Zone", "a" * 300])
+    def test_date_range_stored_invalid_timezone(self, autoreply_template, tz):
+        """A timezone that slipped past validation (older rows, direct writes)
+        falls back to UTC instead of raising on every inbound message."""
+        now = timezone.now()
+        # update() skips the validation save() runs.
+        models.MessageTemplate.objects.filter(pk=autoreply_template.pk).update(
+            metadata={
+                "schedule_type": "date_range",
+                "start_at": (now - timedelta(days=1)).replace(tzinfo=None).isoformat(),
+                "end_at": (now + timedelta(days=1)).isoformat(),
+                "timezone": tz,
+            }
+        )
+        autoreply_template.refresh_from_db()
+        assert autoreply_template.is_active_autoreply() is True
+
+    @pytest.mark.parametrize(
+        ("now", "expected"),
+        [
+            # 02:15 the second time (CET): after the first 02:30 (CEST).
+            (datetime(2026, 10, 25, 1, 15, tzinfo=ZoneInfo("UTC")), True),
+            (datetime(2026, 10, 25, 9, 0, tzinfo=ZoneInfo("UTC")), True),
+            # 02:15 the first time (CEST): before the start.
+            (datetime(2026, 10, 25, 0, 15, tzinfo=ZoneInfo("UTC")), False),
+            (datetime(2026, 10, 25, 11, 1, tzinfo=ZoneInfo("UTC")), False),
+        ],
+    )
+    def test_date_range_repeated_hour(self, autoreply_template, now, expected):
+        """Naive bounds in the hour repeated when DST ends (Europe/Paris,
+        2026-10-25 02:00-03:00) are compared as instants, not wall clocks."""
+        autoreply_template.metadata = {
+            "schedule_type": "date_range",
+            "start_at": "2026-10-25T02:30:00",
+            "end_at": "2026-10-25T12:00:00",
+            "timezone": "Europe/Paris",
+        }
+        autoreply_template.save()
+        assert autoreply_template.is_active_autoreply(now=now) is expected
+
+    def test_date_range_overflowing_bound_inactive(self, autoreply_template):
+        """A bound past datetime's range in UTC makes the range inactive
+        instead of raising on every inbound message."""
+        models.MessageTemplate.objects.filter(pk=autoreply_template.pk).update(
+            metadata={
+                "schedule_type": "date_range",
+                "start_at": "2026-01-01T00:00:00Z",
+                "end_at": "9999-12-31T23:59:59-05:00",
+            }
+        )
+        autoreply_template.refresh_from_db()
+        assert autoreply_template.is_active_autoreply() is False
+
     def test_date_range_out_of_range(self, autoreply_template):
         """Date range in the future is not active."""
         now = timezone.now()
@@ -402,24 +461,107 @@ class TestIsActiveAutoreply:
 
     def test_recurring_weekly_with_time_window(self, autoreply_template):
         """Test same-day interval with time window covering now."""
-        tz = ZoneInfo("UTC")
-        now = timezone.now().astimezone(tz)
-        start_time = (now - timedelta(hours=1)).strftime("%H:%M")
-        end_time = (now + timedelta(hours=1)).strftime("%H:%M")
+        # A fixed time: an hour either side of the real one crosses midnight
+        # between 23:00 and 01:00.
+        now = datetime(2026, 3, 4, 15, 0, tzinfo=ZoneInfo("UTC"))  # Wednesday
         autoreply_template.metadata = {
             "schedule_type": "recurring_weekly",
             "intervals": [
                 {
-                    "start_day": now.isoweekday(),
-                    "start_time": start_time,
-                    "end_day": now.isoweekday(),
-                    "end_time": end_time,
+                    "start_day": 3,
+                    "start_time": "14:00",
+                    "end_day": 3,
+                    "end_time": "16:00",
                 }
             ],
             "timezone": "UTC",
         }
         autoreply_template.save()
-        assert autoreply_template.is_active_autoreply() is True
+        assert autoreply_template.is_active_autoreply(now=now) is True
+
+    @pytest.mark.parametrize(
+        ("now", "expected"),
+        [
+            (datetime(2026, 3, 2, 23, 30, tzinfo=ZoneInfo("UTC")), True),  # Mon
+            (datetime(2026, 3, 4, 15, 0, tzinfo=ZoneInfo("UTC")), False),  # Wed
+        ],
+    )
+    def test_recurring_weekly_stored_end_at_24(self, autoreply_template, now, expected):
+        """An interval stored with "24:00" (refused now) ends with the day,
+        instead of wrapping into a span across the whole week."""
+        models.MessageTemplate.objects.filter(pk=autoreply_template.pk).update(
+            metadata={
+                "schedule_type": "recurring_weekly",
+                "intervals": [
+                    {
+                        "start_day": 1,
+                        "start_time": "09:00",
+                        "end_day": 1,
+                        "end_time": "24:00",
+                    }
+                ],
+                "timezone": "UTC",
+            }
+        )
+        autoreply_template.refresh_from_db()
+        assert autoreply_template.is_active_autoreply(now=now) is expected
+
+    @pytest.mark.parametrize(
+        ("start_day", "end_day", "now", "expected"),
+        [
+            # Mon 24:00 → Tue 08:00 is Tue 00:00 → Tue 08:00.
+            (1, 2, datetime(2026, 3, 2, 12, 0, tzinfo=ZoneInfo("UTC")), False),  # Mon
+            (1, 2, datetime(2026, 3, 3, 7, 0, tzinfo=ZoneInfo("UTC")), True),  # Tue
+            # Sun 24:00 → Mon 08:00 is Mon 00:00 → Mon 08:00 (day 7 wraps).
+            (7, 1, datetime(2026, 3, 8, 12, 0, tzinfo=ZoneInfo("UTC")), False),  # Sun
+            (7, 1, datetime(2026, 3, 2, 7, 0, tzinfo=ZoneInfo("UTC")), True),  # Mon
+        ],
+    )
+    def test_recurring_weekly_stored_start_at_24(
+        self, autoreply_template, start_day, end_day, now, expected
+    ):
+        """An interval stored starting at "24:00" (refused now) starts with
+        the next day, not with the 00:00 of its own."""
+        models.MessageTemplate.objects.filter(pk=autoreply_template.pk).update(
+            metadata={
+                "schedule_type": "recurring_weekly",
+                "intervals": [
+                    {
+                        "start_day": start_day,
+                        "start_time": "24:00",
+                        "end_day": end_day,
+                        "end_time": "08:00",
+                    }
+                ],
+                "timezone": "UTC",
+            }
+        )
+        autoreply_template.refresh_from_db()
+        assert autoreply_template.is_active_autoreply(now=now) is expected
+
+    @pytest.mark.parametrize("day", range(2, 9))
+    def test_recurring_weekly_stored_empty_interval_at_24(
+        self, autoreply_template, day
+    ):
+        """A stored interval from "24:00" to "24:00" of one day is empty, not
+        the whole week."""
+        models.MessageTemplate.objects.filter(pk=autoreply_template.pk).update(
+            metadata={
+                "schedule_type": "recurring_weekly",
+                "intervals": [
+                    {
+                        "start_day": 1,
+                        "start_time": "24:00",
+                        "end_day": 1,
+                        "end_time": "24:00",
+                    }
+                ],
+                "timezone": "UTC",
+            }
+        )
+        autoreply_template.refresh_from_db()
+        now = datetime(2026, 3, day, 12, 0, tzinfo=ZoneInfo("UTC"))
+        assert autoreply_template.is_active_autoreply(now=now) is False
 
     def test_recurring_weekly_overnight_range(self, autoreply_template):
         """Test cross-week interval (Fri 18:00 → Mon 08:00)."""
@@ -460,7 +602,6 @@ class TestShouldSendAutoreply:
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": str(mailbox)}],
             "subject": "Hello",
-            "headers": [],
         }
         result = should_send_autoreply(mailbox, parsed)
         assert result is not None
@@ -470,7 +611,6 @@ class TestShouldSendAutoreply:
         """Spam messages do not trigger autoreply."""
         parsed = {
             "from": [{"email": "sender@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed, is_spam=True) is None
 
@@ -486,7 +626,6 @@ class TestShouldSendAutoreply:
         """Messages from the mailbox itself do not trigger autoreply."""
         parsed = {
             "from": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -495,7 +634,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -511,7 +649,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -522,7 +659,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is not None
         # Second call is throttled
@@ -532,7 +668,6 @@ class TestShouldSendAutoreply:
         """noreply@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "noreply@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -540,7 +675,6 @@ class TestShouldSendAutoreply:
         """mailer-daemon@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "mailer-daemon@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -548,7 +682,6 @@ class TestShouldSendAutoreply:
         """postmaster@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "postmaster@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -556,7 +689,6 @@ class TestShouldSendAutoreply:
         """bounces-123@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "bounces-123@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -566,7 +698,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "real-looking@example.com"}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         assert (
             should_send_autoreply(mailbox, parsed, envelope={"mail_from": "<>"}) is None
@@ -576,22 +707,36 @@ class TestShouldSendAutoreply:
         """owner-list@ sender does not trigger autoreply."""
         parsed = {
             "from": [{"email": "owner-list@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
     def test_skip_missing_from(self, mailbox, autoreply_template):
         """Missing 'from' key in parsed headers returns None."""
-        parsed = {
-            "headers": [],
-        }
+        parsed = {"to": [{"email": str(mailbox)}], "headers": []}
         assert should_send_autoreply(mailbox, parsed) is None
+
+    @pytest.mark.parametrize(
+        "from_header",
+        [
+            b"From: sender@example.com, other@example.com\r\n",
+            b"From: sender@example.com; other@example.com\r\n",
+            b"From: sender@example.com\r\nFrom: other@example.com\r\n",
+            b"From: Sender <sender@example.com\r\n",
+        ],
+    )
+    def test_skip_without_a_single_from(self, mailbox, autoreply_template, from_header):
+        """Whom to answer is ambiguous: nobody is answered."""
+        raw = from_header + f"To: {mailbox}\r\nSubject: Hello\r\n\r\nx\r\n".encode()
+        assert should_send_autoreply(mailbox, parse_email(raw)) is None
+
+    def test_parsed_message_with_one_from_triggers(self, mailbox, autoreply_template):
+        raw = f"From: sender@example.com\r\nTo: {mailbox}\r\n\r\nx\r\n".encode()
+        assert should_send_autoreply(mailbox, parse_email(raw)) is not None
 
     def test_skip_empty_sender_email(self, mailbox, autoreply_template):
         """Empty sender email returns None."""
         parsed = {
             "from": [{"email": ""}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -599,7 +744,6 @@ class TestShouldSendAutoreply:
         """Case-insensitive self-reply detection."""
         parsed = {
             "from": [{"email": str(mailbox).upper()}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -608,7 +752,6 @@ class TestShouldSendAutoreply:
         parsed = {
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": "someone-else@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -618,7 +761,6 @@ class TestShouldSendAutoreply:
             "from": [{"email": "sender@example.com"}],
             "to": [{"email": "someone-else@example.com"}],
             "cc": [{"email": str(mailbox)}],
-            "headers": [],
         }
         result = should_send_autoreply(mailbox, parsed)
         assert result is not None
@@ -627,7 +769,6 @@ class TestShouldSendAutoreply:
         """No To/Cc/Bcc fields suppresses autoreply."""
         parsed = {
             "from": [{"email": "sender@example.com"}],
-            "headers": [],
         }
         assert should_send_autoreply(mailbox, parsed) is None
 
@@ -704,6 +845,19 @@ class TestSendAutoreplyForMessage:
 
     @patch("core.mda.outbound_tasks.send_message_task", new_callable=MagicMock)
     @patch("core.mda.outbound.sign_message_dkim", return_value=None)
+    def test_flags_message_as_auto_reply(
+        self, mock_dkim, mock_send_task, mailbox, autoreply_template, inbound_message
+    ):
+        """Sender trust must tell the auto-reply from a message a person wrote."""
+        send_autoreply_for_message(autoreply_template, mailbox, inbound_message)
+
+        autoreply_msg = models.Message.objects.get(
+            parent=inbound_message, is_sender=True
+        )
+        assert autoreply_msg.is_auto_reply is True
+
+    @patch("core.mda.outbound_tasks.send_message_task", new_callable=MagicMock)
+    @patch("core.mda.outbound.sign_message_dkim", return_value=None)
     def test_sets_correct_sender(
         self, mock_dkim, mock_send_task, mailbox, autoreply_template, inbound_message
     ):
@@ -753,7 +907,6 @@ class TestSendAutoreplyForMessage:
         parsed = {
             "from": [{"email": inbound_message.sender.email}],
             "to": [{"email": str(mailbox)}],
-            "headers": [],
         }
         # First call succeeds and increments the throttle
         assert should_send_autoreply(mailbox, parsed) is not None

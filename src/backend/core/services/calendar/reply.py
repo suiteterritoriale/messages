@@ -5,10 +5,10 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
 
-from icalendar.error import BrokenCalendarProperty
-
+from core.services.calendar.answer import follows_series
 from core.services.calendar.attendees import attendee_key, attendees_of, partstat_of
 from core.services.calendar.recurrence import (
+    date_value,
     has_rdate_period,
     occurrence_override,
     recurrence_key,
@@ -72,18 +72,6 @@ class Reply:
     answers: tuple[Answer, ...]
     received_at: float | None = None
     organizer: str = ""
-
-
-def _date_value(prop):
-    """Return the date or date-time of a property, or None when it has none.
-
-    A value that does not parse gives None too.
-    """
-    try:
-        value = getattr(prop, "dt", None)
-    except BrokenCalendarProperty:
-        return None
-    return value if isinstance(value, date) else None
 
 
 def _has_lost_timezone(prop):
@@ -155,14 +143,14 @@ def parse_reply(ics_data, attendee_email):
             continue
         recurrence_id = comp.get("RECURRENCE-ID")
         if recurrence_id is not None:
-            if _date_value(recurrence_id) is None or _has_lost_timezone(recurrence_id):
+            if date_value(recurrence_id) is None or _has_lost_timezone(recurrence_id):
                 return None, ReplyOutcome.UNPARSEABLE_REPLY
             if recurrence_id.params.get("RANGE"):
                 return None, ReplyOutcome.RECURRENCE_NOT_SUPPORTED
         reply_uid = str(uid)
         if len(answers) == MAX_REPLY_ANSWERS:
             break
-        answers.append(Answer(_date_value(recurrence_id), partstat))
+        answers.append(Answer(date_value(recurrence_id), partstat))
     if answers:
         return Reply(uid=reply_uid, attendee=target, answers=tuple(answers)), None
     if saw_uid:
@@ -240,17 +228,14 @@ def _add_exception(stored, events, attendee_email, answer):
 
 
 def _apply_series_answer(events, skipped, attendee_email, answer):
-    """Set the answer of the attendee on the series, in-place.
+    """Apply the series answer to the master and the applicable dates.
 
-    The answer also goes to each exception that is not in ``skipped``, the
-    occurrences that the reply names. Some clients, such as Outlook, send
-    only the series VEVENT to answer for all the occurrences. An exception
-    takes the answer when the attendee has no answer there, or has the
-    answer that the series had. A different answer for one occurrence
-    stays.
+    Some clients send only the master. Include active dates with no
+    answer or with the previous series answer. Keep different answers.
+    Skip dates that have their own answer in this reply.
 
-    Returns ``applied`` when a VEVENT changes, else the reason why the
-    series does not change.
+    Return ReplyOutcome.APPLIED if any entry changes. Otherwise, return
+    the outcome for the master.
     """
     series = events[None]
     before = partstat_of(series, attendee_email)
@@ -260,8 +245,7 @@ def _apply_series_answer(events, skipped, attendee_email, answer):
     for key, exception in events.items():
         if key in skipped:
             continue
-        current = partstat_of(exception, attendee_email)
-        if current not in ("NEEDS-ACTION", before):
+        if not follows_series(exception, attendee_email, before):
             continue
         changed = set_partstat(exception, attendee_email, answer.partstat)
         if changed == ReplyOutcome.APPLIED:
@@ -288,13 +272,18 @@ def set_partstat(event, attendee_email, partstat):
 
 
 def reply_events(stored, reply):
-    """Yield ``(key, VEVENT)`` for each VEVENT of the event of the reply."""
+    """Yield ``(key, VEVENT)`` for each VEVENT of the event of the reply.
+
+    An exception whose RECURRENCE-ID cannot be read is left out, so that it
+    does not stop the answers for the series and the other occurrences.
+    """
     for comp in stored.walk("VEVENT"):
         if str(comp.get("UID") or "") != reply.uid:
             continue
-        recurrence_id = comp.get("RECURRENCE-ID")
-        key = None if recurrence_id is None else recurrence_key(recurrence_id.dt)
-        yield key, comp
+        original_start = date_value(comp.get("RECURRENCE-ID"))
+        if original_start is None and "RECURRENCE-ID" in comp:
+            continue
+        yield _occurrence_key(original_start), comp
 
 
 def answers_by_key(stored, reply):

@@ -19,7 +19,7 @@ from django.utils import timezone
 
 from celery.exceptions import SoftTimeLimitExceeded
 from celery.utils.log import get_task_logger
-from jmap_email import first_address_email, parse_email
+from jmap_email import parse_email, single_from_address
 from jmap_email.types import JmapEmail
 
 from core import models
@@ -30,6 +30,7 @@ from core.mda.dispatch_webhooks import (
     load_cached_webhook_results,
     persist_cached_webhook_results,
 )
+from core.mda.inbound_auth import VERDICT_UNVERIFIED, get_inbound_auth_mode
 from core.mda.inbound_create import (
     _create_message_from_inbound,
     _record_divergent_rcpt,
@@ -105,9 +106,10 @@ def _due_for_retry_q(now) -> Q:
     are disjoint and a row matches exactly one. A band is satisfied when the
     row's last attempt (``updated_at``) is at least that band's interval old.
 
-    A freshly-queued row has ``updated_at == created_at``, so the first band
-    also supplies the "don't touch it for 5 minutes" grace the immediate
-    ``.delay()`` dispatch needs to do its work unraced.
+    A freshly-queued row has ``updated_at`` within microseconds of
+    ``created_at``, so the first band also supplies the "don't touch it for 5
+    minutes" grace the immediate ``.delay()`` dispatch needs to do its work
+    unraced.
     """
     due = Q()
     for index, (min_age, interval) in enumerate(_RETRY_BACKOFF):
@@ -135,8 +137,8 @@ def _is_selfcheck(parsed_email: JmapEmail, recipient_email: str) -> bool:
     if not selfcheck_from or not selfcheck_to:
         return False
 
-    from_email = normalize_address(first_address_email(parsed_email.get("from")))
-    if from_email != selfcheck_from:
+    sender = single_from_address(parsed_email)
+    if sender is None or normalize_address(sender["email"]) != selfcheck_from:
         return False
     return normalize_address(recipient_email or "") == selfcheck_to
 
@@ -554,6 +556,14 @@ def process_inbound_message_task(self, inbound_message_id: str):
                 age,
             )
             _stamp_processing_failed(ctx)
+            if (
+                get_inbound_auth_mode(ctx.spam_config)
+                and not ctx.auth_checked
+                and not inbound_message.is_internal
+            ):
+                # The failed step came before the auth check. No verdict would
+                # read as verified, for threading among others.
+                ctx.postmark["auth"] = VERDICT_UNVERIFIED
             deferral_expired = True
             # The message is being forced to the inbox, so it is no longer
             # treated as spam. Normalize ctx.is_spam so downstream consumers
@@ -586,6 +596,10 @@ def process_inbound_message_task(self, inbound_message_id: str):
         )
         # Same reasoning for how the message arrived: only the envelope knows.
         _record_transport_security(ctx.postmark, inbound_message.envelope or {})
+        # And for the page a widget form was sent from.
+        referer = (inbound_message.envelope or {}).get("widget_referer")
+        if referer:
+            ctx.postmark["widget-referer"] = referer
 
         itip_reply_ics, itip_reply_attendee = _itip_reply_to_apply(
             ctx, inbound_message, mailbox, deferral_expired
@@ -917,7 +931,7 @@ def process_inbound_messages_queue_task(
 # the purge sweep reclaims it: long enough for an operator to act on the
 # Sentry alert (inspect / replay from the admin), short enough that a stream
 # of poison mail can't grow the transient queue table without bound.
-_ABANDONED_RETENTION = timezone.timedelta(days=7)
+_ABANDONED_RETENTION = timedelta(days=7)
 
 
 @celery_app.task(bind=True)

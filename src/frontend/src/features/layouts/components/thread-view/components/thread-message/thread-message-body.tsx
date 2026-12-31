@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { getRequestUrl, getApiOrigin } from "@/features/api/utils";
 import { getBlobDownloadRetrieveUrl } from "@/features/api/gen/blob/blob";
 import { UnquoteMessage } from '@/features/utils/unquote-message';
@@ -14,9 +13,12 @@ import { getMailboxesImageProxyListUrl } from "@/features/api/gen/mailboxes/mail
 import { getNativeServerUrl, toNativeMediaUrl } from "@/features/native/media-url";
 import { EXTERNAL_IMAGES_CONSENT_KEY } from "@/features/config/constants";
 import { handle } from "@/features/utils/errors";
-import { renderBodyParts } from "./renderers";
-import { linkifyHtml } from "./renderers/linkify";
+import MailHelper from "@/features/utils/mail-helper";
+import { isWithheld, renderBodyPartsDocument } from "./renderers";
+import { htmlSource, linkifyNode } from "./renderers/linkify";
+import { breakLongRuns } from "./renderers/text_plain";
 import {
+    copyMessageInto,
     findAnchorTarget,
     findFollowedLink,
     mayHaveViewportHeightLengths,
@@ -26,12 +28,14 @@ import { isHostTrusted } from "./is-host-trusted";
 import { useLinkConfirmation } from "./use-link-confirmation";
 import { ThreadMessageBodyProps } from "./types";
 
+// Allow images from our domain, data URIs, and API endpoints. Inside the
+// native shell, blob and proxied images go through the bridge's HTTP
+// interceptor on the shell origin — which is only 'self' when the page is
+// served from the embedded bundle, not from the Vite dev server.
+export const MESSAGE_IMG_SRC = `img-src 'self' data: ${getApiOrigin()} ${getNativeServerUrl()}`.trimEnd();
+
 const CSP = [
-    // Allow images from our domain, data URIs, and API endpoints. Inside the
-    // native shell, blob and proxied images go through the bridge's HTTP
-    // interceptor on the shell origin — which is only 'self' when the page is
-    // served from the embedded bundle, not from the Vite dev server.
-    `img-src 'self' data: ${getApiOrigin()} ${getNativeServerUrl()}`.trimEnd(),
+    MESSAGE_IMG_SRC,
     // Disable everything else by default
     "default-src 'none'",
     // No scripts at all
@@ -102,7 +106,11 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
     // in sync without having to re-attach listeners when the flag changes.
     const areLinksDisabledRef = useRef(areLinksDisabled);
     areLinksDisabledRef.current = areLinksDisabled;
-    const { IMAGE_PROXY_ENABLED: isImageProxyEnabled, MESSAGE_TRUSTED_LINK_DOMAINS: trustedLinkDomains } = useConfig();
+    const {
+        IMAGE_PROXY_ENABLED: isImageProxyEnabled,
+        MESSAGE_TRUSTED_LINK_DOMAINS: trustedLinkDomains,
+        DRIVE: { file_url: driveUrl },
+    } = useConfig();
     // The image proxy is scoped to a mailbox, without one external images cannot be displayed.
     const canDisplayExternalImages = isImageProxyEnabled && Boolean(selectedMailbox);
     const [displayExternalImages, setDisplayExternalImages] = useState(() => {
@@ -144,27 +152,36 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
             : null,
     }), [canDisplayExternalImages, displayExternalImages, selectedMailbox]);
 
-    const sanitizedHtmlBody = useMemo(() => {
-        const renderedContent = renderBodyParts(bodyParts, cidToBlobUrlMap, externalImageOptions);
+    // The message, in the body of an inert document. Its nodes are copied into
+    // the iframe, never serialized and parsed again: the iframe shows the tree
+    // DOMPurify checked.
+    const messageDocument = useMemo(() => {
+        const doc = renderBodyPartsDocument(
+            bodyParts,
+            cidToBlobUrlMap,
+            externalImageOptions,
+            t("This part of the message is not displayed: it could not be read safely."),
+        );
 
-        if (!renderedContent) {
-            return "";
+        if (!doc.body.hasChildNodes()) {
+            return null;
         }
 
-        // Check content types to determine processing mode
+        // Check content types to determine processing mode. The plain text
+        // path renders from the raw contents, which would drop the notice of
+        // a withheld part.
         const hasHtmlPart = bodyParts.some(part => part.type === "text/html");
-        const hasOnlyPlainText = bodyParts.every(part => part.type === "text/plain");
-
-        let htmlContent = renderedContent;
+        const hasOnlyPlainText = bodyParts.every(part => part.type === "text/plain" && !isWithheld(part));
 
         if (hasHtmlPart) {
+            // Shown as attachments instead.
+            MailHelper.removeDriveAttachmentList(doc.body, driveUrl);
             // Process HTML content with UnquoteMessage for quote detection
-            const unquoteMessage = new UnquoteMessage(renderedContent, '', {
+            new UnquoteMessage('', '', {
                 mode: 'wrap',
                 ignoreFirstForward: true,
                 depth: 0,
-            });
-            htmlContent = unquoteMessage.getHtml().content;
+            }).unquoteDocument(doc);
         } else if (hasOnlyPlainText) {
             // Pure plain text - process original content through UnquoteMessage for quote detection
             const rawTextContent = bodyParts.map(part => part.content).join("\n");
@@ -173,15 +190,27 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
                 ignoreFirstForward: true,
                 depth: 0,
             });
-            const unquotedText = unquoteMessage.getText().content;
-
-            htmlContent = renderToStaticMarkup(<p className="text-plain-content">{unquotedText}</p>);
+            const paragraph = doc.createElement("p");
+            paragraph.className = "text-plain-content";
+            paragraph.textContent = unquoteMessage.getText().content;
+            doc.body.replaceChildren(paragraph);
         }
         // Otherwise, mixed content (plain text + images, etc.) - use rendered content directly
 
-        // Turn bare URLs (text not already wrapped in a link) into anchors
-        return linkifyHtml(htmlContent);
-    }, [bodyParts, cidToBlobUrlMap, externalImageOptions]);
+        // Turn bare URLs (text not already wrapped in a link) into anchors,
+        // only those the sources show whole: not across a tag the browser
+        // dropped.
+        const sources = hasHtmlPart
+            ? bodyParts
+                .filter(part => part.type === "text/html" || part.type === "text/plain")
+                .map(part => part.type === "text/html"
+                    ? htmlSource(part.content)
+                    : { text: part.content, joined: part.content })
+            : undefined;
+        linkifyNode(doc.body, sources);
+        breakLongRuns(doc.body);
+        return doc;
+    }, [bodyParts, cidToBlobUrlMap, externalImageOptions, driveUrl, t]);
 
     const wrappedHtml = useMemo(() => {
         return `
@@ -207,6 +236,13 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
                 }
                 .body-part + .body-part {
                     margin-top: ${tokens.themes[cunninghamTheme].globals.spacings.base};
+                }
+                .body-part-withheld {
+                    font-style: italic;
+                    color: ${tokens.themes[cunninghamTheme].contextuals.content.semantic.neutral.secondary};
+                    border: 1px dashed ${tokens.themes[cunninghamTheme].contextuals.border.semantic.neutral.secondary};
+                    border-radius: 4px;
+                    padding: ${tokens.themes[cunninghamTheme].globals.spacings.xs};
                 }
                 /* Trim the empty space above the message, not its padding:
                    a padding lies within the background of the email layout. */
@@ -366,12 +402,10 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
                 }
                 </style>
             </head>
-            <body style="${ROOT_SIZING_GUARD}" data-theme-variant="${variant}">
-                ${sanitizedHtmlBody}
-            </body>
+            <body style="${ROOT_SIZING_GUARD}" data-theme-variant="${variant}"></body>
             </html>
       `;
-    }, [sanitizedHtmlBody, cunninghamTheme, variant, areLinksDisabled]);
+    }, [cunninghamTheme, variant, areLinksDisabled]);
 
     const resizeObserverRef = useRef<ResizeObserver | null>(null);
     const isIframeLoadedRef = useRef(false);
@@ -461,6 +495,36 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
         });
     }, [confirmLinkOpening, trustedLinkDomains, scrollToAnchor]);
 
+    // Not from the sources: an attribute may write "vh" as "&#118;h".
+    const mayHaveViewportHeights = useMemo(
+        () => messageDocument !== null && mayHaveViewportHeightLengths(messageDocument.body.innerHTML),
+        [messageDocument],
+    );
+
+    // Put the message in the loaded iframe document.
+    const fillMessage = useCallback((doc: Document) => {
+        copyMessageInto(doc.body, messageDocument);
+        try {
+            if (mayHaveViewportHeights) {
+                removeViewportHeightLengths(doc);
+            }
+        } catch (error) {
+            // Best effort: a message keeping its viewport sizes only
+            // overflows its iframe, it must still be sized and shown.
+            handle(new Error("Failed to drop the viewport sizes of a message."), { extra: { error } });
+        }
+    }, [messageDocument, mayHaveViewportHeights]);
+
+    // The message changed (external images allowed, for instance) while the
+    // iframe document, which does not hold it, stays loaded.
+    useEffect(() => {
+        const doc = iframeRef.current?.contentDocument;
+        if (isIframeLoadedRef.current && doc?.URL === 'about:srcdoc') {
+            fillMessage(doc);
+            resizeIframe();
+        }
+    }, [fillMessage, resizeIframe]);
+
     const handleIframeLoad = useCallback(() => {
         try {
             resizeObserverRef.current?.disconnect();
@@ -487,15 +551,7 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
             doc.addEventListener('click', handleLinkActivation);
             doc.addEventListener('auxclick', handleLinkActivation);
 
-            try {
-                if (mayHaveViewportHeightLengths(sanitizedHtmlBody)) {
-                    removeViewportHeightLengths(doc);
-                }
-            } catch (error) {
-                // Best effort: a message keeping its viewport sizes only
-                // overflows its iframe, it must still be sized and shown.
-                handle(new Error("Failed to drop the viewport sizes of a message."), { extra: { error } });
-            }
+            fillMessage(doc);
             // Sized synchronously so the height is right when onLoad fires.
             resizeIframe();
 
@@ -522,7 +578,7 @@ const ThreadMessageBody = ({ bodyParts, attachments = [], isHidden = false, areL
             // fails above must not keep it hidden. The error still propagates.
             onLoad?.();
         }
-    }, [onLoad, resizeIframe, handleLinkActivation, sanitizedHtmlBody, wrappedHtml]);
+    }, [onLoad, resizeIframe, handleLinkActivation, fillMessage, wrappedHtml]);
 
     // A message rendered folded was measured with a 0px high iframe viewport: a
     // style depending on the viewport height (e.g. a `@media (orientation)`

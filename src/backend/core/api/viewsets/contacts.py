@@ -41,10 +41,10 @@ class CorrespondentViewSet(
         ).first()
 
     def get_queryset(self):
-        """Restrict results to contacts of mailboxes the current user has access to.
+        """Restrict results to correspondents of the mailboxes the user can access.
 
         A suggestion hidden or shown for the mailbox given by ``mailbox_id`` may
-        also be an address of its domain, a contact of another mailbox.
+        also be an address of its domain, a correspondent of another mailbox.
         """
         if self.action == "partial_update" and self.request.query_params.get(
             "mailbox_id"
@@ -139,7 +139,8 @@ class CorrespondentViewSet(
 
         # A correspondent is created for every address a received message carries
         # (spam, newsletters, people in copy), so only the ones the mailbox
-        # wrote to are worth suggesting. The hidden ones are listed too, an
+        # wrote to are worth suggesting, its auto-replies aside: they answer
+        # whoever wrote, spammers included. The hidden ones are listed too, an
         # address of the domain the mailbox never wrote to included.
         # Found from the messages the mailbox sent, their sender being one of
         # its correspondents, rather than from the recipients of its correspondents: its
@@ -150,6 +151,7 @@ class CorrespondentViewSet(
             message__sender__in=correspondents,
             message__is_sender=True,
             message__is_draft=False,
+            message__is_auto_reply=False,
         ).values("correspondent_id")
         queryset = correspondents.filter(Q(id__in=written_to) | Q(is_suggested=False))
 
@@ -266,7 +268,7 @@ class CorrespondentViewSet(
         return Response(output.data)
 
     def filter_by_search(self, queryset, search_query):
-        """Search contacts by name or email (case insensitive)."""
+        """Search correspondents by name or email (case insensitive)."""
         search_words = search_query.strip().split()
         if search_words:
             search_filters = Q()

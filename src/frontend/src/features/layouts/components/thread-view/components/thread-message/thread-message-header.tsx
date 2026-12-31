@@ -6,6 +6,7 @@ import { MessageDeliveryStatusChoices, MessageRecipient } from "@/features/api/g
 import { Badge } from "@/features/ui/components/badge";
 import { ContactChip, ContactChipDeliveryStatus, ContactChipDeliveryAction } from "@/features/ui/components/contact-chip";
 import { DateHelper } from "@/features/utils/date-helper";
+import MailHelper from "@/features/utils/mail-helper";
 import { useMailboxContext } from "@/features/providers/mailbox";
 import { ThreadMessageHeaderProps } from "./types";
 import ThreadMessageActions from "./thread-message-actions";
@@ -37,6 +38,7 @@ const ThreadMessageHeader = ({
     const senderAuth = message.stmsg_headers?.['sender-auth'];
     const isUnverifiedSender = senderAuth === 'none';
     const isForgedSender = senderAuth === 'fail';
+    const isWeakSender = senderAuth === 'weak';
 
     const isUserSender = useMemo(() => {
         if (!message.is_sender) return false;
@@ -134,7 +136,7 @@ const ThreadMessageHeader = ({
                 <div className="thread-message__header-content">
                     <div className="thread-message__header-content-avatar">
                         {message.is_unread && <span className="thread-message__read-indicator" aria-hidden="true" />}
-                        <UserAvatar fullName={message.sender.name || message.sender.email} />
+                        <UserAvatar fullName={MailHelper.displayName(message.sender.name) || message.sender.email} />
                     </div>
                     <div className="thread-message__header-content-info">
                         <div className="thread-message__header-rows">
@@ -144,7 +146,7 @@ const ThreadMessageHeader = ({
                                     contact={message.sender}
                                     isUser={isUserSender}
                                     senderUserName={senderUserName}
-                                    status={isForgedSender ? 'forged' : isUnverifiedSender ? 'unverified' : undefined}
+                                    status={isForgedSender ? 'forged' : isWeakSender ? 'weak' : isUnverifiedSender ? 'unverified' : undefined}
                                     displayOnlyFullName={isFolded}
                                 />
                             </div>

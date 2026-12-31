@@ -228,8 +228,8 @@ async def _drain_and_close(server: asyncio.AbstractServer, gate: IPGate) -> None
 def _check_legacy_names() -> None:
     """Warn about each Postfix-image variable still in use.
 
-    They are read so one env file can drive both images through a switchover.
-    The warning is what gets the deployment onto the pymta names afterwards.
+    They are read so an env file written for that image keeps working. The
+    warning is what gets the deployment onto the pymta names.
     """
     for legacy, preferred in sorted(settings.LEGACY_IN_USE):
         logger.warning(

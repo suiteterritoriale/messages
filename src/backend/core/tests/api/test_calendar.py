@@ -33,7 +33,16 @@ from core import factories, models
 from core.enums import ChannelTypes, InboundOrigin, MailboxRoleChoices
 from core.mda.inbound import deliver_inbound_message
 from core.mda.inbound_tasks import _enqueue_itip_reply
-from core.services.calendar.ics_rebuild import rebuild_for_storage
+from core.services.calendar.answer import (
+    AnswerRefusal,
+    merge_answer,
+    set_answer,
+    set_schedule_agent_client,
+)
+from core.services.calendar.ics_rebuild import (
+    UnstorableCalendarError,
+    rebuild_for_storage,
+)
 from core.services.calendar.reply import parse_reply
 from core.services.calendar.service import (
     CalDAVError,
@@ -45,6 +54,7 @@ from core.services.calendar.tasks import (
     _lock_busy_delay,
     calendar_apply_reply_task,
 )
+from core.services.dns.resolver import ServfailError
 
 
 class _SilentHandler(WSGIRequestHandler):
@@ -574,6 +584,37 @@ END:VCALENDAR""",
         )
         assert resp.status_code == 400
 
+    @pytest.mark.parametrize(
+        ("start", "end"),
+        [
+            # Year 10000 / year 0 once in UTC.
+            ("2026-06-01T10:00:00Z", "9999-12-31T23:59:59-05:00"),
+            ("0001-01-01T00:00:00+05:00", "2026-06-01T11:00:00Z"),
+            # Not strings.
+            (1780000000, 1780003600),
+            (["2026-06-01T10:00:00Z"], "2026-06-01T11:00:00Z"),
+            ({"a": 1}, "2026-06-01T11:00:00Z"),
+        ],
+    )
+    def test_check_conflicts_unusable_datetime_is_400(
+        self,
+        api_client,
+        mailbox,
+        caldav_channel,
+        user_with_mailbox,
+        start,
+        end,
+    ):
+        """Out-of-range or non-string bounds are a client-input error (400),
+        not a 500."""
+        api_client.force_authenticate(user=user_with_mailbox)
+        resp = api_client.post(
+            f"/api/v1.0/mailboxes/{mailbox.id}/calendar/conflicts/",
+            {"start": start, "end": end},
+            format="json",
+        )
+        assert resp.status_code == 400
+
     def test_check_conflicts_inverted_range_is_400(
         self,
         api_client,
@@ -832,15 +873,10 @@ class TestCalendarRsvpView:
         radicale_with_calendar,
         mailbox,
     ):
-        """RSVP must refuse when the mailbox is not on the ATTENDEE list.
+        """Reject the RSVP before the write if the invitation omits the mailbox.
 
-        Without that, ``_update_partstat`` would silently no-op (PUT
-        happens, but no PARTSTAT changes for the mailbox), the iTIP
-        REPLY never reaches the organizer, and the user sees a
-        misleading "Response saved — the organizer will be notified"
-        toast. Exercised at the service level because eager Celery
-        does not persist task results to the result backend, so the
-        task-polling endpoint cannot observe the FAILURE here.
+        Test the service directly. In eager mode, Celery does not store
+        the failure for the task status endpoint.
         """
         service = CalDAVService.from_channel(caldav_channel)
         ics_no_user = (
@@ -878,15 +914,9 @@ class TestCalendarRsvpView:
         ],
     )
     def test_partstat_matches_an_equivalent_spelling_of_the_attendee(
-        self, caldav_channel, attendee_in_ics, responding_as
+        self, attendee_in_ics, responding_as
     ):
-        """An RSVP has to find the attendee however either side spelled it.
-
-        A miss is silent by design: ``_update_partstat`` returns False, the
-        PUT still happens, and the organizer never receives the iTIP REPLY —
-        so the user is told their response was saved when it was not.
-        """
-        service = CalDAVService.from_channel(caldav_channel)
+        """Accept equivalent spellings of the attendee address."""
         ics = (
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//Test//EN\r\n"
             "BEGIN:VEVENT\r\nUID:idn@example.com\r\n"
@@ -898,14 +928,13 @@ class TestCalendarRsvpView:
         )
         cal = ICalendar.from_ical(ics)
 
-        assert service._update_partstat(cal, responding_as, "ACCEPTED") is True
+        assert set_answer(cal.walk("VEVENT"), responding_as, "ACCEPTED") is True
 
         attendee = cal.walk("VEVENT")[0].get("ATTENDEE")
         assert attendee.params.get("PARTSTAT") == "ACCEPTED"
 
-    def test_partstat_still_refuses_a_different_address(self, caldav_channel):
-        """The widened match must not make every attendee equivalent."""
-        service = CalDAVService.from_channel(caldav_channel)
+    def test_partstat_still_refuses_a_different_address(self):
+        """Reject an address that belongs to a different attendee."""
         ics = (
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//Test//EN\r\n"
             "BEGIN:VEVENT\r\nUID:other@example.com\r\n"
@@ -918,7 +947,7 @@ class TestCalendarRsvpView:
         cal = ICalendar.from_ical(ics)
 
         assert (
-            service._update_partstat(cal, "user@exemple.example", "ACCEPTED") is False
+            set_answer(cal.walk("VEVENT"), "user@exemple.example", "ACCEPTED") is False
         )
 
     def test_rsvp_no_channel(self, api_client, mailbox, user_with_mailbox):
@@ -934,6 +963,952 @@ class TestCalendarRsvpView:
             )
         assert resp.status_code == 404
         delay.assert_not_called()
+
+
+_RSVP_UID = "delivered@example.com"
+_GUEST = "attendee@example.com"
+_SERIES = "RRULE:FREQ=DAILY;COUNT=5"
+_JUNE_3 = "RECURRENCE-ID:20260603T100000Z"
+_JUNE_4 = "RECURRENCE-ID:20260604T100000Z"
+
+
+def _vevent(attendee, start, *extra, zone=False):
+    """Start a VEVENT. Leave it open so tests can add alarms."""
+    lines = [
+        f"UID:{_RSVP_UID}",
+        "DTSTAMP:20260101T000000Z",
+        f"DTSTART;TZID=Test/Zone:{start}" if zone else f"DTSTART:{start}",
+        "DURATION:PT1H",
+        "SUMMARY:Delivered",
+        "ORGANIZER:mailto:org@example.com",
+        f"ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{attendee}",
+        *extra,
+    ]
+    return "BEGIN:VEVENT\r\n" + "".join(f"{line}\r\n" for line in lines)
+
+
+def _rsvp_ics(*vevents, offset=None):
+    """Close each VEVENT and add the Test/Zone definition if an offset is given."""
+    zone = ""
+    if offset:
+        zone = (
+            "BEGIN:VTIMEZONE\r\nTZID:Test/Zone\r\nBEGIN:STANDARD\r\n"
+            "DTSTART:19700101T000000\r\n"
+            f"TZOFFSETFROM:{offset}\r\nTZOFFSETTO:{offset}\r\n"
+            "END:STANDARD\r\nEND:VTIMEZONE\r\n"
+        )
+    body = "".join(v + "END:VEVENT\r\n" for v in vevents)
+    return (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+        f"{zone}{body}END:VCALENDAR\r\n"
+    )
+
+
+@pytest.mark.django_db()
+class TestCalendarRsvpIntoCopy:
+    """Check which event Radicale stores after an RSVP."""
+
+    ALARM = (
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\n"
+        "TRIGGER:-PT15M\r\nEND:VALARM\r\n"
+    )
+
+    @pytest.fixture()
+    def answer(self, api_client, user_with_mailbox, mailbox, caldav_channel):
+        api_client.force_authenticate(user=user_with_mailbox)
+
+        def respond(ics, response="ACCEPTED"):
+            resp = api_client.post(
+                f"/api/v1.0/mailboxes/{mailbox.id}/calendar/rsvp/",
+                {"ics_data": ics, "response": response},
+            )
+            assert resp.status_code == 200, resp.content
+
+        return respond
+
+    @staticmethod
+    def _get(calendar_url, name):
+        url = f"{calendar_url.rstrip('/')}/{name}.ics"
+        return requests.get(url, auth=(RADICALE_USER, RADICALE_PASSWORD), timeout=5)
+
+    @staticmethod
+    def _refused(caldav_channel, mailbox, ics, match):
+        with pytest.raises(CalDAVError, match=match):
+            CalDAVService.from_channel(caldav_channel).respond_to_event(
+                ics_data=ics, response="ACCEPTED", attendee_email=str(mailbox)
+            )
+
+    def _copy(self, calendar_url, *, delivered=True):
+        """Check for a duplicate and return the stored events by RECURRENCE-ID."""
+        if delivered:
+            assert self._get(calendar_url, _RSVP_UID).status_code == 404
+        name = "sabredav-delivered" if delivered else _RSVP_UID
+        saved = self._get(calendar_url, name)
+        assert saved.status_code == 200, saved.text
+        return {
+            (e["RECURRENCE-ID"].to_ical() if "RECURRENCE-ID" in e else None): e
+            for e in ICalendar.from_ical(saved.text).walk("VEVENT")
+        }
+
+    def test_answer_goes_into_the_copy(self, mailbox, answer, radicale_with_calendar):
+        calendar_url, put_event = radicale_with_calendar
+        vevent = _vevent(mailbox, "20260601T100000Z")
+        put_event("sabredav-delivered", _rsvp_ics(vevent + self.ALARM))
+
+        answer(_rsvp_ics(vevent))
+
+        event = self._copy(calendar_url)[None]
+        assert event["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        assert "RSVP" not in event["ATTENDEE"].params
+        assert [a["TRIGGER"].to_ical() for a in event.walk("VALARM")] == [b"-PT15M"]
+
+    def test_answer_does_not_write_over_another_event(
+        self, mailbox, caldav_channel, radicale_with_calendar
+    ):
+        """A different event occupies <uid>.ics. No other copy exists."""
+        calendar_url, put_event = radicale_with_calendar
+        vevent = _vevent(mailbox, "20260601T100000Z")
+        other = _rsvp_ics(vevent).replace(f"UID:{_RSVP_UID}", "UID:other@example.com")
+        put_event(_RSVP_UID, other)
+        before = self._get(calendar_url, _RSVP_UID).text
+
+        self._refused(caldav_channel, mailbox, _rsvp_ics(vevent), "another event")
+
+        assert self._get(calendar_url, _RSVP_UID).text == before
+
+    @pytest.mark.parametrize(
+        ("extra", "start"),
+        [
+            ((), "20260603T150000"),
+            (("RECURRENCE-ID;TZID=Test/Zone:20260603T100000",), "20260603T170000"),
+        ],
+        ids=["single-event", "standalone-occurrence"],
+    )
+    def test_update_keeps_local_alarm_and_uses_new_time_zone(
+        self, mailbox, answer, radicale_with_calendar, extra, start
+    ):
+        calendar_url, put_event = radicale_with_calendar
+        old = _vevent(mailbox, "20260603T150000", *extra, "SEQUENCE:0", zone=True)
+        put_event("sabredav-delivered", _rsvp_ics(old + self.ALARM, offset="+0100"))
+        moved = _vevent(mailbox, start, *extra, "SEQUENCE:1", zone=True)
+        email_alarm = self.ALARM.replace("-PT15M", "-PT1M")
+
+        answer(_rsvp_ics(moved + email_alarm, offset="+0200"))
+
+        stored = self._get(calendar_url, "sabredav-delivered").text
+        assert "TZOFFSETTO:+0200" in stored
+        assert "TZOFFSETTO:+0100" not in stored
+        (event,) = self._copy(calendar_url).values()
+        assert ("RECURRENCE-ID" in event) == bool(extra)
+        assert event["DTSTART"].to_ical() == start.encode()
+        assert event["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        assert [a["TRIGGER"].to_ical() for a in event.walk("VALARM")] == [b"-PT15M"]
+
+    def test_series_update_applies_and_keeps_the_alarms(
+        self, mailbox, answer, radicale_with_calendar
+    ):
+        """Local alarms stay in place when the series and June 3 move.
+
+        The unchanged June 4 occurrence keeps its previous decline.
+        """
+        calendar_url, put_event = radicale_with_calendar
+        old_series = _vevent(mailbox, "20260601T100000Z", _SERIES, "SEQUENCE:0")
+        old_moved = _vevent(mailbox, "20260603T150000Z", _JUNE_3, "SEQUENCE:0")
+        fourth = _vevent(mailbox, "20260604T150000Z", _JUNE_4, "SEQUENCE:0")
+        declined = fourth.replace(
+            "PARTSTAT=NEEDS-ACTION;RSVP=TRUE", "PARTSTAT=DECLINED"
+        )
+        put_event(
+            "sabredav-delivered",
+            _rsvp_ics(old_series + self.ALARM, old_moved + self.ALARM, declined),
+        )
+        series = _vevent(mailbox, "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        moved = _vevent(mailbox, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+
+        answer(_rsvp_ics(series, moved, fourth))
+
+        copy = self._copy(calendar_url)
+        assert copy[None]["DTSTART"].to_ical() == b"20260601T140000Z"
+        assert copy[None]["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        moved_date = copy[b"20260603T100000Z"]
+        assert moved_date["DTSTART"].to_ical() == b"20260603T160000Z"
+        assert moved_date["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        fourth_date = copy[b"20260604T100000Z"]
+        assert fourth_date["ATTENDEE"].params["PARTSTAT"] == "DECLINED"
+        assert "RSVP" not in fourth_date["ATTENDEE"].params
+        for event in (copy[None], moved_date):
+            assert [a["TRIGGER"].to_ical() for a in event.walk("VALARM")] == [b"-PT15M"]
+
+    @pytest.mark.parametrize(
+        ("prior", "expected"),
+        [(None, "ACCEPTED"), ("NEEDS-ACTION", "ACCEPTED"), ("DECLINED", "DECLINED")],
+    )
+    def test_move_one_date_without_a_new_series_version(
+        self, mailbox, answer, radicale_with_calendar, prior, expected
+    ):
+        """Only June 3 has a new SEQUENCE. The email does not include June 4."""
+        calendar_url, put_event = radicale_with_calendar
+        series = _vevent(mailbox, "20260601T100000Z", _SERIES, "SEQUENCE:0")
+        fourth = _vevent(mailbox, "20260604T150000Z", _JUNE_4).replace(
+            "NEEDS-ACTION;RSVP=TRUE", "DECLINED"
+        )
+        events = [series + self.ALARM, fourth]
+        if prior:
+            third = _vevent(mailbox, "20260603T150000Z", _JUNE_3, "SEQUENCE:0")
+            events.append(
+                third.replace("NEEDS-ACTION;RSVP=TRUE", prior)
+                + self.ALARM.replace("-PT15M", "-PT5M")
+            )
+        put_event("sabredav-delivered", _rsvp_ics(*events))
+        moved = _vevent(mailbox, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+
+        answer(_rsvp_ics(series, moved))
+
+        copy = self._copy(calendar_url)
+        assert copy[None]["SEQUENCE"] == 0
+        assert copy[None]["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        moved_date = copy[b"20260603T100000Z"]
+        assert moved_date["DTSTART"].to_ical() == b"20260603T160000Z"
+        assert moved_date["SEQUENCE"] == 1
+        assert moved_date["ATTENDEE"].params["PARTSTAT"] == expected
+        (alarm,) = moved_date.walk("VALARM")
+        assert alarm["TRIGGER"].to_ical() == (b"-PT5M" if prior else b"-PT15M")
+        assert copy[b"20260604T100000Z"]["ATTENDEE"].params["PARTSTAT"] == "DECLINED"
+
+    def test_series_update_gives_the_series_alarm_to_a_new_date(
+        self, mailbox, answer, radicale_with_calendar
+    ):
+        """Only the newly moved date gets the master's alarm.
+
+        June 2 already has an exception without an alarm. June 3 moves
+        for the first time. The organizer cancels June 4.
+        """
+        calendar_url, put_event = radicale_with_calendar
+        second = _vevent(
+            mailbox, "20260602T150000Z", "RECURRENCE-ID:20260602T100000Z", "SEQUENCE:0"
+        )
+        old_series = _vevent(mailbox, "20260601T100000Z", _SERIES, "SEQUENCE:0")
+        put_event("sabredav-delivered", _rsvp_ics(old_series + self.ALARM, second))
+        series = _vevent(mailbox, "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        third = _vevent(mailbox, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+        fourth = _vevent(
+            mailbox,
+            "20260604T100000Z",
+            _JUNE_4,
+            "STATUS:CANCELLED",
+            "SEQUENCE:1",
+        )
+
+        answer(_rsvp_ics(series, second, third, fourth))
+
+        copy = self._copy(calendar_url)
+        alarms = {
+            date: [a["TRIGGER"].to_ical() for a in event.walk("VALARM")]
+            for date, event in copy.items()
+        }
+        assert alarms == {
+            None: [b"-PT15M"],
+            b"20260602T100000Z": [],
+            b"20260603T100000Z": [b"-PT15M"],
+            b"20260604T100000Z": [],
+        }
+
+    def test_answer_to_a_moved_date(self, mailbox, answer, radicale_with_calendar):
+        calendar_url, put_event = radicale_with_calendar
+        series = _vevent(mailbox, "20260601T100000Z", _SERIES)
+        moved = _vevent(mailbox, "20260603T150000Z", _JUNE_3)
+        put_event("sabredav-delivered", _rsvp_ics(series, moved))
+
+        answer(_rsvp_ics(moved), "DECLINED")
+
+        copy = self._copy(calendar_url)
+        assert copy[None]["ATTENDEE"].params["PARTSTAT"] == "NEEDS-ACTION"
+        moved_date = copy[b"20260603T100000Z"]
+        assert moved_date["ATTENDEE"].params["PARTSTAT"] == "DECLINED"
+
+    @pytest.mark.parametrize(
+        ("response", "retry", "new_master"),
+        [
+            ("ACCEPTED", "ACCEPTED", True),
+            ("DECLINED", "DECLINED", True),
+            ("ACCEPTED", "DECLINED", True),
+            ("ACCEPTED", "ACCEPTED", False),
+            ("ACCEPTED", "DECLINED", False),
+        ],
+    )
+    def test_retry_after_interrupted_update_answers_all_pending_dates(
+        self,
+        mailbox,
+        caldav_channel,
+        radicale_with_calendar,
+        response,
+        retry,
+        new_master,
+    ):
+        """The organizer changes the time for June 3 only.
+
+        If Messages cannot send the second PUT, the attendee can change
+        the series answer on a retry. The new answer must also apply
+        to June 2.
+        """
+        calendar_url, put_event = radicale_with_calendar
+        series = _vevent(mailbox, "20260601T100000Z", _SERIES, "SEQUENCE:1")
+        second = _vevent(mailbox, "20260602T150000Z", "RECURRENCE-ID:20260602T100000Z")
+        third = _vevent(mailbox, "20260603T150000Z", _JUNE_3, "SEQUENCE:1")
+        fourth = _vevent(mailbox, "20260604T150000Z", _JUNE_4)
+        stored = _rsvp_ics(series, second, third, fourth).replace(
+            "NEEDS-ACTION;RSVP=TRUE", "ACCEPTED", 3
+        )
+        moved = _vevent(mailbox, "20260603T160000Z", _JUNE_3, "SEQUENCE:2")
+        if new_master:
+            series = series.replace("SEQUENCE:1", "SEQUENCE:2")
+        update = _rsvp_ics(series, second, moved, fourth)
+        put_event("sabredav-delivered", stored)
+        service = CalDAVService.from_channel(caldav_channel)
+        with (
+            mock.patch.object(
+                service,
+                "_put_resource",
+                wraps=service._put_resource,
+                side_effect=[mock.DEFAULT, CalDAVError("offline")],
+            ),
+            pytest.raises(CalDAVError, match="offline"),
+        ):
+            service.respond_to_event(update, response, str(mailbox))
+
+        def answers(copy):
+            return {
+                date: event["ATTENDEE"].params["PARTSTAT"]
+                for date, event in copy.items()
+            }
+
+        pending = self._copy(calendar_url)
+        assert all(
+            e["ORGANIZER"].params["SCHEDULE-AGENT"] == "CLIENT"
+            for e in pending.values()
+        )
+        unchanged = "NEEDS-ACTION" if new_master else "ACCEPTED"
+        assert answers(pending) == {
+            None: unchanged,
+            b"20260602T100000Z": unchanged,
+            b"20260603T100000Z": "NEEDS-ACTION",
+            b"20260604T100000Z": "NEEDS-ACTION",
+        }
+        service.respond_to_event(update, retry, str(mailbox))
+
+        copy = self._copy(calendar_url)
+        assert copy[b"20260603T100000Z"]["DTSTART"].to_ical() == b"20260603T160000Z"
+        assert answers(copy) == {
+            None: retry,
+            b"20260602T100000Z": retry,
+            b"20260603T100000Z": retry,
+            b"20260604T100000Z": retry,
+        }
+        assert all("SCHEDULE-AGENT" not in e["ORGANIZER"].params for e in copy.values())
+
+    @pytest.mark.parametrize("delivered", [False, True])
+    def test_moved_date_follows_the_series_unless_answered_separately(
+        self, mailbox, answer, radicale_with_calendar, delivered
+    ):
+        """The RSVP must give the same result before and after delivery."""
+        calendar_url, put_event = radicale_with_calendar
+        series = _vevent(mailbox, "20260601T100000Z", _SERIES)
+        moved = _vevent(mailbox, "20260603T150000Z", _JUNE_3)
+        fourth = _vevent(mailbox, "20260604T150000Z", _JUNE_4).replace(
+            "PARTSTAT=NEEDS-ACTION;RSVP=TRUE", "PARTSTAT=TENTATIVE"
+        )
+        email = _rsvp_ics(series, moved, fourth)
+        if delivered:
+            added = email.replace("ORGANIZER:", "ORGANIZER;SCHEDULE-AGENT=CLIENT:")
+            put_event("sabredav-delivered", added.replace("=CLIENT:", "=client:", 1))
+
+        for response in ("ACCEPTED", "DECLINED", "TENTATIVE"):
+            answer(email, response)
+            copy = self._copy(calendar_url, delivered=delivered)
+            assert {
+                date: e["ATTENDEE"].params["PARTSTAT"] for date, e in copy.items()
+            } == {
+                None: response,
+                b"20260603T100000Z": response,
+                b"20260604T100000Z": "TENTATIVE",
+            }
+            assert all("RSVP" not in e["ATTENDEE"].params for e in copy.values())
+            assert all(
+                "SCHEDULE-AGENT" not in e["ORGANIZER"].params for e in copy.values()
+            )
+
+    @pytest.mark.parametrize("sequence", ["SEQUENCE:0", "SEQUENCE:1"])
+    def test_copy_from_another_organizer_is_refused(
+        self, mailbox, caldav_channel, radicale_with_calendar, sequence
+    ):
+        """A matching UID cannot authorize changes to another organizer's event."""
+        calendar_url, put_event = radicale_with_calendar
+        alice = _vevent(mailbox, "20260601T100000Z", "SEQUENCE:0").replace(
+            "ORGANIZER:mailto:org@example.com", "ORGANIZER:mailto:alice@example.com"
+        )
+        put_event("sabredav-delivered", _rsvp_ics(alice))
+        before = self._get(calendar_url, "sabredav-delivered").text
+        email = _vevent(mailbox, "20260601T140000Z", sequence)
+
+        self._refused(caldav_channel, mailbox, _rsvp_ics(email), "another organizer")
+
+        assert self._get(calendar_url, "sabredav-delivered").text == before
+
+    @pytest.mark.parametrize(
+        ("stored_cancelled", "update", "prior"),
+        [
+            (True, False, "NEEDS-ACTION"),
+            (False, False, "NEEDS-ACTION"),
+            (True, True, "NEEDS-ACTION"),
+            (True, True, "DECLINED"),
+        ],
+    )
+    def test_series_with_a_cancelled_date_is_answered(
+        self, mailbox, answer, radicale_with_calendar, stored_cancelled, update, prior
+    ):
+        """The series answer must not change PARTSTAT for a cancelled date."""
+        calendar_url, put_event = radicale_with_calendar
+
+        def series_and_cancelled(sequence, partstat="NEEDS-ACTION"):
+            series = _vevent(mailbox, "20260601T100000Z", _SERIES, sequence)
+            cancelled = _vevent(
+                mailbox,
+                "20260603T100000Z",
+                _JUNE_3,
+                "STATUS:CANCELLED",
+                sequence,
+            )
+            return _rsvp_ics(series, cancelled.replace("NEEDS-ACTION", partstat))
+
+        stored = series_and_cancelled("SEQUENCE:0", prior)
+        if not stored_cancelled:
+            stored = stored.replace("STATUS:CANCELLED\r\n", "")
+        put_event("sabredav-delivered", stored)
+        email = series_and_cancelled("SEQUENCE:1" if update else "SEQUENCE:0")
+
+        answer(email)
+
+        copy = self._copy(calendar_url)
+        assert copy[None]["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        cancelled_date = copy[b"20260603T100000Z"]
+        if stored_cancelled:
+            assert cancelled_date["STATUS"] == "CANCELLED"
+        assert cancelled_date["ATTENDEE"].params["PARTSTAT"] == prior
+
+
+class TestCalendarRsvpRules:
+    """Check invitation and merge rules without a calendar server."""
+
+    series = _vevent(_GUEST, "20260601T100000Z", _SERIES)
+    third = _vevent(_GUEST, "20260603T150000Z", _JUNE_3)
+    fourth = _vevent(_GUEST, "20260604T150000Z", _JUNE_4)
+
+    @pytest.mark.parametrize(
+        ("events", "reason"),
+        [
+            ((series + "STATUS:CANCELLED\r\n",), AnswerRefusal.CANCELLED),
+            ((third, fourth), AnswerRefusal.SEVERAL_DATES),
+            (
+                (third, series.replace(_RSVP_UID, "other@example.com")),
+                AnswerRefusal.SEVERAL_EVENTS,
+            ),
+            (
+                (series, series.replace("T100000Z", "T140000Z")),
+                AnswerRefusal.DUPLICATE_DATE,
+            ),
+            ((series, third, third), AnswerRefusal.DUPLICATE_DATE),
+        ],
+        ids=["cancelled", "no-master", "mixed-uids", "two-masters", "duplicate-date"],
+    )
+    def test_invalid_invitation_stops_before_calendar_lookup(self, events, reason):
+        service = CalDAVService(url="https://caldav.example.com/")
+        with (
+            mock.patch.object(service, "_pick_calendar") as pick,
+            pytest.raises(CalDAVError) as error,
+        ):
+            service.respond_to_event(_rsvp_ics(*events), "ACCEPTED", _GUEST)
+
+        assert str(error.value).startswith(reason)
+        pick.assert_not_called()
+
+    @staticmethod
+    def _merge(stored, email_ics, response="ACCEPTED"):
+        invitation = ICalendar.from_ical(email_ics)
+        assert set_answer(invitation.walk("VEVENT"), _GUEST, response)
+        return merge_answer(stored, invitation, _GUEST, response)
+
+    def _assert_refused(self, stored_ics, email_ics, reason):
+        stored = ICalendar.from_ical(stored_ics)
+        before = stored.to_ical()
+
+        assert self._merge(stored, email_ics) == reason
+        assert stored.to_ical() == before
+
+    @pytest.mark.parametrize("answer_one_date", [False, True])
+    def test_cancelled_copy_is_refused(self, answer_one_date):
+        cancelled = self.third if answer_one_date else self.series
+        stored = _rsvp_ics(self.series, self.third).replace(
+            cancelled, cancelled + "STATUS:CANCELLED\r\n"
+        )
+        self._assert_refused(stored, _rsvp_ics(cancelled), AnswerRefusal.CANCELLED)
+
+    def test_series_answer_uses_the_previous_answers_in_the_calendar(self):
+        """If the attendee has no PARTSTAT, Messages uses NEEDS-ACTION."""
+        third = self.third.replace(";PARTSTAT=NEEDS-ACTION", "")
+        fourth = self.fourth.replace("NEEDS-ACTION;RSVP=TRUE", "DECLINED")
+        stored = ICalendar.from_ical(_rsvp_ics(third, fourth, self.series))
+
+        assert self._merge(stored, _rsvp_ics(self.series)) is None
+        assert [e["ATTENDEE"].params["PARTSTAT"] for e in stored.walk("VEVENT")] == [
+            "ACCEPTED",
+            "DECLINED",
+            "ACCEPTED",
+        ]
+
+    def test_old_invitation_does_not_add_back_a_removed_attendee(self):
+        current = _vevent("other@example.com", "20260601T100000Z", "SEQUENCE:1")
+        old = _vevent(_GUEST, "20260601T100000Z", "SEQUENCE:0")
+        self._assert_refused(
+            _rsvp_ics(current), _rsvp_ics(old), AnswerRefusal.NOT_INVITED
+        )
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            (),
+            ("RRULE:FREQ=DAILY",),
+            ("RRULE:FREQ=DAILY;COUNT=3",),
+            ("RRULE:FREQ=DAILY;INTERVAL=2;COUNT=5",),
+            (_SERIES, "EXDATE:20260602T100000Z"),
+        ],
+    )
+    def test_refuse_a_different_schedule_with_the_same_start(self, extra):
+        email = _vevent(_GUEST, "20260601T100000Z", *extra)
+        self._assert_refused(
+            _rsvp_ics(self.series), _rsvp_ics(email), AnswerRefusal.SCHEDULE_CONFLICT
+        )
+
+    def test_open_ended_series_keeps_the_calendars_limit(self):
+        weekly = "RRULE:FREQ=WEEKLY"
+        email = _vevent(_GUEST, "20260601T100000Z", weekly)
+        saved = _vevent(_GUEST, "20260601T100000Z", weekly + ";COUNT=2600")
+        stored = ICalendar.from_ical(_rsvp_ics(saved))
+
+        assert self._merge(stored, _rsvp_ics(email)) is None
+        event = stored.walk("VEVENT")[0]
+        assert event["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        assert event["RRULE"]["COUNT"] == [2600]
+
+    def test_date_without_its_exception_is_refused(self):
+        one_date = _vevent(_GUEST, "20260603T100000Z", _JUNE_3)
+        self._assert_refused(
+            _rsvp_ics(self.series), _rsvp_ics(one_date), AnswerRefusal.NO_DATE
+        )
+
+    def test_update_of_a_date_in_a_series_is_refused(self):
+        moved_again = _vevent(_GUEST, "20260603T170000Z", _JUNE_3, "SEQUENCE:1")
+        self._assert_refused(
+            _rsvp_ics(self.series, self.third),
+            _rsvp_ics(moved_again),
+            AnswerRefusal.DATE_CONFLICT,
+        )
+
+    def test_date_with_another_timezone_is_refused(self):
+        """The cached offset makes 11:00 at +0200 appear to match 10:00 UTC."""
+        tzid = f"Test/Zone-{uuid.uuid4().hex}"
+
+        def with_tzid(ics):
+            return ics.replace("Test/Zone", tzid)
+
+        ICalendar.from_ical(with_tzid(_rsvp_ics(offset="+0100"))).walk("VTIMEZONE")
+        other = _vevent(
+            _GUEST,
+            "20260603T160000",
+            "RECURRENCE-ID;TZID=Test/Zone:20260603T110000",
+            zone=True,
+        )
+        self._assert_refused(
+            _rsvp_ics(self.series, self.third),
+            with_tzid(_rsvp_ics(other, offset="+0200")),
+            AnswerRefusal.NO_DATE,
+        )
+
+    @pytest.mark.parametrize("stored_sequence", [1, 2])
+    def test_move_requires_a_higher_sequence_for_that_date(self, stored_sequence):
+        stored = self.third + f"SEQUENCE:{stored_sequence}\r\n"
+        moved = _vevent(_GUEST, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+        self._assert_refused(
+            _rsvp_ics(self.series, stored),
+            _rsvp_ics(self.series, moved),
+            AnswerRefusal.DATE_CONFLICT,
+        )
+
+    def test_move_cannot_restore_an_excluded_date(self):
+        series = self.series + "EXDATE:20260603T100000Z\r\n"
+        self._assert_refused(
+            _rsvp_ics(series),
+            _rsvp_ics(series, self.third),
+            AnswerRefusal.DATE_CONFLICT,
+        )
+
+    @pytest.mark.parametrize(
+        ("recurrence_id", "email_has_the_date", "stored_sequence"),
+        [
+            (_JUNE_3, True, 1),
+            (_JUNE_3, True, 2),
+            ("RECURRENCE-ID;RANGE=THISANDFUTURE:20260603T100000Z", True, 2),
+            (_JUNE_3, False, 2),
+        ],
+    )
+    def test_series_update_with_another_version_of_a_date_is_refused(
+        self, recurrence_id, email_has_the_date, stored_sequence
+    ):
+        """The email omits June 3 or moves it without a higher SEQUENCE."""
+        stored = _vevent(
+            _GUEST, "20260603T170000Z", recurrence_id, f"SEQUENCE:{stored_sequence}"
+        )
+        series = _vevent(_GUEST, "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        moved = _vevent(_GUEST, "20260603T160000Z", _JUNE_3, "SEQUENCE:1")
+        email = _rsvp_ics(series, moved) if email_has_the_date else _rsvp_ics(series)
+
+        self._assert_refused(
+            _rsvp_ics(self.series, stored), email, AnswerRefusal.DATE_CONFLICT
+        )
+
+    @pytest.mark.parametrize(
+        ("sequence", "second_range"),
+        [(0, ""), (0, ";RANGE=THISANDFUTURE"), (1, "")],
+        ids=["same-version", "different-range", "newer-invitation"],
+    )
+    def test_duplicate_date_in_calendar_is_refused(self, sequence, second_range):
+        again = self.third.replace("RECURRENCE-ID:", f"RECURRENCE-ID{second_range}:")
+        email = _vevent(_GUEST, "20260601T100000Z", _SERIES, f"SEQUENCE:{sequence}")
+        self._assert_refused(
+            _rsvp_ics(self.series, self.third, again),
+            _rsvp_ics(email),
+            AnswerRefusal.AMBIGUOUS_DATE,
+        )
+
+    @pytest.mark.parametrize(
+        ("stored_range", "email_range", "refused"),
+        [
+            ("", ";RANGE=THISANDFUTURE", True),
+            (";RANGE=THISANDFUTURE", "", True),
+            (";RANGE=THISANDFUTURE", ";RANGE=THISANDFUTURE", False),
+        ],
+    )
+    def test_update_with_another_range_at_the_same_sequence(
+        self, stored_range, email_range, refused
+    ):
+        """A change to RANGE can move later dates. It requires a higher SEQUENCE."""
+
+        def third(value):
+            return self.third.replace("RECURRENCE-ID:", f"RECURRENCE-ID{value}:")
+
+        stored = _rsvp_ics(self.series, third(stored_range))
+        series = _vevent(_GUEST, "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        email = _rsvp_ics(series, third(email_range))
+        if refused:
+            self._assert_refused(stored, email, AnswerRefusal.DATE_CONFLICT)
+            return
+
+        copy = ICalendar.from_ical(stored)
+        assert self._merge(copy, email) is None
+        assert copy.walk("VEVENT")[0]["DTSTART"].to_ical() == b"20260601T140000Z"
+
+    def test_answer_removes_the_forced_reply_of_the_copy(self):
+        forced = self.third.replace(
+            "ORGANIZER:", "ORGANIZER;SCHEDULE-FORCE-SEND=REPLY:"
+        )
+        forced = forced.replace("RSVP=TRUE:", "RSVP=TRUE;SCHEDULE-FORCE-SEND=REPLY:")
+        stored = ICalendar.from_ical(_rsvp_ics(self.series, forced))
+
+        assert self._merge(stored, _rsvp_ics(self.third), "DECLINED") is None
+        assert b"SCHEDULE-FORCE-SEND" not in stored.to_ical()
+
+
+class TestCalendarRsvpWrites:
+    """Check the CalDAV requests that Messages sends for an RSVP."""
+
+    @staticmethod
+    def _service_with_copies(*copies):
+        service = CalDAVService(url="https://caldav.example.com/")
+        service.list_calendars = lambda **_kw: [  # type: ignore[method-assign]
+            {"id": "https://caldav.example.com/cal/", "owner_email": None}
+        ]
+        service._find_by_uid = lambda *_a: iter(copies)  # type: ignore[method-assign]
+        return service
+
+    def _recording_service(self, copy_ics):
+        """The service records each PUT body and its If-Match value.
+
+        The initial lookup returns ``copy_ics``. A GET after a PUT returns
+        the last body with the write count as its ETag.
+        """
+        url = "https://caldav.example.com/cal/copy.ics"
+        service = self._service_with_copies((url, '"0"', copy_ics))
+        writes = []
+        service._put_resource = lambda _url, data, etag: writes.append((data, etag))  # type: ignore[method-assign]
+        service._get_resource = lambda _url: (writes[-1][0], f'"{len(writes)}"')  # type: ignore[method-assign]
+        return service, writes
+
+    @pytest.mark.parametrize(
+        ("extra", "sequence"),
+        [((), 0), ((_SERIES,), 1), ((_JUNE_3,), 1)],
+        ids=["older-event", "same-series-version", "same-occurrence-version"],
+    )
+    def test_time_change_requires_a_newer_invitation(self, extra, sequence):
+        """An earlier RSVP can increase the stored SEQUENCE."""
+        stored = _vevent(_GUEST, "20260603T100000Z", "SEQUENCE:1", *extra)
+        email = _vevent(_GUEST, "20260603T160000Z", f"SEQUENCE:{sequence}", *extra)
+        service, writes = self._recording_service(_rsvp_ics(stored))
+
+        with pytest.raises(CalDAVError, match="different time"):
+            service.respond_to_event(_rsvp_ics(email), "ACCEPTED", _GUEST)
+        assert not writes
+
+    def test_update_without_the_attendee_in_the_series_is_refused(self):
+        """The organizer invites the attendee for June 3 only."""
+        old = _vevent("other@example.com", "20260601T100000Z", _SERIES)
+        update = _vevent("other@example.com", "20260601T140000Z", _SERIES, "SEQUENCE:1")
+        third = _vevent(_GUEST, "20260603T150000Z", _JUNE_3)
+        service, writes = self._recording_service(_rsvp_ics(old, third))
+        with pytest.raises(CalDAVError, match="not an attendee"):
+            service.respond_to_event(_rsvp_ics(update, third), "ACCEPTED", _GUEST)
+        assert not writes
+
+    @pytest.mark.parametrize("response", ["ACCEPTED", "TENTATIVE", "DECLINED"])
+    def test_update_writes_without_the_answer_first(self, response):
+        """The first PUT must not cause a reply to the organizer.
+
+        The time changes for the series and for June 3. June 2 keeps
+        its time. The series answer must apply to June 2 and June 3.
+        The decline for June 4 must stay in the calendar.
+        """
+
+        def dates(start, third, sequence, partstat):
+            series = _vevent(_GUEST, start, _SERIES, sequence)
+            second = _vevent(
+                _GUEST, "20260602T150000Z", "RECURRENCE-ID:20260602T100000Z"
+            )
+            moved = _vevent(_GUEST, third, _JUNE_3, sequence)
+            fourth = _vevent(_GUEST, "20260604T150000Z", _JUNE_4, sequence)
+            if sequence == "SEQUENCE:0":
+                fourth = fourth.replace("NEEDS-ACTION;RSVP=TRUE", "DECLINED")
+            return [
+                v.replace("PARTSTAT=NEEDS-ACTION;RSVP=TRUE", f"PARTSTAT={partstat}")
+                for v in (series, second, moved)
+            ] + [fourth]
+
+        stored = _rsvp_ics(
+            *dates("20260601T100000Z", "20260603T150000Z", "SEQUENCE:0", "ACCEPTED")
+        )
+        email = _rsvp_ics(
+            *dates("20260601T140000Z", "20260603T160000Z", "SEQUENCE:1", "NEEDS-ACTION")
+        )
+        service, writes = self._recording_service(stored)
+
+        service.respond_to_event(email, response, _GUEST)
+
+        assert [etag for _data, etag in writes] == ['"0"', '"1"']
+
+        def answers(data):
+            return {
+                (e["RECURRENCE-ID"].to_ical() if "RECURRENCE-ID" in e else None): (
+                    e["ATTENDEE"].params["PARTSTAT"],
+                    e["ORGANIZER"].params.get("SCHEDULE-AGENT"),
+                )
+                for e in ICalendar.from_ical(data).walk("VEVENT")
+            }
+
+        assert answers(writes[0][0]) == {
+            None: ("NEEDS-ACTION", "CLIENT"),
+            b"20260602T100000Z": ("NEEDS-ACTION", "CLIENT"),
+            b"20260603T100000Z": ("NEEDS-ACTION", "CLIENT"),
+            b"20260604T100000Z": ("DECLINED", "CLIENT"),
+        }
+        assert answers(writes[1][0]) == {
+            None: (response, None),
+            b"20260602T100000Z": (response, None),
+            b"20260603T100000Z": (response, None),
+            b"20260604T100000Z": ("DECLINED", None),
+        }
+
+    @pytest.mark.parametrize(
+        ("extra", "old_answer"),
+        [
+            ((), "ACCEPTED"),
+            ((), "TENTATIVE"),
+            ((_SERIES,), "ACCEPTED"),
+            (("RECURRENCE-ID:20260601T100000Z",), "ACCEPTED"),
+        ],
+    )
+    def test_rescheduled_event_takes_one_write(self, old_answer, extra):
+        original = _vevent(_GUEST, "20260601T100000Z", "SEQUENCE:1", *extra)
+        stored = _rsvp_ics(original.replace("NEEDS-ACTION;RSVP=TRUE", old_answer))
+        update = _vevent(_GUEST, "20260601T140000Z", "SEQUENCE:2", *extra)
+        service, writes = self._recording_service(stored)
+
+        service.respond_to_event(_rsvp_ics(update), "ACCEPTED", _GUEST)
+
+        assert len(writes) == 1
+        data, etag = writes[0]
+        assert etag == '"0"'
+        (event,) = ICalendar.from_ical(data).walk("VEVENT")
+        assert event["DTSTART"].to_ical() == b"20260601T140000Z"
+        assert event["ATTENDEE"].params["PARTSTAT"] == "ACCEPTED"
+        force = event["ORGANIZER"].params.get("SCHEDULE-FORCE-SEND")
+        assert force == ("REPLY" if old_answer == "ACCEPTED" else None)
+
+    def test_new_exclusion_is_written_before_the_answer(self):
+        """SabreDAV treats a new EXDATE in the answer as a decline."""
+        series = _vevent(_GUEST, "20260601T100000Z", _SERIES, "SEQUENCE:1")
+        update = (
+            series.replace("SEQUENCE:1", "SEQUENCE:2") + "EXDATE:20260602T100000Z\r\n"
+        )
+        service = CalDAVService(url="https://caldav.example.com/")
+        put = mock.Mock(status_code=204, headers={"ETag": '"1"'})
+        copies = [("copy.ics", '"0"', _rsvp_ics(series))]
+        with (
+            mock.patch.object(service, "_pick_calendar", return_value={"id": "cal/"}),
+            mock.patch.object(service, "_find_by_uid", return_value=copies),
+            mock.patch.object(service, "_request", return_value=put) as request,
+        ):
+            service.respond_to_event(_rsvp_ics(update), "ACCEPTED", _GUEST)
+
+        assert [c.args[0] for c in request.call_args_list] == ["PUT", "PUT"]
+        first, second = request.call_args_list
+        assert b"EXDATE:20260602T100000Z" in first.kwargs["data"]
+        assert second.kwargs["headers"]["If-Match"] == '"1"'
+
+    def test_series_update_without_put_etag(self):
+        """The final PUT keeps the changes that the server returns."""
+        series = _vevent(_GUEST, "20260601T100000Z", "RRULE:FREQ=WEEKLY", "SEQUENCE:1")
+        moved = _vevent(_GUEST, "20260608T150000Z", "RECURRENCE-ID:20260608T100000Z")
+        stored = _rsvp_ics(series, moved).replace("NEEDS-ACTION;RSVP=TRUE", "ACCEPTED")
+        service, writes = self._recording_service(stored)
+        link = "URL:https://meet.example.org/weekly"
+        update = _rsvp_ics(
+            series.replace("SEQUENCE:1", "SEQUENCE:2")
+            + f"{link}\r\nATTENDEE:MAILTO:{_GUEST}\r\n",
+            moved,
+        )
+
+        def read_back(_url):
+            data = writes[0][0].replace("URL:", "URL;VALUE=URI:")
+            data = data.replace(
+                f"ATTENDEE;PARTSTAT=NEEDS-ACTION:MAILTO:{_GUEST}\r\n", ""
+            )
+            data = data.replace("FREQ=WEEKLY", "FREQ=WEEKLY;COUNT=2600")
+            data = data.replace("SUMMARY:Delivered", "SUMMARY:Short title", 1)
+            data = data.replace(
+                "END:VEVENT",
+                "LOCATION:Room 2\r\nATTENDEE:mailto:other@example.org\r\n"
+                + TestCalendarRsvpIntoCopy.ALARM
+                + "END:VEVENT",
+                1,
+            )
+            return data, '"2"'
+
+        with mock.patch.object(service, "_get_resource", read_back):
+            service.respond_to_event(update, "ACCEPTED", _GUEST)
+
+        assert [etag for _, etag in writes] == ['"0"', '"2"']
+        saved = writes[1][0]
+        assert "URL;VALUE=URI:https://meet.example.org/weekly" in saved
+        assert "FREQ=WEEKLY;COUNT=2600" in saved
+        assert "SCHEDULE-AGENT" not in saved
+        master, date = ICalendar.from_ical(saved).walk("VEVENT")
+        assert master["SUMMARY"] == "Short title"
+        assert master["LOCATION"] == "Room 2"
+        assert master.walk("VALARM")[0]["TRIGGER"].to_ical() == b"-PT15M"
+        assert master.attendees == [f"mailto:{_GUEST}", "mailto:other@example.org"]
+        for event in (master, date):
+            assert event.attendees[0].params["PARTSTAT"] == "ACCEPTED"
+
+        retry, changes = self._recording_service(saved)
+        retry.respond_to_event(update, "DECLINED", _GUEST)
+        assert len(changes) == 1
+        assert "PARTSTAT=DECLINED" in changes[0][0]
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            (_RSVP_UID, "other@example.org"),
+            ("org@example.com", "other@example.org"),
+            ("20260603T150000Z", "20260603T160000Z"),
+            (_JUNE_3, _JUNE_4),
+            (_SERIES, "RRULE:FREQ=DAILY;COUNT=4"),
+            ("SEQUENCE:2", "SEQUENCE:3"),
+            ("SUMMARY:Delivered", "STATUS:CANCELLED"),
+            (_GUEST, "other@example.org"),
+            ("PARTSTAT=NEEDS-ACTION", "PARTSTAT=DECLINED"),
+        ],
+    )
+    def test_concurrent_change_stops_the_final_answer(self, before, after):
+        series = _vevent(_GUEST, "20260601T100000Z", _SERIES, "SEQUENCE:1")
+        moved = _vevent(_GUEST, "20260603T150000Z", _JUNE_3, "SEQUENCE:1")
+        service, writes = self._recording_service(_rsvp_ics(series, moved))
+        update = _rsvp_ics(series, moved.replace("SEQUENCE:1", "SEQUENCE:2"))
+
+        def read_back(_url):
+            assert before in writes[0][0]
+            return writes[0][0].replace(before, after, 1), '"2"'
+
+        with (
+            mock.patch.object(service, "_get_resource", read_back),
+            pytest.raises(CalDAVError, match="changed"),
+        ):
+            service.respond_to_event(update, "ACCEPTED", _GUEST)
+        assert len(writes) == 1
+
+    def test_answer_without_update_writes_once(self):
+        """The same answer to the same invitation must not force another reply."""
+        vevent = _vevent(_GUEST, "20260601T100000Z", "SEQUENCE:1")
+        stored = _rsvp_ics(vevent.replace("NEEDS-ACTION;RSVP=TRUE", "ACCEPTED"))
+        service, writes = self._recording_service(stored)
+
+        service.respond_to_event(
+            ics_data=_rsvp_ics(vevent), response="ACCEPTED", attendee_email=_GUEST
+        )
+
+        assert len(writes) == 1
+        assert "SCHEDULE-FORCE-SEND" not in writes[0][0]
+
+    def test_copy_without_etag_is_not_written(self):
+        """Neither read supplies an ETag for If-Match."""
+        ics = _rsvp_ics(_vevent(_GUEST, "20260601T100000Z"))
+        url = "https://caldav.example.com/cal/copy.ics"
+        service = self._service_with_copies((url, "", ics))
+        with (
+            mock.patch.object(
+                service, "_get_resource", return_value=(ics, None)
+            ) as get,
+            mock.patch.object(service, "_put_resource") as put,
+            pytest.raises(CalDAVError, match="no version"),
+        ):
+            service.respond_to_event(ics, "ACCEPTED", _GUEST)
+
+        get.assert_called_once_with(url)
+        put.assert_not_called()
+
+    def test_other_event_without_etag_does_not_stop_the_lookup(self):
+        """An unrelated <uid>.ics needs no second read for an ETag."""
+        ics = _rsvp_ics(_vevent(_GUEST, "20260601T100000Z"))
+        other = ics.replace(f"UID:{_RSVP_UID}", "UID:other@example.com")
+        other_url = f"https://caldav.example.com/cal/{_RSVP_UID}.ics"
+        copy_url = "https://caldav.example.com/cal/copy.ics"
+        service = self._service_with_copies(
+            (other_url, "", other), (copy_url, '"1"', ics)
+        )
+        with (
+            mock.patch.object(service, "_get_resource") as get,
+            mock.patch.object(service, "_put_resource") as put,
+        ):
+            service.respond_to_event(ics, "ACCEPTED", _GUEST)
+
+        get.assert_not_called()
+        put.assert_called_once_with(copy_url, mock.ANY, '"1"')
 
 
 # ---------------------------------------------------------------------------
@@ -1054,9 +2029,7 @@ class TestCalendarAddEventView:
         user_with_mailbox,
         radicale_with_calendar,
     ):
-        """E2E for /rsvp/: hostile ICS → sanitized copy stored. The
-        RSVP path keeps default SCHEDULE-AGENT (so REPLY routes to
-        organizer) but still rebuilds everything else."""
+        """The new calendar copy keeps the default scheduling settings."""
         calendar_url, _ = radicale_with_calendar
         api_client.force_authenticate(user=user_with_mailbox)
         uid = "e2e-rsvp@example.com"
@@ -1090,18 +2063,14 @@ class TestCalendarAddEventView:
         assert stored.status_code == 200, stored.text
         stored_cal = ICalendar.from_ical(stored.text)
         vevent = stored_cal.walk("VEVENT")[0]
-        # VALARM stripped on RSVP too.
         assert not any(s.name == "VALARM" for s in vevent.subcomponents)
-        # PARTSTAT was updated to ACCEPTED before rebuild — the updated
-        # value survives the rebuild via the ATTENDEE param allowlist.
+        # The rebuilt event must keep the answer and omit the RSVP flag.
         attendees = vevent.get("ATTENDEE")
         if not isinstance(attendees, list):
             attendees = [attendees]
         assert attendees[0].params.get("PARTSTAT") == "ACCEPTED"
-        # RSVP=TRUE was popped by _update_partstat and not re-added.
         assert "RSVP" not in attendees[0].params
-        # ORGANIZER kept default SCHEDULE-AGENT (so the server WILL
-        # dispatch the REPLY iTIP to the organizer).
+        # The final RSVP must allow the server to send a reply.
         organizer = vevent.get("ORGANIZER")
         assert organizer.params.get("SCHEDULE-AGENT") != "CLIENT"
 
@@ -1339,13 +2308,8 @@ class TestCalendarInstanceConfig:
         )
 
 
-# ---------------------------------------------------------------------------
-# Unit tests for CalDAVService helpers (no network)
-# ---------------------------------------------------------------------------
-
-
-class TestUpdatePartstat:
-    """Direct tests for PARTSTAT rewriting, independent of any CalDAV server."""
+class TestSetAnswer:
+    """Check how the answer changes the attendee properties."""
 
     def _build(
         self,
@@ -1376,20 +2340,20 @@ class TestUpdatePartstat:
 
     def test_updates_existing_partstat_and_drops_rsvp(self):
         cal = self._build()
-        CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "ACCEPTED")
         att = self._attendee(cal)
         assert att.params["PARTSTAT"] == "ACCEPTED"
         assert "RSVP" not in att.params
 
     def test_adds_partstat_when_missing(self):
         cal = self._build("ATTENDEE:mailto:me@example.com")
-        CalDAVService._update_partstat(cal, "me@example.com", "DECLINED")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "DECLINED")
         att = self._attendee(cal)
         assert att.params["PARTSTAT"] == "DECLINED"
 
     def test_case_insensitive_email_match(self):
         cal = self._build("ATTENDEE:mailto:ME@Example.COM")
-        CalDAVService._update_partstat(cal, "me@example.com", "TENTATIVE")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "TENTATIVE")
         att = self._attendee(cal)
         assert att.params["PARTSTAT"] == "TENTATIVE"
 
@@ -1409,7 +2373,7 @@ class TestUpdatePartstat:
             "END:VCALENDAR\r\n"
         )
         cal = ICalendar.from_ical(ics)
-        CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "ACCEPTED")
 
         attendees = cal.walk("VEVENT")[0].get("ATTENDEE")
         by_email = {str(a).lower(): a for a in attendees}
@@ -1417,21 +2381,18 @@ class TestUpdatePartstat:
         assert by_email["mailto:other@example.com"].params["PARTSTAT"] == "NEEDS-ACTION"
 
     def test_returns_true_on_match(self):
-        """The boolean return value lets callers distinguish "RSVP recorded"
-        from "no-op write" — for ``respond_to_event`` the latter would
-        silently ship an RSVP that never reaches the organizer."""
+        """Return True even if the attendee gives the same answer again."""
         cal = self._build()
-        assert CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED") is True
+        events = cal.walk("VEVENT")
+        assert set_answer(events, "me@example.com", "ACCEPTED") is True
+        assert set_answer(events, "me@example.com", "ACCEPTED") is True
 
     def test_returns_false_when_no_attendee_matches(self):
         cal = self._build("ATTENDEE:mailto:other@example.com")
-        assert (
-            CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED") is False
-        )
+        assert set_answer(cal.walk("VEVENT"), "me@example.com", "ACCEPTED") is False
 
     def test_substring_email_does_not_match(self):
-        """An attendee whose address contains the target as a substring must
-        not be updated; only an exact email match is."""
+        """Match the complete attendee address."""
         ics = (
             "BEGIN:VCALENDAR\r\n"
             "VERSION:2.0\r\n"
@@ -1447,7 +2408,7 @@ class TestUpdatePartstat:
             "END:VCALENDAR\r\n"
         )
         cal = ICalendar.from_ical(ics)
-        CalDAVService._update_partstat(cal, "me@example.com", "ACCEPTED")
+        set_answer(cal.walk("VEVENT"), "me@example.com", "ACCEPTED")
 
         attendees = cal.walk("VEVENT")[0].get("ATTENDEE")
         by_email = {str(a).lower(): a for a in attendees}
@@ -1564,15 +2525,23 @@ class TestRebuildForStorage:
             attendees = [attendees]
         assert len(attendees) == 2
 
-    def test_drops_event_without_uid(self):
+    def test_refuses_event_without_uid(self):
         ics = (
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
             "BEGIN:VEVENT\r\nDTSTART:20260601T100000Z\r\n"
             "DTEND:20260601T110000Z\r\nSUMMARY:no-uid\r\n"
             "END:VEVENT\r\nEND:VCALENDAR\r\n"
         )
-        out = self._rebuild(ics)
-        assert len(out.walk("VEVENT")) == 0
+        with pytest.raises(UnstorableCalendarError):
+            self._rebuild(ics)
+
+    def test_refuses_calendar_without_event(self):
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VTODO\r\nUID:u\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        )
+        with pytest.raises(UnstorableCalendarError):
+            self._rebuild(ics)
 
     def test_synthesizes_missing_dtstamp(self):
         ics = (
@@ -1608,6 +2577,199 @@ class TestRebuildForStorage:
         )
         out = self._rebuild(ics)
         assert "RRULE" in out.walk("VEVENT")[0]
+
+    @pytest.mark.parametrize(
+        "rrule",
+        [
+            "FREQ=SECONDLY;COUNT=2147483647",
+            "FREQ=MINUTELY;UNTIL=99991231T235959Z",
+            "FREQ=SECONDLY;COUNT=0",
+        ],
+    )
+    def test_rejects_huge_subhourly_rrule(self, rrule):
+        """A huge COUNT or a far UNTIL bounds nothing: dropped."""
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "DTSTART:20260601T100000Z\r\nDTEND:20260601T110000Z\r\n"
+            f"RRULE:{rrule}\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        out = self._rebuild(ics)
+        assert "RRULE" not in out.walk("VEVENT")[0]
+
+    @pytest.mark.parametrize(
+        ("rrule", "kept"),
+        [
+            # DTSTART 10:00: every 15 minutes until noon, 9 occurrences.
+            ("FREQ=MINUTELY;INTERVAL=15;UNTIL=20260601T120000Z", True),
+            ("FREQ=SECONDLY;INTERVAL=30;UNTIL=20260601T103000Z", True),
+            ("FREQ=MINUTELY;BYSECOND=0,30;UNTIL=20260601T120000Z", True),
+            # A day of seconds, or BYSECOND expanding 20 minutes past 1000.
+            ("FREQ=SECONDLY;UNTIL=20260602T100000Z", False),
+            (
+                "FREQ=MINUTELY;BYSECOND="
+                + ",".join(map(str, range(60)))
+                + ";UNTIL=20260601T102000Z",
+                False,
+            ),
+            ("FREQ=MINUTELY;INTERVAL=0;UNTIL=20260601T120000Z", False),
+            # A date UNTIL with a UTC DTSTART: cannot be compared.
+            ("FREQ=MINUTELY;UNTIL=20260601", False),
+        ],
+    )
+    def test_subhourly_rrule_bounded_by_until(self, rrule, kept):
+        """An UNTIL is kept when it bounds the rule to a few occurrences."""
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "DTSTART:20260601T100000Z\r\nDTEND:20260601T101000Z\r\n"
+            f"RRULE:{rrule}\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        out = self._rebuild(ics)
+        assert ("RRULE" in out.walk("VEVENT")[0]) is kept
+
+    def test_keeps_daily_rrule_with_far_until(self):
+        """Only sub-hourly rules are limited."""
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "DTSTART:20260601T100000Z\r\nDTEND:20260601T110000Z\r\n"
+            "RRULE:FREQ=DAILY;UNTIL=20271231T000000Z\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        out = self._rebuild(ics)
+        assert "RRULE" in out.walk("VEVENT")[0]
+
+    @pytest.mark.parametrize(
+        "dates",
+        [
+            "DTSTART:garbage\r\nDTEND:20260601T110000Z",
+            "DTSTART:00000101T000000Z\r\nDTEND:20260601T110000Z",
+            "DTEND:20260601T110000Z",
+        ],
+    )
+    def test_refuses_event_without_readable_dtstart(self, dates):
+        """No readable DTSTART: the event cannot be stored usefully."""
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            f"{dates}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        with pytest.raises(UnstorableCalendarError):
+            self._rebuild(ics)
+
+    def test_refuses_series_with_unreadable_recurrence_id(self):
+        """Without its RECURRENCE-ID an exception would become a second
+        master; without the exception, the master would show the moved
+        occurrence at its old time: the series is refused."""
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "DTSTART:20260601T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "RECURRENCE-ID:garbage\r\nDTSTART:20260608T120000Z\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "RECURRENCE-ID:20260615T100000Z\r\nDTSTART:20260615T140000Z\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        with pytest.raises(UnstorableCalendarError):
+            self._rebuild(ics)
+
+    @pytest.mark.parametrize(
+        "dates",
+        [
+            "EXDATE:garbage",
+            "EXDATE:20260608T100000Z,garbage",
+            "EXDATE:20260608T100000Z\r\nEXDATE:00000615T100000Z",
+            "RDATE:garbage",
+        ],
+    )
+    def test_refuses_series_with_unreadable_recurrence_dates(self, dates):
+        """Without an EXDATE a cancelled occurrence would come back, without
+        an RDATE an added one would be missing."""
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "DTSTART:20260601T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n"
+            f"{dates}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        with pytest.raises(UnstorableCalendarError):
+            self._rebuild(ics)
+
+    def test_keeps_readable_recurrence_dates(self):
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "DTSTART:20260601T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=5\r\n"
+            "EXDATE:20260608T100000Z,20260615T100000Z\r\n"
+            "EXDATE:20260622T100000Z\r\nRDATE:20260603T100000Z\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "RECURRENCE-ID:20260629T100000Z\r\nDTSTART:20260629T140000Z\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        master, exception = self._rebuild(ics).walk("VEVENT")
+        excluded = [d.dt for exdate in master["EXDATE"] for d in exdate.dts]
+        assert excluded == [
+            datetime(2026, 6, day, 10, tzinfo=timezone.utc) for day in (8, 15, 22)
+        ]
+        assert master["RDATE"].dts[0].dt == datetime(
+            2026, 6, 3, 10, tzinfo=timezone.utc
+        )
+        assert exception["RECURRENCE-ID"].dt == datetime(
+            2026, 6, 29, 10, tzinfo=timezone.utc
+        )
+
+    def test_add_event_refuses_unstorable_calendar(self):
+        """Nothing is written and the user is told why."""
+        service = CalDAVService(url="https://caldav.example.com/home/")
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "DTSTART:20260601T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n"
+            "EXDATE:garbage\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        with (
+            mock.patch.object(service, "_request") as request,
+            pytest.raises(CalDAVError, match="cannot be stored"),
+        ):
+            service.add_event(ics, calendar_id="https://caldav.example.com/cal/")
+        request.assert_not_called()
+
+    def test_drops_unreadable_and_repeated_dates(self):
+        """An unreadable DTEND/DTSTAMP is dropped, a second DTSTART is
+        ignored, and the output reads back."""
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:garbage\r\n"
+            "DTSTART:20260601T100000Z\r\nDTSTART:20260602T100000Z\r\n"
+            "DTEND:99999999T999999Z\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        event = self._rebuild(ics).walk("VEVENT")[0]
+        assert event["DTSTART"].dt == datetime(2026, 6, 1, 10, tzinfo=timezone.utc)
+        assert "DTEND" not in event
+        assert isinstance(event["DTSTAMP"].dt, datetime)
+        reparsed = ICalendar.from_ical(self._rebuild(ics).to_ical())
+        assert isinstance(reparsed.walk("VEVENT")[0]["DTSTART"].dt, datetime)
+
+    def test_dtstamp_fallback_is_a_utc_datetime(self):
+        """A date-only LAST-MODIFIED cannot be a DTSTAMP (RFC 5545
+        §3.8.7.2): CREATED is used, in UTC."""
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTART:20260601T100000Z\r\n"
+            "LAST-MODIFIED;VALUE=DATE:20260101\r\n"
+            "CREATED:20260501T000000Z\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        stamp = self._rebuild(ics).walk("VEVENT")[0]["DTSTAMP"].dt
+        assert stamp == datetime(2026, 5, 1, 0, tzinfo=timezone.utc)
+        assert stamp.utcoffset().total_seconds() == 0
 
     def test_preserves_referenced_vtimezone(self):
         """VTIMEZONE blocks whose TZID is referenced by a kept event's
@@ -1727,7 +2889,7 @@ class TestScheduleAgentClient:
             "END:VEVENT\r\nEND:VCALENDAR\r\n"
         )
         cal = ICalendar.from_ical(ics)
-        CalDAVService._set_schedule_agent_client(cal)
+        set_schedule_agent_client(cal)
         organizer = cal.walk("VEVENT")[0].get("ORGANIZER")
         assert organizer.params.get("SCHEDULE-AGENT") == "CLIENT"
 
@@ -1740,7 +2902,7 @@ class TestScheduleAgentClient:
         )
         cal = ICalendar.from_ical(ics)
         # Must not raise.
-        CalDAVService._set_schedule_agent_client(cal)
+        set_schedule_agent_client(cal)
 
 
 class TestParseColor:
@@ -2483,6 +3645,75 @@ class TestCheckConflictsPerIdentity:
         )
         assert result["existing_partstats"] == {"user@example.com": "TENTATIVE"}
 
+    @pytest.mark.parametrize(
+        "dates",
+        [
+            "DTSTART:garbage\r\nDTEND:20260601T110000Z",
+            "DTSTART:00000101T000000Z\r\nDTEND:20260601T110000Z",
+            "DTSTART:20260601T100000Z\r\nDTSTART:20260601T103000Z\r\n"
+            "DTEND:20260601T110000Z",
+            "DTSTART:20260601T100000Z\r\nDTEND;VALUE=PERIOD:20260601T100000Z/PT1H",
+        ],
+    )
+    def test_event_with_unusable_date_is_skipped(self, dates):
+        """A stored event whose date cannot be read is left out, and the
+        other conflicts are still returned."""
+        broken = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:broken@example.com\r\n"
+            f"{dates}\r\nSUMMARY:Broken\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        valid = self._ics("valid@example.com", "20260601T100000Z", "20260601T110000Z")
+        service = self._service(
+            [{"id": "cal", "name": "Cal", "owner_email": None}],
+            {"cal": [broken, valid]},
+        )
+        result = service.check_conflicts(
+            start=datetime(2026, 6, 1, 10, tzinfo=timezone.utc),
+            end=datetime(2026, 6, 1, 11, tzinfo=timezone.utc),
+            attendee_email="user@example.com",
+        )
+        assert [c["summary"] for c in result["conflicts"]] == ["Shared invite"]
+
+    def test_event_without_end_and_all_day_event(self):
+        """No DTEND is fine, and an all-day event is flagged as such."""
+        no_end = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:a@example.com\r\nDTSTART:20260601T100000Z\r\n"
+            "SUMMARY:No end\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        all_day = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:b@example.com\r\nDTSTART;VALUE=DATE:20260601\r\n"
+            "DTEND;VALUE=DATE:20260602\r\nSUMMARY:All day\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        service = self._service(
+            [{"id": "cal", "name": "Cal", "owner_email": None}],
+            {"cal": [no_end, all_day]},
+        )
+        result = service.check_conflicts(
+            start=datetime(2026, 6, 1, 10, tzinfo=timezone.utc),
+            end=datetime(2026, 6, 1, 11, tzinfo=timezone.utc),
+            attendee_email="user@example.com",
+        )
+        assert result["conflicts"] == [
+            {
+                "summary": "No end",
+                "start": "2026-06-01T10:00:00+00:00",
+                "end": None,
+                "all_day": False,
+                "calendar_name": "Cal",
+            },
+            {
+                "summary": "All day",
+                "start": "2026-06-01",
+                "end": "2026-06-02",
+                "all_day": True,
+                "calendar_name": "Cal",
+            },
+        ]
+
 
 # ---------------------------------------------------------------------------
 # respond_to_event: per-calendar owner_email targeting
@@ -2521,11 +3752,12 @@ class TestRespondToEventOwnerTargeting:
         service.list_calendars = lambda **_kw: calendars  # type: ignore[method-assign]
         captured = {}
 
-        def _fake_put(url, ics_data):
+        def _fake_put(url, _uid, ics_data):
             captured["url"] = url
             captured["ics"] = ics_data
 
-        service._put_event = _fake_put  # type: ignore[method-assign]
+        service._create_event = _fake_put  # type: ignore[method-assign]
+        service._find_by_uid = lambda *_a: iter(())  # type: ignore[method-assign]
         return service, captured
 
     def test_uses_calendar_owner_when_on_attendee_list(self):
@@ -3429,6 +4661,7 @@ def _run_apply_reply_task(apply_reply_results, retries=0, **kwargs):
     return service.apply_reply
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_retries_a_transient_caldav_error():
     apply_reply = _run_apply_reply_task(
         [
@@ -3439,11 +4672,13 @@ def test_apply_reply_task_retries_a_transient_caldav_error():
     assert apply_reply.call_count == 2
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_does_not_retry_a_permanent_caldav_error():
     apply_reply = _run_apply_reply_task([CalDAVError("forbidden", status_code=403)])
     assert apply_reply.call_count == 1
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_does_not_give_the_url_of_a_failure(caplog):
     error = CalDAVError("PUT http://caldav.example/alice/event.ics", status_code=403)
     service = mock.Mock()
@@ -3468,6 +4703,7 @@ def test_apply_reply_task_does_not_give_the_url_of_a_failure(caplog):
     assert "caldav.example" not in str(result)
 
 
+@pytest.mark.django_db()
 @pytest.mark.parametrize(
     "error",
     [ConnectionInterrupted(connection=None), RedisConnectionError("down")],
@@ -3497,6 +4733,7 @@ def _lock_key(uid="event-1", organizer="user@example.com"):
     )
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_holds_a_lock_for_the_event():
     key = _lock_key(organizer="organizer@example.com")
     seen = []
@@ -3522,6 +4759,7 @@ def test_apply_reply_lock_is_for_one_event():
     assert _lock_key("event-1") != _lock_key("event-1", "other@example.com")
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_keeps_the_lock_of_another_task():
     key = _lock_key()
 
@@ -3537,6 +4775,7 @@ def test_apply_reply_task_keeps_the_lock_of_another_task():
         cache.delete(key)
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_retries_after_its_time_limit():
     apply_reply = _run_apply_reply_task(
         [SoftTimeLimitExceeded(), {"applied": True, "reason": "applied"}]
@@ -3544,6 +4783,7 @@ def test_apply_reply_task_retries_after_its_time_limit():
     assert apply_reply.call_count == 2
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_tries_again_later_while_the_lock_is_busy(settings):
     settings.CELERY_TASK_ALWAYS_EAGER = False
     key = _lock_key()
@@ -3572,6 +4812,7 @@ def test_apply_reply_task_tries_again_later_while_the_lock_is_busy(settings):
     assert kwargs["retries"] == 3
 
 
+@pytest.mark.django_db()
 def test_apply_reply_task_stops_when_the_lock_stays_busy(settings):
     settings.CELERY_TASK_ALWAYS_EAGER = False
     key = _lock_key()
@@ -3593,6 +4834,7 @@ def test_apply_reply_task_stops_when_the_lock_stays_busy(settings):
     assert requeue.call_count == 0
 
 
+@pytest.mark.django_db()
 def test_eager_apply_reply_task_waits_for_the_lock(settings):
     settings.CELERY_TASK_ALWAYS_EAGER = True
     key = _lock_key()
@@ -3798,16 +5040,28 @@ class TestApplyReplyInboundE2E:
         "symbols, expected",
         [
             # Another domain signed the message and the From domain has no
-            # DMARC policy. The message shows as verified, but the From address
-            # is not proven.
+            # DMARC policy.
             (
                 {"R_DKIM_ALLOW": {"options": ["attacker.example:s=mail"]}},
                 "NEEDS-ACTION",
             ),
             ({"R_DKIM_ALLOW": {"options": ["corp.example:s=mail"]}}, "ACCEPTED"),
+            # DMARC passes with SPF only: no aligned signature.
             (
                 {
                     "R_DKIM_ALLOW": {"options": ["esp.example:s=mail"]},
+                    "DMARC_POLICY_ALLOW": {"score": -0.5},
+                },
+                "NEEDS-ACTION",
+            ),
+            # A subdomain signed the message: DMARC must pass too.
+            (
+                {"R_DKIM_ALLOW": {"options": ["mail.corp.example:s=mail"]}},
+                "NEEDS-ACTION",
+            ),
+            (
+                {
+                    "R_DKIM_ALLOW": {"options": ["mail.corp.example:s=mail"]},
                     "DMARC_POLICY_ALLOW": {"score": -0.5},
                 },
                 "ACCEPTED",
@@ -3865,9 +5119,10 @@ class TestApplyReplyInboundE2E:
                 {"DMARC_NA": {"options": ["No domain in From header"]}},
                 "NEEDS-ACTION",
             ),
-            # No DMARC result, for example after a DNS failure.
+            # The DMARC lookup of rspamd fails.
+            ({"inbound_auth": "rspamd"}, {"DMARC_DNSFAIL": {}}, "NEEDS-ACTION"),
+            # No DMARC result.
             ({"inbound_auth": "rspamd"}, {}, "NEEDS-ACTION"),
-            ({"inbound_auth": "native"}, {}, "NEEDS-ACTION"),
             ({}, {}, "NEEDS-ACTION"),
         ],
     )
@@ -3896,6 +5151,57 @@ class TestApplyReplyInboundE2E:
         assert self._partstat(calendar_url, uid) == expected
 
     @pytest.mark.parametrize(
+        "spam_config, dmarc_lookup, expected",
+        [
+            ({"inbound_auth": "native"}, [[]], "ACCEPTED"),
+            ({"inbound_auth": "native"}, [["v=DMARC1; p=none"]], "ACCEPTED"),
+            ({"inbound_auth": "native"}, [["v=DMARC1; p=reject"]], "NEEDS-ACTION"),
+            (
+                {"inbound_auth": "native"},
+                ServfailError("_dmarc.corp.example", "TXT"),
+                "NEEDS-ACTION",
+            ),
+            # The shadow mode has a DMARC result, the mode in use has none.
+            (
+                {"inbound_auth": "rspamd", "inbound_auth_shadow": "native"},
+                [[]],
+                "NEEDS-ACTION",
+            ),
+        ],
+    )
+    def test_unverified_reply_in_native_mode(
+        self,
+        settings,
+        mailbox,
+        caldav_channel,
+        radicale_with_calendar,
+        spam_config,
+        dmarc_lookup,
+        expected,
+    ):
+        settings.CALDAV_ITIP_REPLY_ENABLED = True
+        settings.SPAM_CONFIG = spam_config
+        calendar_url, put_event = radicale_with_calendar
+        uid = "e2e-native@example.com"
+        self._seed(put_event, uid, str(mailbox))
+
+        # One lookup only: the result comes from the evaluation that gave the
+        # verdict.
+        with (
+            mock.patch(
+                "core.mda.dmarc.dmarc_txt_values", side_effect=dmarc_lookup
+            ) as lookup,
+            mock.patch(
+                "core.mda.spam.call_rspamd",
+                return_value=("no action", None, {"symbols": {}}),
+            ),
+        ):
+            self._deliver(str(mailbox), uid)
+
+        lookup.assert_called_once_with("_dmarc.corp.example")
+        assert self._partstat(calendar_url, uid) == expected
+
+    @pytest.mark.parametrize(
         "second_from", ["attendee@corp.example", "other@corp.example"]
     )
     def test_reply_with_two_from_headers_does_not_apply(
@@ -3911,10 +5217,16 @@ class TestApplyReplyInboundE2E:
         )
 
         # The DMARC result of a domain without a DMARC record. Without the
-        # check of the From headers, the reply would apply.
-        with mock.patch(
-            "core.mda.spam.call_rspamd",
-            return_value=("no action", None, {"symbols": {"DMARC_NA": {}}}),
+        # check of the From headers, the reply would apply. The MTA endpoint
+        # refuses a second From; let it through to test the check behind it.
+        with (
+            mock.patch(
+                "core.mda.spam.call_rspamd",
+                return_value=("no action", None, {"symbols": {"DMARC_NA": {}}}),
+            ),
+            mock.patch(
+                "core.api.viewsets.inbound.mta.header_refusal", return_value=None
+            ),
         ):
             self._deliver(str(mailbox), uid, eml=eml)
 

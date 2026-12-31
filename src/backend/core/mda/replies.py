@@ -149,9 +149,18 @@ def compute_reply_threading(
 # ────────────────────────────────────────────────────────────────────
 
 
-def _body_content(part: dict[str, Any]) -> str:
-    """Read the ``content`` of a JMAP ``EmailBodyPart``."""
-    return part.get("content", "") if isinstance(part, dict) else ""
+WITHHELD_QUOTE = "[This part of the message could not be read safely.]"
+
+
+def _body_content(part: dict[str, Any], *, is_html: bool = False) -> str:
+    """Read the ``content`` of a JMAP ``EmailBodyPart``. A part the parser
+    withheld is quoted as ``WITHHELD_QUOTE``, not as nothing."""
+    if not isinstance(part, dict):
+        return ""
+    content = part.get("content", "")
+    if not content and part.get("isEncodingProblem"):
+        return f"<p>{WITHHELD_QUOTE}</p>" if is_html else WITHHELD_QUOTE
+    return content
 
 
 def _attach_utc_if_naive(dt: datetime) -> datetime:
@@ -159,6 +168,37 @@ def _attach_utc_if_naive(dt: datetime) -> datetime:
     if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def _parse_quote_date(value: str) -> datetime | None:
+    """Parse the original ``sentAt`` for the quote header, or None.
+
+    ``sentAt`` is ISO 8601 (JMAP); RFC 2822 is accepted too. The sender's
+    offset is kept, as mail clients do in quote headers.
+    """
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        pass
+    try:
+        return parsedate_to_datetime(value)
+    except (ValueError, TypeError, IndexError, OverflowError):
+        return None
+
+
+def _format_quote_date(value: datetime) -> str | None:
+    """RFC 5322 form of ``value`` for the quote header, or None.
+
+    An offset with seconds (``+05:30:15``, ISO only) has no RFC 5322 form:
+    such a date is shown in UTC. None if that falls out of range.
+    """
+    value = _attach_utc_if_naive(value)
+    if value.utcoffset().total_seconds() % 60:
+        try:
+            value = value.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            return None
+    return format_datetime(value)
 
 
 def _embed_original_message(
@@ -194,20 +234,13 @@ def _embed_original_message(
     # ``Message`` model where ``sent_at`` is already a ``datetime``.
     orig_date = original_message.get("sentAt") or ""
 
-    date_str = ""
     if isinstance(orig_date, datetime):
-        date_str = format_datetime(_attach_utc_if_naive(orig_date))
+        parsed_dt = orig_date
     elif isinstance(orig_date, str) and orig_date:
-        try:
-            parsed_dt = parsedate_to_datetime(orig_date)
-        except (ValueError, TypeError, IndexError):
-            parsed_dt = None
-        if parsed_dt:
-            date_str = format_datetime(parsed_dt)
-        else:
-            date_str = orig_date
+        parsed_dt = _parse_quote_date(orig_date)
     else:
-        date_str = "an unknown date"
+        parsed_dt = None
+    date_str = (parsed_dt and _format_quote_date(parsed_dt)) or "an unknown date"
 
     header_text = ""
     if is_forward:
@@ -281,7 +314,7 @@ def _embed_original_message(
         if original_message.get("htmlBody"):
             html_body_list = original_message["htmlBody"]
             first_html = html_body_list[0] if html_body_list else None
-            orig_html = _body_content(first_html) if first_html else ""
+            orig_html = _body_content(first_html, is_html=True) if first_html else ""
 
         nested_html = f"""
         <blockquote data-type="quote-separator">

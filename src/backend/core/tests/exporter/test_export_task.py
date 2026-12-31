@@ -1601,7 +1601,11 @@ def test_line_breaking_characters_in_labels_become_spaces():
     assert imported_flags == {"is_unread": True}
 
 
-@pytest.mark.parametrize("continuation", [b" , Trash, Starred, secret", b"\t, Spam"])
+@pytest.mark.parametrize(
+    "continuation",
+    # The parser reads a lone CR at the start of a line as a space.
+    [b" , Trash, Starred, secret", b"\t, Spam", b"\r, Trash, Starred"],
+)
 @pytest.mark.parametrize("line_end", [b"\n", b"\r\n"])
 def test_leading_continuation_line_cannot_extend_injected_headers(
     continuation, line_end
@@ -1632,11 +1636,89 @@ def test_unread_sent_and_drafts_stay_unread(flags):
     assert imported_flags["is_unread"] is True
 
 
-def test_strip_stale_headers_lone_cr_is_a_line_break():
-    """The parser splits header lines on a lone CR too: a header behind one
-    is a header, and must be stripped like any other."""
+def test_strip_stale_headers_lone_cr_is_text():
+    """The parser reads a lone CR as text: what follows one is part of the
+    header's value, which is kept whole."""
     raw = b"Subject: x\rX-Gmail-Labels: Trash, Starred\nFrom: a@example.com\n\nbody\n"
-    assert _strip_stale_headers(raw) == b"Subject: x\rFrom: a@example.com\n\nbody\n"
+    assert _strip_stale_headers(raw) == raw
+    _, (_, imported_flags) = reimport_flags(raw, is_unread=False)
+    assert imported_flags == {"is_unread": False}
+
+
+@pytest.mark.parametrize("end", [b"", b"\r", b"\n", b"\r\n"])
+def test_strip_stale_headers_keeps_a_message_of_lone_cr_lines(end):
+    """One header to the parser: stripping it would drop the body."""
+    raw = b"From: a@example.com\rX-Gmail-Labels: Trash\r\rbody" + end
+    assert _strip_stale_headers(raw) == raw
+
+
+def test_strip_stale_headers_renames_a_stale_header_of_lone_cr_lines():
+    """The bytes are kept, under a name that is not read again."""
+    raw = b"X-Gmail-Labels: Trash,\r\rbody"
+    assert _strip_stale_headers(raw) == b"X-Stale-" + raw
+    _, (imported_labels, imported_flags) = reimport_flags(raw, is_unread=False)
+    assert imported_labels == set()
+    assert imported_flags == {"is_unread": False}
+
+
+def test_strip_stale_headers_drops_a_cr_led_fold_of_a_stripped_header():
+    raw = b"X-Gmail-Labels: Inbox\n\r, Trash, Starred\nSubject: x\n\nbody\n"
+    assert _strip_stale_headers(raw) == b"Subject: x\n\nbody\n"
+    _, (imported_labels, imported_flags) = reimport_flags(
+        raw, is_unread=False, labels=["mine"]
+    )
+    assert imported_labels == {"mine"}
+    assert imported_flags == {"is_unread": False}
+
+
+@pytest.mark.parametrize(
+    ("raw", "stripped"),
+    [
+        # The parser skips an mbox line or one that is no field, with the
+        # folds under it, and reads the fields after it.
+        (
+            b"Subject: s\nStatus: RO\nFrom x\n fold\n\rcr\n\nbody\n",
+            b"Subject: s\nFrom x\n fold\n\rcr\n\nbody\n",
+        ),
+        (
+            b"Subject: s\nno field\nStatus: RO\n\nbody\n",
+            b"Subject: s\nno field\n\nbody\n",
+        ),
+        (b"no field\nStatus: RO\n\nbody\n", b"no field\n\nbody\n"),
+        # With no empty line, the parser reads the message from a first line
+        # that is no field as body: an empty line keeps it so.
+        (b"no field\nStatus: RO\n", b"\nno field\nStatus: RO\n"),
+        (b" fold\nno field\r\nStatus: RO", b"\r\nno field\r\nStatus: RO"),
+        (b"From x\nno field", b"From x\n\nno field"),
+        # A lone CR before the colon is a space to the parser.
+        (b"Status\r: RO\nSubject: s\n\nbody\n", b"Subject: s\n\nbody\n"),
+    ],
+)
+def test_strip_stale_headers_reads_lines_as_the_parser(raw, stripped):
+    assert _strip_stale_headers(raw) == stripped
+
+
+@pytest.mark.parametrize(
+    ("raw", "body"),
+    [
+        (b"Subject: s\nno field\nX-Gmail-Labels: Trash, Starred\n\nbody\n", "body\n"),
+        (b"no field\nX-Gmail-Labels: Trash\n", "no field\nX-Gmail-Labels: Trash\n"),
+    ],
+)
+def test_a_line_that_is_no_field_hides_no_stale_header(raw, body):
+    """Under the injected headers, the parser skips a line that is no field
+    and reads the fields after it, unless the message was all body."""
+    exported, (imported_labels, imported_flags) = reimport_flags(raw, is_unread=True)
+    assert imported_labels == set()
+    assert imported_flags == {"is_unread": True}
+    parsed = parse_email(exported)
+    assert parsed["bodyValues"][parsed["textBody"][0]["partId"]]["value"] == body
+
+
+def test_strip_stale_headers_two_lone_crs_do_not_end_the_headers():
+    """The parser reads the headers after "\\r\\r": they are stripped too."""
+    raw = b"Subject: x\r\rY: z\nX-Gmail-Labels: Trash, Starred\n\nbody\n"
+    assert _strip_stale_headers(raw) == b"Subject: x\r\rY: z\n\nbody\n"
     _, (_, imported_flags) = reimport_flags(raw, is_unread=False)
     assert imported_flags == {"is_unread": False}
 

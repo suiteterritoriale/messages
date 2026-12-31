@@ -182,7 +182,7 @@ full reindex (`search_reindex --all`).
 by the scheduled drains, the management command, and the deferrer:
 
 - Prefetches `accesses`, `messages → sender`, and `messages → recipients →
-  contact` in one pass to avoid N+1 queries.
+  correspondent` in one pass to avoid N+1 queries.
 - Iterates threads with `iterator(chunk_size=OPENSEARCH_BULK_CHUNK_SIZE)`
   (default `50`) to cap memory usage on large result sets and bound the
   per-request payload sent to the cluster.
@@ -224,8 +224,8 @@ All commands live under `src/backend/core/management/commands/` and run via
 |---------|---------|
 | `search_index_create` | Create the index if it does not exist. Idempotent. |
 | `search_index_delete [--force]` | Delete the index. Prompts for confirmation unless `--force` is given. |
-| `search_reindex --all [--async] [--recreate-index]` | Reindex every thread. Streams progress by chunk when run synchronously. |
-| `search_reindex --mailbox <uuid> [--async]` | Reindex all threads visible to one mailbox. |
+| `search_reindex --all [--async] [--recreate-index] [--from-date <date>]` | Reindex every thread. Streams progress by chunk when run synchronously. |
+| `search_reindex --mailbox <uuid> [--async] [--from-date <date>]` | Reindex all threads visible to one mailbox. |
 | `search_reindex --thread <uuid> [--async]` | Reindex a single thread and its messages. |
 
 `--async` dispatches the work to Celery and returns the task ID; without it,

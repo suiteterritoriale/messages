@@ -231,6 +231,27 @@ describe("TextHelper", () => {
         });
     });
 
+    describe("renderLinks, trailing punctuation", () => {
+        it.each([
+            ["https://e.example/a.", "https://e.example/a", "."],
+            ["https://e.example/a_(b)", "https://e.example/a_(b)", ""],
+            ["https://e.example/a_(b)).", "https://e.example/a_(b)", ")."],
+            ["https://e.example/((a)))", "https://e.example/((a))", ")"],
+            ["https://e.example/(a.)", "https://e.example/(a", ".)"],
+        ])("ends the link of %s", (text, url, trailing) => {
+            const html = render(TextHelper.renderLinks([text]));
+            expect(html).toContain(`href="${url}"`);
+            expect(html.endsWith(`${url}</a>${trailing}`)).toBe(true);
+        });
+
+        it.each([".", "(", ")", ".a"])("reads a URL ending with a long run of %j without freezing", (unit) => {
+            const start = performance.now();
+            render(TextHelper.renderLinks([`https://e.example/${"(".repeat(100_000)}${unit.repeat(100_000)}a`]));
+            render(TextHelper.renderLinks([`https://e.example/${"(".repeat(100_000)}${unit.repeat(100_000)}`]));
+            expect(performance.now() - start).toBeLessThan(1000);
+        });
+    });
+
     describe("chaining renderMentions then renderLinks", () => {
         it("should render both mentions and links", () => {
             const html = render(

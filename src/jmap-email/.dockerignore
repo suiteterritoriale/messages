@@ -1,0 +1,10 @@
+# Also read for the backend build, which copies this folder as its
+# ``jmap-email`` context.
+.venv/
+dist/
+__pycache__/
+*.py[cod]
+.coverage
+.hypothesis/
+.pytest_cache/
+.ruff_cache/

@@ -6,7 +6,7 @@ downstream: it returns a clean address or raises ``AddressError``, nothing
 else, and what it returns is safe to log, to send to the MDA and to put in a
 header.
 
-Run with: make fuzz-mta-in-py
+Run with: make fuzz-mta-in
 """
 
 from __future__ import annotations

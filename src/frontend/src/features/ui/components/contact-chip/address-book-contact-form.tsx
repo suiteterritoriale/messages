@@ -26,7 +26,7 @@ export const AddressBookContactForm = ({ contact, avatar, email, onClose }: Addr
     const remember = useRememberAddressBookContact();
     // A name made of the address would only hide it in Contacts.
     const [name, setName] = useState(
-        () => MailHelper.isNameMadeUp(contact.name, contact.email) ? "" : (contact.name ?? "")
+        () => MailHelper.isNameMadeUp(contact.name, contact.email) ? "" : (MailHelper.displayName(contact.name) ?? "")
     );
     const notify = (type: "info" | "error", message: string) => addToast(
         <ToasterItem type={type}>

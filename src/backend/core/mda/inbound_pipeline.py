@@ -18,10 +18,11 @@ live in ``dispatch_webhooks.py`` behind ``UserWebhookStep``. The
 pipeline only sees the uniform ``Step → Decision`` interface.
 """
 
-# pylint: disable=broad-exception-caught
+# pylint: disable=broad-exception-caught, too-many-lines
 
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -32,6 +33,7 @@ from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
 
+from jmap_email import single_from_address
 from jmap_email.types import JmapEmail
 
 from core import enums, models
@@ -45,7 +47,10 @@ from core.mda.inbound_auth import (
     get_inbound_auth_mode,
     trusted_arc_sealers,
 )
+from core.mda.sender_trust.backends.base import SenderTrust
+from core.mda.sender_trust.backends.local import LocalSenderTrustBackend
 from core.services.thread_events import assign_users
+from core.signals import _schedule_thread_reindex
 
 logger = logging.getLogger(__name__)
 
@@ -84,9 +89,8 @@ class InboundContext:  # pylint: disable=too-many-instance-attributes
     is_spam: Optional[bool] = None
 
     # Sparse pipeline record written to ``Message.postmark`` at finalize time.
-    # Steps add flat keys ("auth", "processing", ...) rather than prepending
-    # X-StMsg-* to the bytes, so the ingest blob is reused untouched. Empty on
-    # the happy path (finalize stores NULL, not {}).
+    # Steps add flat keys ("auth", "processing", ...), so the ingest blob is
+    # reused untouched. Empty on the happy path (finalize stores NULL, not {}).
     postmark: Dict[str, Any] = field(default_factory=dict)
 
     # Labels webhook receivers have asked us to attach to the thread.
@@ -141,9 +145,22 @@ class InboundContext:  # pylint: disable=too-many-instance-attributes
     # See ``dmarc_checked``.
     dmarc_checked: bool = False
 
-    # Populated by ``rspamd_step`` so ``inbound_auth_step`` can reuse
-    # the symbols (DKIM/DMARC verdicts) without a second HTTP call.
+    # rspamd's ``/checkv2`` answer, set once ``ensure_rspamd`` ran and shared by
+    # the ``rspamd`` step and the inbound-auth check (auth mode "rspamd", for
+    # the DKIM/DMARC symbols).
+    rspamd_called: bool = False
+    rspamd_action: Optional[str] = None
+    rspamd_error: Optional[str] = None
     rspamd_result: Optional[Dict[str, Any]] = None
+
+    # Set once ``ensure_inbound_auth`` ran: the auth verdict is computed at most
+    # once, by a ``sender_trust`` rule or else by the ``inbound_auth`` step.
+    auth_checked: bool = False
+
+    # Set by a rule with action ``inbox`` (e.g. a trusted sender): the ``rspamd``
+    # step still scans the message, and turns a Junk verdict into a "likely
+    # spam" banner unless the antivirus raised it.
+    keep_out_of_junk: bool = False
 
     # ARC relay-trust result, computed at most once by ``ensure_arc`` and
     # shared by the arc step (RETRY-on-dnsfail), the ``arc`` spam rules, and
@@ -221,10 +238,16 @@ def _make_arc_step(spam_config: Dict[str, Any]) -> Step:
     """Hold (RETRY) a message whose *trusted* ARC seal we couldn't verify.
 
     Only a populated ``trusted_arc_sealers`` allowlist is an enforcement
-    posture: there, a DNS lookup that didn't complete (timeout / SERVFAIL /
-    NXDOMAIN / empty) for a message *claiming* one of our trusted sealers is
-    indeterminate, not forged — so we hold it for retry rather than fail open
-    (deliver it unverified) or fail closed (drop it).
+    posture: there, a DNS lookup that didn't complete (a timeout or SERVFAIL)
+    for a message *claiming* one of our trusted sealers is indeterminate, not
+    forged, so we hold it for retry rather than fail open (deliver it
+    unverified) or fail closed (drop it).
+
+    A *settled* answer is not held: NXDOMAIN, NODATA, a name that cannot be
+    formed, and a selector publishing no key record all come back from
+    ``arc_dns_txt`` as "no key", so the chain fails into a definite
+    ``untrusted`` verdict straight away. Only the outstanding-lookup case
+    reaches the hold below.
 
     Once the hold exceeds ``DEFERRAL_MAX_AGE`` we stop giving the message the
     benefit of the doubt: a seal claiming one of our sealers whose key never
@@ -275,6 +298,13 @@ def _make_hardcoded_rules_step(spam_config: Dict[str, Any]) -> Step:
     rules = spam_config.get("rules") or []
     # Only pay the ARC verification cost when a rule actually needs it.
     needs_arc = any(isinstance(r, dict) and r.get("arc_verdict") for r in rules)
+    if not get_inbound_auth_mode(spam_config) and any(
+        isinstance(r, dict) and r.get("sender_trust") for r in rules
+    ):
+        logger.warning(
+            "sender_trust rule without inbound_auth: no sender can be "
+            "authenticated, so every sender is unknown. Set inbound_auth."
+        )
 
     def hardcoded_rules(ctx: InboundContext) -> Decision:
         if ctx.is_spam is not None:
@@ -284,7 +314,15 @@ def _make_hardcoded_rules_step(spam_config: Dict[str, Any]) -> Step:
         # and matches nothing).
         if needs_arc and ctx.arc is None and not _is_widget(ctx):
             ensure_arc(ctx, spam_config)
-        verdict = spam.check_hardcoded_rules(ctx.parsed_email, spam_config, arc=ctx.arc)
+        verdict = spam.check_hardcoded_rules(
+            ctx.parsed_email,
+            spam_config,
+            arc=ctx.arc,
+            # Cached: several ``sender_trust`` rules share one lookup.
+            sender_trust=functools.cache(
+                functools.partial(_lookup_sender_trust, ctx, spam_config)
+            ),
+        )
         if verdict == "drop":
             logger.info(
                 "Spam rule 'drop' on inbound message %s — discarding",
@@ -295,18 +333,38 @@ def _make_hardcoded_rules_step(spam_config: Dict[str, Any]) -> Step:
             ctx.is_spam = True
         elif verdict == "ham":
             ctx.is_spam = False
+        elif verdict == "inbox":
+            ctx.keep_out_of_junk = True
         return Decision.CONTINUE
 
     hardcoded_rules.name = "hardcoded_rules"
     return hardcoded_rules
 
 
+def ensure_rspamd(ctx: InboundContext, spam_config: Dict[str, Any]) -> None:
+    """Call rspamd at most once per attempt and record its answer on ``ctx``.
+
+    A failure is recorded like an answer: a second call could succeed and
+    contradict what a ``sender_trust`` rule concluded from the first one, and
+    would double the timeout paid during an outage.
+    """
+    if ctx.rspamd_called:
+        return
+    ctx.rspamd_called = True
+    ctx.rspamd_action, ctx.rspamd_error, ctx.rspamd_result = spam.call_rspamd(
+        ctx.raw_data, spam_config, envelope=ctx.inbound_message.envelope
+    )
+
+
+# Symbol of rspamd's antivirus module (its ``clamav`` default, used in
+# production). That module forces ``reject`` whatever the spam score.
+RSPAMD_ANTIVIRUS_SYMBOL = "CLAM_VIRUS"
+
+
 def _make_rspamd_step(spam_config: Dict[str, Any]) -> Step:
     """Rspamd as a step.
 
-    Maps the rspamd action onto a pipeline decision. Always caches the full
-    ``rspamd_result`` dict on the context — ``inbound_auth_step`` reuses the
-    symbols (DKIM/DMARC) without a second HTTP call. The full action set
+    Maps the rspamd action onto a pipeline decision. The full action set
     (https://docs.rspamd.com/configuration/metrics/):
 
     * ``no action`` → deliver (is_spam=False).
@@ -323,6 +381,14 @@ def _make_rspamd_step(spam_config: Dict[str, Any]) -> Step:
     * ``discard`` → rspamd asks us to accept-and-silently-drop (blackhole, no
       bounce). Honour it as DROP — the message is consumed, nothing created.
 
+    A message an ``inbox`` rule matched (``ctx.keep_out_of_junk``, e.g. from a
+    sender the mailbox trusts) is not sent to Junk over its spam score:
+    ``quarantine`` / ``reject`` are downgraded to an inbox delivery flagged
+    ``postmark["spam"] = "likely"``. A known correspondent's account can be
+    compromised, so only that Junk verdict is lifted: a ``reject`` of the
+    antivirus (``RSPAMD_ANTIVIRUS_SYMBOL``) still goes to Junk, and the other
+    actions (``discard``, the deferrals, the flags) still apply.
+
     An rspamd *error* never fails open: we don't deliver mail that couldn't be
     spam-checked. The step RETRYs, so the message is held; if the outage lasts
     past ``DEFERRAL_MAX_AGE`` it is force-delivered flagged rather than
@@ -332,24 +398,19 @@ def _make_rspamd_step(spam_config: Dict[str, Any]) -> Step:
 
     def rspamd(ctx: InboundContext) -> Decision:
         if ctx.is_spam is not None:
-            # Spam verdict already decided — but we still might want
-            # rspamd's symbols for inbound_auth. The auth step has its
-            # own fallback so we can cheaply skip rspamd entirely here.
             return Decision.CONTINUE
-        action, err, result = spam.call_rspamd(
-            ctx.raw_data, spam_config, envelope=ctx.inbound_message.envelope
-        )
-        if err:
+        ensure_rspamd(ctx, spam_config)
+        if ctx.rspamd_error:
             # Don't fail open — hold for retry rather than deliver
             # unchecked. A sustained outage is bounded by the deferral
             # window (the message is then delivered flagged).
             logger.warning(
                 "rspamd error on inbound message %s: %s (holding for retry)",
                 ctx.inbound_message.id,
-                err,
+                ctx.rspamd_error,
             )
             return Decision.RETRY
-        ctx.rspamd_result = result
+        action = ctx.rspamd_action
         if action is None:
             # rspamd not configured — no opinion, leave the verdict undecided.
             return Decision.CONTINUE
@@ -383,52 +444,176 @@ def _make_rspamd_step(spam_config: Dict[str, Any]) -> Step:
         # Junk only for the high-confidence isolate actions; everything else
         # (no action, the flagged-but-delivered actions above, unknown) is
         # delivered to the inbox.
-        ctx.is_spam = action in ("quarantine", "reject")
+        is_spam = action in ("quarantine", "reject")
+        if is_spam and ctx.keep_out_of_junk:
+            symbols = (ctx.rspamd_result or {}).get("symbols") or {}
+            if RSPAMD_ANTIVIRUS_SYMBOL in symbols:
+                logger.info(
+                    "rspamd '%s' on inbound message %s comes from the antivirus "
+                    "— kept in Junk despite a rule",
+                    action,
+                    ctx.inbound_message.id,
+                )
+            else:
+                logger.info(
+                    "rspamd '%s' on inbound message %s kept out of Junk by a "
+                    "rule — delivering to the inbox flagged",
+                    action,
+                    ctx.inbound_message.id,
+                )
+                ctx.postmark["spam"] = "likely"
+                is_spam = False
+        ctx.is_spam = is_spam
         return Decision.CONTINUE
 
     rspamd.name = "rspamd"
     return rspamd
 
 
-def _make_inbound_auth_step(spam_config: Dict[str, Any]) -> Step:
-    """DKIM / DMARC verdict via ``check_inbound_authentication``.
+def _inbound_auth_verdict(
+    ctx: InboundContext,
+    spam_config: Dict[str, Any],
+    mode: str,
+    native: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Return the sender-auth verdict of ``mode`` for the message.
 
-    Reuses ``ctx.rspamd_result`` if populated; otherwise calls rspamd
-    itself when ``auth_mode='rspamd'``. On a verdict, records it in
-    ``ctx.postmark["auth"]`` (structured, off the bytes) so the ingest blob
-    is reused untouched; ``get_stmsg_headers`` surfaces it downstream.
+    Reuses the rspamd answer and the ARC result of the other steps.
+    """
+    if mode == "rspamd":
+        ensure_rspamd(ctx, spam_config)
+    if mode == "arc" and not _is_widget(ctx):
+        # Share the ARC result with the arc step and rules instead of
+        # letting the auth check recompute it.
+        ensure_arc(ctx, spam_config)
+    return check_inbound_authentication(
+        ctx.raw_data,
+        ctx.parsed_email,
+        spam_config,
+        ctx.rspamd_result,
+        ctx.arc,
+        envelope=ctx.inbound_message.envelope,
+        mode=mode,
+        native=native,
+    )
+
+
+def ensure_inbound_auth(ctx: InboundContext, spam_config: Dict[str, Any]) -> None:
+    """Run the DKIM / DMARC check once and record its verdict.
+
+    A ``sender_trust`` rule needs the verdict before the ``rspamd`` step; the
+    ``inbound_auth`` step computes it for every other message. On a verdict,
+    records it in ``ctx.postmark["auth"]`` (structured, off the bytes) so the
+    ingest blob is reused untouched; ``get_stmsg_headers`` surfaces it
+    downstream. The verdict of an ``inbound_auth_shadow`` mode is only logged.
+    """
+    if ctx.auth_checked:
+        return
+    ctx.auth_checked = True
+    mode = get_inbound_auth_mode(spam_config)
+    native: Dict[str, Any] = {}
+    verdict = _inbound_auth_verdict(ctx, spam_config, mode, native)
+    ctx.from_authenticated = from_is_authenticated(
+        ctx.parsed_email, spam_config, verdict, ctx.rspamd_result, ctx.arc
+    )
+    ctx.dmarc_checked = dmarc_checked(
+        ctx.parsed_email, spam_config, ctx.rspamd_result, ctx.arc, native
+    )
+    shadow_mode = get_inbound_auth_mode(spam_config, key="inbound_auth_shadow")
+    if shadow_mode and shadow_mode != mode:
+        # Evaluated and logged only, to compare backends on real traffic
+        # before switching. Never surfaced, never allowed to break delivery.
+        try:
+            shadow = _inbound_auth_verdict(ctx, spam_config, shadow_mode)
+        except Exception:
+            logger.exception("Shadow inbound auth (%s) errored", shadow_mode)
+        else:
+            logger.info(
+                "Inbound auth shadow: message=%s %s=%s %s=%s%s",
+                ctx.inbound_message.id,
+                mode or "disabled",
+                verdict or "verified",
+                shadow_mode,
+                shadow or "verified",
+                "" if shadow == verdict else " MISMATCH",
+            )
+    if not verdict:
+        # Widget submissions arrive over an unauthenticated web form, so
+        # they carry the "none" baseline even when DKIM/DMARC verification
+        # is disabled instance-wide (which is when ``verdict`` is falsy).
+        if _is_widget(ctx):
+            ctx.postmark["auth"] = "none"
+        return
+    # ``verdict`` is already "none" (unverified), "fail" (forged) or
+    # "weak"; a verified message returns no verdict and leaves ``auth``
+    # absent.
+    ctx.postmark["auth"] = verdict
+
+
+def _make_inbound_auth_step(spam_config: Dict[str, Any]) -> Step:
+    """DKIM / DMARC verdict via ``ensure_inbound_auth``.
+
+    A no-op when a ``sender_trust`` rule already needed the verdict.
     """
 
     def inbound_auth(ctx: InboundContext) -> Decision:
-        if ctx.rspamd_result is None and get_inbound_auth_mode(spam_config) == "rspamd":
-            _, _, ctx.rspamd_result = spam.call_rspamd(
-                ctx.raw_data, spam_config, envelope=ctx.inbound_message.envelope
-            )
-        verdict = check_inbound_authentication(
-            ctx.raw_data, ctx.parsed_email, spam_config, ctx.rspamd_result, ctx.arc
-        )
-        ctx.from_authenticated = from_is_authenticated(
-            ctx.parsed_email, spam_config, verdict, ctx.rspamd_result, ctx.arc
-        )
-        ctx.dmarc_checked = dmarc_checked(
-            ctx.parsed_email, spam_config, ctx.rspamd_result, ctx.arc
-        )
-        if not verdict:
-            # Widget submissions arrive over an unauthenticated web form, so
-            # they carry the "none" baseline even when DKIM/DMARC verification
-            # is disabled instance-wide (which is when ``verdict`` is falsy).
-            if (ctx.inbound_message.envelope or {}).get(
-                "origin"
-            ) == enums.InboundOrigin.WIDGET:
-                ctx.postmark["auth"] = "none"
-            return Decision.CONTINUE
-        # ``verdict`` is already "none" (unverified) or "fail" (forged); a
-        # verified message returns no verdict and leaves ``auth`` absent.
-        ctx.postmark["auth"] = verdict
+        ensure_inbound_auth(ctx, spam_config)
         return Decision.CONTINUE
 
     inbound_auth.name = "inbound_auth"
     return inbound_auth
+
+
+def _lookup_sender_trust(
+    ctx: InboundContext, spam_config: Dict[str, Any]
+) -> Optional[SenderTrust]:
+    """The recipient mailbox's trust in the sender, for ``sender_trust`` rules.
+
+    The From address is sender-chosen, so only an authenticated one can be
+    trusted: ``inbound_auth`` must be enabled and prove that the From domain
+    sent the message (``ctx.from_authenticated``), else the sender is
+    ``UNKNOWN``. A verified verdict alone is not enough: outside native mode it
+    accepts a DKIM signature of any domain when the From domain publishes no
+    DMARC policy, so anyone could pose as such a correspondent. A message
+    without a single From address is ``UNKNOWN`` too.
+
+    Returns ``None``, which matches no rule, when the trust cannot be decided:
+    for a widget submission (unauthenticated by construction, exempt like for
+    ARC rules), when rspamd did not answer the auth check, and on a backend
+    failure, which must never hold or drop the message.
+    """
+    if _is_widget(ctx):
+        return None
+    mode = get_inbound_auth_mode(spam_config)
+    if not mode:
+        return SenderTrust.UNKNOWN
+    if mode == "rspamd":
+        ensure_rspamd(ctx, spam_config)
+        if ctx.rspamd_error:
+            # No answer is no evidence: an ``unknown`` rule must not junk a
+            # correspondent over an rspamd outage, nor the auth check record
+            # its "none" fallback. The ``rspamd`` step holds the message for
+            # retry instead.
+            return None
+    ensure_inbound_auth(ctx, spam_config)
+    if not ctx.from_authenticated:
+        return SenderTrust.UNKNOWN
+    sender = single_from_address(ctx.parsed_email)
+    if sender is None:
+        return SenderTrust.UNKNOWN
+    sender_email = normalize_address(sender["email"])
+    try:
+        return LocalSenderTrustBackend().get_sender_trust(ctx.mailbox, sender_email)
+    except Exception as exc:
+        # Log the exception type only: a backend error message can embed the
+        # sender address.
+        logger.warning(
+            "Sender trust lookup failed on inbound message %s (%s) — "
+            "no sender_trust rule applies",
+            ctx.inbound_message.id,
+            type(exc).__name__,
+        )
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -440,14 +625,17 @@ def build_inbound_pipeline(ctx: InboundContext) -> List[Step]:
     """Standard pipeline for an inbound message.
 
     Order matters:
-      1. Before-spam user webhooks — may DROP, RETRY, or set is_spam.
-      2. ``arc`` — holds (RETRY) a message whose *trusted* ARC seal couldn't
+      1. Before-spam user webhooks: may DROP, RETRY, or set is_spam.
+      2. ``arc``: holds (RETRY) a message whose *trusted* ARC seal couldn't
          be verified due to a DNS failure (only when an allowlist is set).
-      3. ``hardcoded_rules`` — header-match and ``arc`` trust rules per config.
-      4. ``rspamd`` — fills the gap if nothing decided spam yet, and
-         caches symbols for the next step.
-      5. ``inbound_auth`` — DKIM / DMARC verdict, may mutate parsed_email.
-      6. After-spam user webhooks — see the verdict, may override it,
+      3. ``hardcoded_rules``: header-match, ``arc`` and ``sender_trust``
+         rules per config.
+      4. ``rspamd``: fills the gap if nothing decided spam yet, and
+         caches symbols for the next step. An ``inbox`` rule keeps the
+         message out of Junk, unless the antivirus flagged it.
+      5. ``inbound_auth``: DKIM / DMARC verdict, recorded in the postmark
+         (unless a ``sender_trust`` rule already needed it).
+      6. After-spam user webhooks: see the verdict, may override it,
          may add labels, may DROP/RETRY.
     """
     # Imported here to avoid the inbound_pipeline ↔ dispatch_webhooks
@@ -638,17 +826,20 @@ def apply_thread_access_flags(
 ) -> None:
     """Apply per-mailbox flag toggles to the destination ThreadAccess.
 
-    ``mark_starred`` sets ``starred_at`` to now; ``mark_read`` sets
-    ``read_at`` to now. Both are idempotent — re-applying doesn't
-    unstar / unread — and both are no-ops when the corresponding bool
-    is False. The ``ThreadAccess`` row may not exist if the destination
-    mailbox doesn't have one yet (rare: brand-new thread, race with
-    deletion); in that case we log and skip rather than fail delivery.
+    ``mark_starred`` sets ``starred_at`` to now when unset; ``mark_read``
+    moves ``read_at`` forward to now, so the message just delivered is
+    read even in a thread read before. Neither ever unstars or unreads,
+    and both are no-ops when the corresponding bool is False. Each is a
+    conditional UPDATE, so concurrent deliveries cannot move a value back;
+    the thread is reindexed when a value changed. The ``ThreadAccess`` row may
+    not exist if the destination mailbox doesn't have one yet (rare: brand-new
+    thread, race with deletion); in that case we log and skip rather than fail
+    delivery.
     """
     if not (mark_starred or mark_read):
         return
-    access = models.ThreadAccess.objects.filter(thread=thread, mailbox=mailbox).first()
-    if access is None:
+    accesses = models.ThreadAccess.objects.filter(thread=thread, mailbox=mailbox)
+    if not accesses.exists():
         logger.warning(
             "ThreadAccess missing for thread %s / mailbox %s — "
             "skip mark_starred/mark_read",
@@ -656,16 +847,17 @@ def apply_thread_access_flags(
             mailbox.id,
         )
         return
-    update_fields: List[str] = []
     now = timezone.now()
-    if mark_starred and access.starred_at is None:
-        access.starred_at = now
-        update_fields.append("starred_at")
-    if mark_read and access.read_at is None:
-        access.read_at = now
-        update_fields.append("read_at")
-    if update_fields:
-        access.save(update_fields=update_fields)
+    changed = 0
+    if mark_starred:
+        changed += accesses.filter(starred_at__isnull=True).update(starred_at=now)
+    if mark_read:
+        changed += accesses.filter(Q(read_at__isnull=True) | Q(read_at__lt=now)).update(
+            read_at=now
+        )
+    if changed:
+        # An UPDATE sends no post_save: reindex as the ThreadAccess one does.
+        _schedule_thread_reindex(thread.id)
 
 
 def _channels_by_id(channel_ids: List[Any]) -> Dict[Any, models.Channel]:

@@ -13,4 +13,6 @@ export type MessageBodyItem = {
   partId: string;
   type: string;
   content: string;
+  /** Present and true when the part is not shown as the spam filter read it: an empty content is withheld, other text was read in the fallback charset (windows-1252). */
+  isEncodingProblem?: boolean;
 };

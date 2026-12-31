@@ -10,6 +10,7 @@ incomplete output dicts the outbound flow finishes).
 import pytest
 
 from core.mda.replies import (
+    WITHHELD_QUOTE,
     compute_reply_threading,
     forward_subject,
     is_forward_subject,
@@ -175,11 +176,67 @@ class TestMakeReply:
         assert "On" in text and "wrote:" in text
         assert "> How are you?" in text
 
+    @pytest.mark.parametrize(
+        ("sent_at", "expected"),
+        [
+            # ISO sentAt (what the parser emits), sender's offset kept.
+            ("2026-01-01T11:00:00+00:00", "Thu, 01 Jan 2026 11:00:00 +0000"),
+            ("2026-01-01T11:00:00+16:00", "Thu, 01 Jan 2026 11:00:00 +1600"),
+            ("2026-01-01T11:00:00-23:59", "Thu, 01 Jan 2026 11:00:00 -2359"),
+            ("2026-01-01T11:00:00", "Thu, 01 Jan 2026 11:00:00 +0000"),
+            ("9999-12-31T23:59:59-05:00", "Fri, 31 Dec 9999 23:59:59 -0500"),
+            # RFC 2822 still accepted.
+            ("Thu, 01 Jan 2026 11:00:00 +0200", "Thu, 01 Jan 2026 11:00:00 +0200"),
+            # An offset with seconds has no RFC 5322 form: shown in UTC.
+            ("2026-01-01T11:00:00+05:30:15", "Thu, 01 Jan 2026 05:29:45 +0000"),
+            ("0001-01-01T00:00:00+00:00:01", "an unknown date"),
+            # Unusable: a placeholder, not the raw value.
+            ("not a date\r\nInjected: x", "an unknown date"),
+            ("Thu, 01 Jan 99999 11:00:00 +0000", "an unknown date"),
+        ],
+    )
+    def test_quote_header_date(self, sent_at, expected):
+        """The quote header shows a formatted date, never the raw value."""
+        original = {
+            "subject": "Original",
+            "from": [{"name": "Bob", "email": "bob@example.com"}],
+            "sentAt": sent_at,
+            "textBody": [{"partId": "1", "content": "How are you?"}],
+        }
+        text = make_reply(original, "Reply")["textBody"][0]["content"]
+        assert f"On {expected}, " in text
+        assert "Injected" not in text
+
     def test_skips_threading_when_parent_id_malformed(self):
         """A bad parent id means no In-Reply-To and no References."""
         reply = make_reply({"subject": "Hi", "messageId": ["bad id@example.com"]}, "x")
         assert reply.get("inReplyTo") is None
         assert reply.get("references") is None
+
+    @pytest.mark.parametrize("make", [make_reply, make_forward])
+    def test_a_withheld_part_is_quoted_as_such(self, make):
+        """The parser withheld it (``isEncodingProblem``, no content): the
+        quote says so instead of showing nothing."""
+        withheld = {"partId": "1", "content": "", "isEncodingProblem": True}
+        original = {
+            "subject": "Original",
+            "from": [{"name": "Bob", "email": "bob@example.com"}],
+            "textBody": [withheld],
+            "htmlBody": [withheld],
+        }
+        result = make(original, "Reply", "<p>Reply</p>")
+        assert WITHHELD_QUOTE in result["textBody"][0]["content"]
+        assert f"<p>{WITHHELD_QUOTE}</p>" in result["htmlBody"][0]["content"]
+
+    def test_text_read_in_the_fallback_charset_is_quoted(self):
+        """Shown to the user, so quoted as shown."""
+        original = {
+            "subject": "Original",
+            "textBody": [{"partId": "1", "content": "café", "isEncodingProblem": True}],
+        }
+        text = make_reply(original, "Reply")["textBody"][0]["content"]
+        assert "> café" in text
+        assert WITHHELD_QUOTE not in text
 
     def test_include_original_false_drops_the_quote(self):
         """When ``include_original=False`` the quote block is omitted."""

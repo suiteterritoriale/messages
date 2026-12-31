@@ -2,22 +2,25 @@
 
 # pylint: disable=broad-exception-caught
 
+import datetime
 import hashlib
 import logging
 import re
 import uuid
 from contextlib import contextmanager, nullcontext
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import connection, transaction
 from django.db.utils import Error as DjangoDbError
 from django.utils import timezone
 
 from jmap_email import (
-    first_address_email,
-    first_address_name,
+    find_headers,
     first_msgid,
+    parse_date,
     sent_at_to_datetime,
+    single_from_address,
 )
 from jmap_email.types import JmapEmail
 
@@ -29,7 +32,8 @@ from core.ai.utils import (
     is_ai_summary_enabled,
     is_auto_labels_enabled,
 )
-from core.mda.addresses import normalize_address
+from core.mda.addresses import UNKNOWN_SENDER, normalize_address
+from core.mda.inbound_auth import VERDICT_FORGED, VERDICT_UNVERIFIED, VERDICT_WEAK
 from core.services.importer.labels import (
     compute_labels_and_flags,
 )
@@ -43,6 +47,22 @@ MINIMUM_MESSAGES_FOR_SUMMARY = 3  # Minimum number of messages to trigger summar
 # blob-cohort locks (see core.services.tiered_storage) so the two never
 # collide in Postgres' single global advisory-lock keyspace.
 _ADVISORY_LOCK_CLASSID_INBOUND = 0x696E626E  # 'inbn' in ASCII
+
+
+def stored_subject(parsed_email: JmapEmail) -> str | None:
+    """The subject as stored on a message or thread: cut to the column."""
+    subject = parsed_email.get("subject")
+    return subject[:255] if subject else subject
+
+
+def _correspondent_name(name: str | None) -> str | None:
+    """Name for a correspondent: the display name cut to fit the column, or
+    none, never the local part of the address. Uncut, a longer name fails
+    validation and the sender falls back to ``UNKNOWN_SENDER``."""
+    if not name:
+        return None
+    max_length = models.Correspondent._meta.get_field("name").max_length  # noqa: SLF001
+    return name[:max_length]
 
 
 @contextmanager
@@ -76,17 +96,82 @@ def inbound_mailbox_lock(mailbox_id: uuid.UUID):
         yield
 
 
+# Leading noise a client adds to a subject without changing the topic: a
+# reply/forward prefix, or a mailing list's ``[tag]``. RFC 8621 3 asks for
+# both to be stripped before comparing, "ignoring white space".
+#
+# Prefixes are matched by shape, not from a list of words: every locale has
+# its own (AW, SV, VS, RIF, RES, Odp, YNT, TR, WG, ENC...). Outlook ignores
+# any prefix of three letters or fewer ending in a colon; that covers almost
+# all of them, and the few longer ones in use are listed. Numbered forms
+# ("Re[2]:") come from Lotus and older Outlook.
+#
+# Over-stripping is cheap: threading also needs a shared Message-ID, so a
+# subject that happens to start with "Bug:" can at worst join a thread it
+# already claims to belong to. Under-stripping splits a real thread.
+_SUBJECT_NOISE_RE = re.compile(
+    r"^\s*(?:"
+    r"\[[^\]]{1,40}\]"  # [List-Tag]
+    r"|(?:antwort|doorst|antw|[^\W\d_]{1,3})"  # prefix word, longest first
+    # Optional "[2]" counter, then the colon. One "\s*" on each side of the
+    # counter, never two in a row: those would backtrack quadratically.
+    r"\s*(?:\[\d+\]\s*)?:"
+    r")\s*",
+    re.IGNORECASE,
+)
+# Real subjects carry a handful of prefixes; past this, the rest stays.
+_MAX_SUBJECT_NOISE_PASSES = 10
+
+
 def _canonicalize_subject(subject: str | None) -> str:
-    """Strip leading ``Re:`` / ``Fwd:`` (and i18n variants) for thread match."""
-    # ``\s*`` after the colon, not ``\s+``: mobile clients regularly send
-    # "Re:subject" with no space, and a prefix left in place makes two
-    # messages of the same conversation compare as different subjects.
-    return re.sub(
-        r"^((re|fwd|fw|rep|tr|rép)\s*:\s*)+",
-        "",
-        (subject or "").lower(),
-        flags=re.IGNORECASE,
-    ).strip()
+    """Reduce a subject to the topic two messages must share to be threaded.
+
+    Case is folded with ``str.lower()``: a subject is prose, not an identity,
+    so "RÉUNION" and "réunion" are one topic. Internal whitespace collapses.
+
+    Never strips to nothing (RFC 5256 2.1 keeps the last non-empty form):
+    otherwise every all-noise subject ("Re:", "[dev]") would equal every
+    other, and equal a message with no subject at all.
+    """
+    # Repeated because prefixes and list tags interleave: "Re: [dev] Fwd: x".
+    # Bounded: each pass rescans the subject, and a sender-built subject of
+    # thousands of "a:" would otherwise cost seconds of CPU per message.
+    stripped = " ".join((subject or "").lower().split())
+    for _ in range(_MAX_SUBJECT_NOISE_PASSES):
+        shorter = " ".join(_SUBJECT_NOISE_RE.sub("", stripped).split())
+        if not shorter or shorter == stripped:
+            break
+        stripped = shorter
+    return stripped
+
+
+# ``postmark["auth"]`` verdict -> level. An absent verdict is verified (or
+# ``inbound_auth`` disabled, which cannot tell).
+_VERDICT_LEVEL = {
+    VERDICT_FORGED: enums.ThreadingSenderAuth.FORGED,
+    VERDICT_UNVERIFIED: enums.ThreadingSenderAuth.UNVERIFIED,
+    # Signed by the domain, with a key we do not trust: no better than unsigned.
+    VERDICT_WEAK: enums.ThreadingSenderAuth.UNVERIFIED,
+}
+# Worst to best: a message may thread when its level ranks at least as high as
+# the configured minimum.
+_LEVEL_RANK = {
+    enums.ThreadingSenderAuth.FORGED: 0,
+    enums.ThreadingSenderAuth.UNVERIFIED: 1,
+    enums.ThreadingSenderAuth.VERIFIED: 2,
+}
+
+
+def sender_may_thread(sender_auth: str | None) -> bool:
+    """Whether a message with this ``postmark["auth"]`` may join a thread.
+
+    Threading places a message by headers the sender chose (a Message-ID is
+    no secret), so it is only as trustworthy as the From.
+    ``MESSAGES_THREADING_MIN_SENDER_AUTH`` sets the weakest level allowed.
+    """
+    level = _VERDICT_LEVEL.get(sender_auth, enums.ThreadingSenderAuth.VERIFIED)
+    minimum = settings.MESSAGES_THREADING_MIN_SENDER_AUTH
+    return _LEVEL_RANK[level] >= _LEVEL_RANK[minimum]
 
 
 def _parent_messages(mime_ids: list[str], mailbox: models.Mailbox):
@@ -102,9 +187,16 @@ def _parent_messages(mime_ids: list[str], mailbox: models.Mailbox):
 
 
 def find_thread_for_message(
-    parsed_email: JmapEmail, mailbox: models.Mailbox
+    parsed_email: JmapEmail,
+    mailbox: models.Mailbox,
+    sender_auth: str | None = None,
 ) -> models.Thread | None:
     """Attempt to find the existing thread an incoming message belongs to.
+
+    ``sender_auth`` is the ``postmark["auth"]`` verdict: a message below
+    ``MESSAGES_THREADING_MIN_SENDER_AUTH`` always starts a new thread
+    (``sender_may_thread``), because the headers below are sender-chosen.
+    Importers pass nothing, which counts as verified.
 
     Two levels of evidence, strongest first:
 
@@ -121,6 +213,13 @@ def find_thread_for_message(
     imported and then kept in sync over SMTP must be threaded by one rule,
     otherwise the same conversation splits differently on each path.
     """
+    if not sender_may_thread(sender_auth):
+        logger.info(
+            "Not threading a message whose sender auth is %s: starting a new thread",
+            sender_auth,
+        )
+        return None
+
     in_reply_to = first_msgid(parsed_email.get("inReplyTo"))
     references = [
         ref for ref in (parsed_email.get("references") or []) if ref != in_reply_to
@@ -143,12 +242,7 @@ def find_thread_for_message(
 def _create_thread(parsed_email: JmapEmail, mailbox: models.Mailbox) -> models.Thread:
     """Create a new thread."""
 
-    # Truncate subject to 255 characters if it exceeds max_length
-    thread_subject = parsed_email.get("subject")
-    if thread_subject and len(thread_subject) > 255:
-        thread_subject = thread_subject[:255]
-
-    thread = models.Thread.objects.create(subject=thread_subject)
+    thread = models.Thread.objects.create(subject=stored_subject(parsed_email))
     # Create a thread access for the sender mailbox
     models.ThreadAccess.objects.create(
         thread=thread,
@@ -197,7 +291,7 @@ def _record_transport_security(postmark: dict, envelope: dict) -> None:
     this is only what a list view or a query needs.
 
     ``"tls": "unknown"`` when the message came through an MTA that did not
-    say (no ``tls_version`` key: the deprecated Postfix image, or an mta-in
+    say (no ``tls_version`` key: the removed Postfix image, or an mta-in
     older than this field). Not ``"none"``, which would be a claim, and not
     nothing, which a reader takes for "fine".
 
@@ -214,6 +308,69 @@ def _record_transport_security(postmark: dict, envelope: dict) -> None:
         postmark["tls"] = "none"
     elif version in _OLD_TLS_VERSIONS:
         postmark["tls"] = "old"
+
+
+def _sent_at_utc(sent_at) -> datetime.datetime | None:
+    """Parse a JMAP ``sentAt`` into a UTC datetime, or None.
+
+    Python accepts offsets up to ±23:59 but PostgreSQL rejects anything past
+    ±15:59, so the sender's offset is dropped. The instant is unchanged.
+    None when the instant falls outside the years 1-9999 once in UTC
+    (e.g. ``9999-12-31T23:59:59-16:00``).
+    """
+    parsed = sent_at_to_datetime(sent_at)
+    if parsed is None:
+        return None
+    try:
+        return parsed.astimezone(datetime.UTC)
+    except (OverflowError, ValueError):
+        logger.warning("Ignoring out-of-range sentAt %r", sent_at)
+        return None
+
+
+def _received_at_utc(parsed_email: JmapEmail) -> datetime.datetime | None:
+    """The date of the topmost ``Received:`` header in UTC, or None.
+
+    That hop is the one that reached the recipient's own server, which
+    stamped it: the fallback of an import whose ``Date:`` is unusable or in
+    the future (see ``_message_date``).
+    """
+    received = find_headers(parsed_email, "Received")
+    if not received or ";" not in received[0]:
+        return None
+    parsed = parse_date(received[0].rsplit(";", 1)[1].strip())
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.UTC)
+    try:
+        return parsed.astimezone(datetime.UTC)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _message_date(
+    parsed_email: JmapEmail, now: datetime.datetime, *, is_import: bool
+) -> datetime.datetime:
+    """The UTC ``sent_at`` to store for a message, never after ``now``.
+
+    The ``Date:`` when usable and not in the future: a message cannot have
+    been sent after we stored it, and imports copy this value into
+    ``created_at``, which orders threads and sets ``read_at``. Otherwise the
+    delivery time, ``now``. An import is not being delivered now: it falls
+    back on the date its own server received it (topmost ``Received:``)
+    first, so that a forged or broken ``Date:`` in an archive does not make
+    the message the newest of the mailbox. The raw ``Date:`` stays in the
+    blob.
+    """
+    claimed = _sent_at_utc(parsed_email.get("sentAt"))
+    if claimed is not None and claimed <= now:
+        return claimed
+    if is_import:
+        received = _received_at_utc(parsed_email)
+        if received is not None and received <= now:
+            return received
+    return now
 
 
 def _create_message_from_inbound(  # pylint: disable=too-many-arguments
@@ -241,8 +398,9 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
     Returns the created Message on success, or None on failure.
     Callers that only need a boolean can check truthiness of the return value.
 
+    A message names the correspondents it creates, unless it is spam or forged.
     ``sender_authenticated`` tells that the From address is proven: only then
-    may the message name a correspondent the mailbox has no real name for.
+    may the message name a sender the mailbox already has, without a real name.
 
     When ``is_outbound`` is True:
     - ``is_sender`` is forced to True
@@ -311,7 +469,9 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
 
         # --- 3. Find or Create Thread --- #
         try:
-            thread = find_thread_for_message(parsed_email, mailbox)
+            thread = find_thread_for_message(
+                parsed_email, mailbox, sender_auth=(postmark or {}).get("auth")
+            )
             if not thread:
                 thread = _create_thread(parsed_email, mailbox)
 
@@ -365,19 +525,31 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                         "Error adding label %s from channel: %s", tag_id, e
                     )
 
-        # --- 4. Get or Create Sender Correspondent --- #
-        sender_email = first_address_email(parsed_email.get("from"))
-        sender_name = first_address_name(parsed_email.get("from"))
+        # The name of a correspondent shows on every message of the address and
+        # goes in the To of the replies: none is taken from a spam or forged
+        # message, for its sender or its recipients. An imported spam only has
+        # the flag of its folder.
+        takes_names = not (
+            is_spam
+            or message_flags.get("is_spam")
+            or (postmark or {}).get("auth") == VERDICT_FORGED
+        )
 
-        if not sender_email:
+        # --- 4. Get or Create Sender Correspondent --- #
+        # Only a message with exactly one From address has a sender. Picking
+        # one of several would show an author the others may contradict.
+        sender = single_from_address(parsed_email)
+        if sender is None:
             logger.warning(
-                "Inbound message for %s missing 'From' email, using fallback.",
-                recipient_email,
+                "Inbound message for mailbox %s has no single From address, using %s.",
+                mailbox.id,
+                UNKNOWN_SENDER,
             )
-            sender_email = (
-                f"unknown-sender@{mailbox.domain.name}"  # Use recipient's domain
-            )
-            sender_name = sender_name or "Unknown Sender"
+            sender_email = UNKNOWN_SENDER
+            sender_name = "Unknown Sender"
+        else:
+            sender_email = sender["email"]
+            sender_name = (sender["name"] or "") if takes_names else ""
 
         try:
             # Validate sender_email format before saving
@@ -389,7 +561,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                 email=sender_email,
                 mailbox=mailbox,  # Associate correspondent with the recipient mailbox
                 defaults={
-                    "name": sender_name or None,
+                    "name": _correspondent_name(sender_name),
                     "email": sender_email,  # Ensure correct casing is saved
                 },
             )
@@ -400,11 +572,9 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     mailbox.id,
                 )
             # The name a correspondent signs with, unless the mailbox knows
-            # them by another one. Only from a proven sender, on a message
-            # that is not spam: the name shows on every message of the
-            # address and goes in the To of the replies.
-            elif sender_authenticated and not is_spam:
-                sender_correspondent.adopt_name(sender_name)
+            # them by another one. Only from a proven sender.
+            elif sender_authenticated and takes_names:
+                sender_correspondent.adopt_name(_correspondent_name(sender_name))
 
         except ValidationError as e:
             logger.error(
@@ -413,9 +583,8 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                 mailbox.id,
                 e,
             )
-            # Fallback: Use a generic placeholder correspondent if validation fails
-            sender_email = f"invalid-sender@{mailbox.domain.name}"
-            sender_name = "Invalid Sender Address"
+            sender_email = UNKNOWN_SENDER
+            sender_name = "Unknown Sender"
             sender_correspondent, _ = models.Correspondent.objects.get_or_create(
                 email=sender_email,
                 mailbox=mailbox,
@@ -451,13 +620,10 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     mime_id=parent_msg_id, thread=thread
                 ).first()
 
-            # Truncate subject to 255 characters if it exceeds max_length
-            subject = parsed_email.get("subject")
-            if subject and len(subject) > 255:
-                subject = subject[:255]
+            subject = stored_subject(parsed_email)
 
             is_sender = is_outbound or (is_import and is_import_sender)
-            sent_at = sent_at_to_datetime(parsed_email.get("sentAt"))
+            sent_at = _message_date(parsed_email, timezone.now(), is_import=is_import)
 
             # The Blob INSERT and the Message INSERT must commit together
             # so the GC sweep never sees the Blob row without its
@@ -489,7 +655,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     blob=blob,
                     mime_id=first_msgid(parsed_email.get("messageId")) or None,
                     parent=parent_message,
-                    sent_at=(None if is_outbound else (sent_at or timezone.now())),
+                    sent_at=None if is_outbound else sent_at,
                     is_draft=is_outbound,  # Outbound: draft until prepare_outbound_message finalizes
                     is_sender=is_sender,
                     is_trashed=is_trashed,
@@ -501,7 +667,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
             if is_import:
                 # We need to set the created_at field to the date of the message
                 # because the inbound message is not created at the same time as the message is received
-                message.created_at = sent_at or timezone.now()
+                message.created_at = sent_at
                 # Extract flags handled via ThreadAccess (not Message fields)
                 import_is_unread = message_flags.pop("is_unread", True)
                 import_is_starred = message_flags.pop("_starred", False)
@@ -523,7 +689,12 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     ):
                         access.read_at = message.created_at
                         update_fields.append("read_at")
-                    if import_is_starred and access.starred_at is None:
+                    # The latest starred message, as a re-import of a
+                    # duplicate does (core.services.importer.labels).
+                    if import_is_starred and (
+                        access.starred_at is None
+                        or message.created_at > access.starred_at
+                    ):
                         access.starred_at = message.created_at
                         update_fields.append("starred_at")
                     if update_fields:
@@ -548,7 +719,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
             transaction.set_rollback(True)
             return None
 
-    # --- 6. Create Recipient Contacts and Links --- #
+    # --- 6. Create Recipient Correspondents and Links --- #
     # deduplicate recipients
     recipient_types_to_process = []
     for type_choice, type_name in [
@@ -569,7 +740,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
     for recipient_type, recipients_list in recipient_types_to_process:
         for recipient_data in recipients_list:
             email = recipient_data.get("email")
-            name = recipient_data.get("name")
+            name = recipient_data.get("name") if takes_names else None
             if not email:
                 logger.warning(
                     "Skipping recipient with no email address for message %s.",
@@ -585,7 +756,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                     models.Correspondent.objects.get_or_create(
                         email=email,
                         mailbox=mailbox,  # Associate correspondent with the recipient mailbox
-                        defaults={"name": name or None, "email": email},
+                        defaults={"name": _correspondent_name(name), "email": email},
                     )
                 )
                 if created:

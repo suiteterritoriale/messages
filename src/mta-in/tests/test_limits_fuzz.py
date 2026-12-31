@@ -4,7 +4,7 @@ Sessions arrive and leave in any order. An arrival does what
 ``SMTPConnection._admit`` does, every session being idle: the worst case for
 the sources that hold the slots.
 
-Run with: make fuzz-mta-in-py
+Run with: make fuzz-mta-in
 """
 
 from __future__ import annotations

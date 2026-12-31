@@ -9,7 +9,8 @@ import { ThreadMessageBannerItem } from "./thread-message-banners";
 
 /**
  * Banners telling what the message itself went through: trashed, sender
- * authentication, unreadable content, skipped safety checks, suspected spam.
+ * authentication, unreadable content, parts not read safely, skipped safety
+ * checks, suspected spam.
  */
 export const useMessageStateBanners = (message: Message): ThreadMessageBannerItem[] => {
     const { t } = useTranslation();
@@ -21,18 +22,24 @@ export const useMessageStateBanners = (message: Message): ThreadMessageBannerIte
 
     // 'none' = we couldn't verify the sender (missing DKIM, no upstream auth
     // data); 'fail' = explicit DMARC disavowal from the sender's domain, i.e.
-    // almost certainly a forgery.
+    // almost certainly a forgery; 'weak' = the sender's domain signed it, but
+    // with a key too short to trust.
     const senderAuth = message.stmsg_headers?.['sender-auth'];
     // The stored message exists but the server cannot turn it back into
     // content, so every field renders blank.
     const isUnreadable = Boolean(message.stmsg_headers?.['unreadable']);
+    // A part's encoding is damaged or read otherwise by other programs, so
+    // it renders blank (an attachment downloads empty), or its text was read
+    // in a guessed charset.
+    const hasEncodingProblem = Boolean(message.stmsg_headers?.['encoding-problem']);
     // A processing step (a blocking integration/webhook, spam check, …)
     // failed repeatedly, so the message was force-delivered without it once
     // the inbound deferral window expired.
     const processingFailed = Boolean(message.stmsg_headers?.['processing-failed']);
-    // Spam scanning flagged the message as probable spam but below the Junk
-    // threshold, so it was delivered to the inbox with a graded marker
-    // ('possible' < 'likely').
+    // Spam scanning flagged the message as probable spam but delivered it to
+    // the inbox with a graded marker ('possible' < 'likely'): it scored below
+    // the Junk threshold, or a spam rule keeps its sender out of Junk (e.g. a
+    // known correspondent).
     const suspectedSpam = message.stmsg_headers?.['spam'];
 
     const banners: ThreadMessageBannerItem[] = [];
@@ -62,11 +69,25 @@ export const useMessageStateBanners = (message: Message): ThreadMessageBannerIte
             children: <p>{t("This contact's identity could not be verified. Proceed with caution.")}</p>,
         });
     }
+    if (senderAuth === 'weak') {
+        banners.push({
+            key: "weak-sender",
+            type: "warning",
+            children: <p>{t("The sender's domain uses a signing key too weak to prove this message comes from it. Proceed with caution.")}</p>,
+        });
+    }
     if (isUnreadable) {
         banners.push({
             key: "unreadable",
             type: "error",
             children: <p>{t("This message could not be read and cannot be displayed. Its content is still stored and support can retrieve it.")}</p>,
+        });
+    }
+    if (hasEncodingProblem) {
+        banners.push({
+            key: "encoding-problem",
+            type: "warning",
+            children: <p>{t("Part of this message could not be read safely: it may be missing or garbled.")}</p>,
         });
     }
     if (processingFailed) {

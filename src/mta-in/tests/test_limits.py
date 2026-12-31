@@ -2,7 +2,7 @@
 
 Unlike the rest of the suite in this directory, these tests do NOT need a
 running MTA — they exercise the gate object directly. They run via the same
-``test-mta-in-py`` target but skip the SMTP integration fixtures.
+``test-mta-in`` target but skip the SMTP integration fixtures.
 """
 
 from __future__ import annotations

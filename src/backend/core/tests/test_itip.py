@@ -1,6 +1,8 @@
 """Unit tests for inbound iTIP REPLY detection + trust gating (core.mda.itip)."""
 # pylint: disable=missing-function-docstring,missing-class-docstring
 
+from jmap_email import parse_email
+
 from core.mda import itip
 from core.mda.itip import ItipReplyFlag
 
@@ -67,6 +69,10 @@ class TestDecide:
 
     def test_unverified_applied_when_opted_in(self):
         assert itip.decide("none", True) == (True, ItipReplyFlag.UNVERIFIED)
+
+    def test_weak_key_is_no_better_than_unverified(self):
+        assert itip.decide("weak", False) == (False, None)
+        assert itip.decide("weak", True) == (True, ItipReplyFlag.UNVERIFIED)
 
 
 class TestReplyPartstat:
@@ -136,10 +142,22 @@ class TestEvaluateInboundReply:
         parsed["from"].append({"email": "mallory@attacker.example"})
         assert itip.evaluate_inbound_reply(parsed, None, False) == (None, None, None)
 
-    def test_from_with_the_same_address_twice_is_accepted(self):
-        # ``From: Alice@Corp.example <alice@corp.example>`` is common.
+    def test_from_with_the_same_address_twice_rejected(self):
+        """Two mailboxes are two authors, even when they are the same address.
+        ``From: Alice@Corp.example <alice@corp.example>`` is one mailbox: its
+        name is dropped by the parser."""
         parsed = _parsed(REPLY_ICS, "Alice@Corp.example")
         parsed["from"].append({"email": "alice@corp.example"})
+        assert itip.evaluate_inbound_reply(parsed, None, False) == (None, None, None)
+
+    def test_from_whose_name_is_the_address_accepted(self):
+        raw = (
+            b"From: Alice@Corp.example <alice@corp.example>\r\n"
+            b"Subject: Accepted\r\n\r\nx\r\n"
+        )
+        parsed = parse_email(raw)
+        assert parsed["from"] == [{"name": None, "email": "alice@corp.example"}]
+        parsed["bodyStructure"] = _parsed(REPLY_ICS, "")["bodyStructure"]
         _ics, _flag, attendee = itip.evaluate_inbound_reply(parsed, None, False)
         assert attendee == "alice@corp.example"
 

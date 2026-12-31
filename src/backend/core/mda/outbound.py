@@ -1,6 +1,7 @@
 """Handles outbound email delivery logic: composing and sending messages."""
 # pylint: disable=broad-exception-caught, too-many-lines
 
+import datetime
 import json
 import logging
 from typing import Any, Optional
@@ -16,13 +17,19 @@ from jmap_email import (
     ComposeError,
     compose_email,
     find_header,
-    first_address_email,
     parse_email,
+    sent_at_to_datetime,
+    single_from_address,
 )
 
 from core import models
 from core.enums import InboundOrigin, MessageDeliveryStatusChoices
-from core.mda.addresses import address_domain, envelope_address
+from core.mda.addresses import (
+    address_domain,
+    envelope_address,
+    normalize_address,
+    normalize_domain,
+)
 from core.mda.inbound import check_local_recipient, deliver_inbound_message
 from core.mda.inline_images import (
     extract_inline_images_html,
@@ -30,7 +37,12 @@ from core.mda.inline_images import (
 )
 from core.mda.outbound_direct import send_message_via_mx
 from core.mda.replies import is_forward_subject, make_forward, make_reply
-from core.mda.signing import sign_message_dkim, verify_message_dkim
+from core.mda.signing import (
+    DKIMSigningError,
+    DKIMTooManyHeadersError,
+    sign_message_dkim,
+    verify_message_dkim,
+)
 from core.mda.smtp import send_smtp_mail
 from core.mda.utils import compose_options_for, current_sent_at
 from core.services.blob_gc import schedule_for_gc
@@ -46,18 +58,18 @@ from core.utils import ThreadStatsUpdateDeferrer
 logger = logging.getLogger(__name__)
 
 RETRY_INTERVALS = [
-    timezone.timedelta(minutes=15),
-    timezone.timedelta(minutes=30),
-    timezone.timedelta(minutes=45),
-    timezone.timedelta(minutes=60),
-    timezone.timedelta(hours=2),
-    timezone.timedelta(hours=4),
-    timezone.timedelta(hours=8),
-    timezone.timedelta(hours=12),
-    timezone.timedelta(hours=18),
-    timezone.timedelta(hours=24),
-    timezone.timedelta(hours=36),
-    timezone.timedelta(hours=48),
+    datetime.timedelta(minutes=15),
+    datetime.timedelta(minutes=30),
+    datetime.timedelta(minutes=45),
+    datetime.timedelta(minutes=60),
+    datetime.timedelta(hours=2),
+    datetime.timedelta(hours=4),
+    datetime.timedelta(hours=8),
+    datetime.timedelta(hours=12),
+    datetime.timedelta(hours=18),
+    datetime.timedelta(hours=24),
+    datetime.timedelta(hours=36),
+    datetime.timedelta(hours=48),
 ]
 
 
@@ -91,6 +103,26 @@ def validate_mime_size(mime_size: int, message_id: str) -> None:
                 }
             }
         )
+
+
+def _dkim_signing_validation_error(
+    message, exc: DKIMSigningError
+) -> drf.exceptions.ValidationError:
+    """The 400 both send paths raise when an active DKIM key could not sign."""
+    if isinstance(exc, DKIMTooManyHeadersError):
+        return drf.exceptions.ValidationError(
+            {"message": "This message has too many header fields to be signed."}
+        )
+    logger.exception("DKIM signing failed for message %s", message.id)
+    return drf.exceptions.ValidationError(
+        {
+            "message": (
+                "This domain has a DKIM key that could not be used to sign "
+                "the message. Sending unsigned would fail DMARC at the "
+                "recipient, so the message was not sent."
+            )
+        }
+    )
 
 
 def validate_attachments_size(total_size: int, message_id: str) -> None:
@@ -136,6 +168,115 @@ def build_xmailer_value() -> str:
     return settings.MDA_HEADER_XMAILER
 
 
+def sender_domain_is_aligned(message, mailbox) -> bool:
+    """Whether the From domain matches the domain DKIM will sign with.
+
+    DMARC checks the From domain against the signature's ``d=``, which comes
+    from ``mailbox.domain.name``, so a From on another domain goes out
+    misaligned and fails DMARC at every enforcing receiver.
+
+    Compares domains, not owning mailboxes: ``Correspondent.mailbox`` is the
+    address book a correspondent lives in, not the identity it represents, and
+    two mailboxes on one MailDomain align while owning different correspondents.
+
+    A message with no sender, or no address on either side, has nothing to
+    misalign and is reported aligned.
+    """
+    if message.sender_id is None:
+        return True
+    sender = message.sender
+    signing_domain = mailbox.domain.name
+    if not sender.email or not signing_domain:
+        return True
+    return normalize_domain(address_domain(sender.email)) == normalize_domain(
+        signing_domain
+    )
+
+
+def enforce_sender_domain_alignment(message, mailbox) -> None:
+    """Refuse to send a message whose From cannot align with its signature.
+
+    A safety net: no current path reaches it with a misaligned sender. The
+    composed path has already made From the sending mailbox
+    (``_realign_sender_with_sending_mailbox``), and the raw MIME submit
+    endpoint refuses any From but the mailbox itself.
+
+    Gated on ``MESSAGES_DKIM_VERIFY_OUTGOING`` ("our outgoing mail must
+    authenticate"): alignment is the same question as re-verifying the
+    signature, asked earlier. Without the setting this only logs.
+    """
+    if sender_domain_is_aligned(message, mailbox):
+        return
+    sender_domain = normalize_domain(address_domain(message.sender.email))
+    signing_domain = normalize_domain(mailbox.domain.name)
+    logger.error(
+        "Refusing to send message %s: From domain %s but DKIM d=%s (mailbox %s)",
+        message.id,
+        sender_domain,
+        signing_domain,
+        mailbox.id,
+    )
+    if not settings.MESSAGES_DKIM_VERIFY_OUTGOING:
+        return
+    raise drf.exceptions.ValidationError(
+        {
+            "message": (
+                f"This message says it is from {sender_domain} but would be "
+                f"signed for {signing_domain}, so it would fail DMARC at the "
+                "recipient. Send it from a mailbox on the From domain."
+            )
+        }
+    )
+
+
+def _realign_sender_with_sending_mailbox(message, mailbox_sender) -> None:
+    """Make the From the mailbox actually sending, so the signature aligns.
+
+    A draft carries the correspondent of the mailbox it was composed in, while the
+    sending mailbox is chosen at send time (``senderId``) and may be another
+    one the user can send from on the same thread. The sending mailbox wins,
+    on the same domain too: drafting only needs an edit role, so keeping the
+    draft's From would let an editor send as a mailbox they may not send as.
+    Only the composed path may do this: a raw MIME submission carries a From
+    we were not asked to write.
+    """
+    if message.sender_id is not None and normalize_address(
+        message.sender.email or ""
+    ) == normalize_address(str(mailbox_sender)):
+        return
+    sender_correspondent, _created = models.Correspondent.objects.get_or_create(
+        email=str(mailbox_sender),
+        mailbox=mailbox_sender,
+        defaults={
+            "name": (
+                mailbox_sender.own_correspondent.name
+                if mailbox_sender.own_correspondent
+                else ""
+            )
+        },
+    )
+    logger.info(
+        "Message %s sent from mailbox %s: From set to %s",
+        message.id,
+        mailbox_sender.id,
+        sender_correspondent.email,
+    )
+    message.sender = sender_correspondent
+    message.save(update_fields=["sender"])
+
+
+def _quote_sent_at(claimed, stored: datetime.datetime) -> datetime.datetime:
+    """The date to show in the quote header of a reply to a message.
+
+    The sender's own ``Date:`` when it is the instant we stored, which keeps
+    their offset as mail clients show it. Otherwise the stored ``sent_at``,
+    which is in range and not after delivery: a forged future or unreadable
+    ``Date:`` is not quoted.
+    """
+    parsed = sent_at_to_datetime(claimed)
+    return parsed if parsed is not None and parsed == stored else stored
+
+
 def compose_and_sign_mime(
     message: models.Message,
     mailbox: models.Mailbox,
@@ -156,6 +297,10 @@ def compose_and_sign_mime(
     The signature is inserted between the new content and the quoted
     original so recipients see it in the expected position.
     """
+    # 0. From comes from ``message.sender``, the signature from
+    #    ``mailbox.domain``: refuse a pair that cannot align.
+    enforce_sender_domain_alignment(message, mailbox)
+
     # 1. Append signature (before quoting so it sits between reply and quote)
     text_body, html_body, inline_attachments = (
         append_signature_and_extract_inline_images(
@@ -171,6 +316,13 @@ def compose_and_sign_mime(
     # 2. Embed reply/forward quote
     if message.parent:
         parent_parsed = message.parent.get_parsed_data()
+        if parent_parsed and message.parent.sent_at:
+            parent_parsed = {
+                **parent_parsed,
+                "sentAt": _quote_sent_at(
+                    parent_parsed.get("sentAt"), message.parent.sent_at
+                ),
+            }
         if parent_parsed:
             if is_forward_subject(message.subject):
                 nested_data = make_forward(
@@ -373,7 +525,12 @@ def prepare_outbound_message(
                 raw_mime = (
                     f"X-Mailer: {build_xmailer_value()}".encode() + b"\r\n" + raw_mime
                 )
-        signed_mime = _sign_mime(mailbox_sender, raw_mime)
+        # Refused rather than realigned: we did not write this From.
+        enforce_sender_domain_alignment(message, mailbox_sender)
+        try:
+            signed_mime = _sign_mime(mailbox_sender, raw_mime)
+        except DKIMSigningError as exc:
+            raise _dkim_signing_validation_error(message, exc) from exc
         validate_mime_size(len(signed_mime), message.id)
         message.sender_user = user
         with transaction.atomic():
@@ -384,6 +541,10 @@ def prepare_outbound_message(
         return True
 
     # --- Web/API path: compose MIME from text/html body --- #
+
+    # Before anything reads ``message.sender``: the mailbox chosen at send
+    # time signs, so it is the one the From must name.
+    _realign_sender_with_sending_mailbox(message, mailbox_sender)
 
     # TODO: Fetch MIME IDs of "references" from the thread
     # references = message.thread.messages.exclude(id=message.id).order_by("-created_at").all()
@@ -465,6 +626,10 @@ def prepare_outbound_message(
             message.attachments.all().delete()
     except drf.exceptions.ValidationError:
         raise
+    except DKIMSigningError as exc:
+        # Ahead of the broad handler below, which would hide it as a generic
+        # compose failure.
+        raise _dkim_signing_validation_error(message, exc) from exc
     except ComposeError:
         # A draft the composer refuses (unrepresentable address,
         # undecodable attachment) is the caller's to turn into a 4xx —
@@ -548,15 +713,22 @@ def _save_recipient_status(
 
     Only the vanished-row case is absorbed. If the row still exists, the
     write failed for another reason (deadlock, statement timeout, dropped
-    connection) and is re-raised: silently leaving a delivered recipient
-    at a NULL status would hand it to ``retry_messages_task``, which
-    re-enters ``send_message`` and delivers the same email a second time.
+    connection). It is tried once more, since a delivered recipient left at
+    a NULL status is handed to ``retry_messages_task``, which re-enters
+    ``send_message`` and delivers the same email a second time. A second
+    failure is re-raised, for the caller to log as an error.
     """
     try:
         with transaction.atomic():
             recipient.save(update_fields=update_fields)
     except (DatabaseError, ValidationError):
         if models.MessageRecipient.objects.filter(pk=recipient.pk).exists():
+            try:
+                with transaction.atomic():
+                    recipient.save(update_fields=update_fields)
+                return
+            except (DatabaseError, ValidationError):
+                pass
             logger.error(
                 "Failed to persist status %s of recipient row %s of message %s",
                 recipient.delivery_status,
@@ -619,11 +791,17 @@ def send_message(message: models.Message, force_mta_out: bool = False):
                     )
                 return
 
-            if first_address_email(parsed_email.get("from")) != message.sender.email:
+            # Exactly one From, and it is the sender: a receiver may show a
+            # second one as the author of a message we deliver for this one.
+            sender = single_from_address(parsed_email)
+            if sender is None or sender["email"] != message.sender.email:
                 raise ValueError("Mailbox email does not match the raw message sender")
 
-            message.sent_at = timezone.now()
-            message.save(update_fields=["sent_at"])
+            # The first attempt only: a retry must not move the date shown
+            # as sent, nor restart the manual retry age limit.
+            if message.sent_at is None:
+                message.sent_at = timezone.now()
+                message.save(update_fields=["sent_at"])
 
             # Include all recipients in the envelope that have not been delivered yet, including BCC
             envelope_to = {
@@ -797,14 +975,24 @@ def send_message(message: models.Message, force_mta_out: bool = False):
                 if settings.MESSAGES_DKIM_VERIFY_OUTGOING:
                     sender_domain = message.sender.mailbox.domain
 
-                    if not verify_message_dkim(blob_content):
+                    # The signature must be ours: a raw MIME submission may
+                    # carry another domain's valid one, which aligns nothing.
+                    signing_domain = verify_message_dkim(
+                        blob_content,
+                        require_dnssec=settings.MESSAGES_DKIM_VERIFY_OUTGOING_REQUIRE_DNSSEC,
+                    )
+                    if signing_domain is None or normalize_domain(
+                        signing_domain
+                    ) != normalize_domain(sender_domain.name):
                         error_msg = (
                             f"DKIM verification failed for domain {sender_domain.name}"
                         )
                         logger.warning(
-                            "DKIM verification failed for message %s (domain: %s), marking recipients for retry",
+                            "DKIM verification failed for message %s (domain: %s, "
+                            "valid signature from: %s), marking recipients for retry",
                             message.id,
                             sender_domain.name,
+                            signing_domain,
                         )
                         for recipient_email in external_recipients:
                             _mark_delivered(
@@ -1021,7 +1209,7 @@ def send_outbound_email(
                 message_content=mime_data,
                 smtp_username=mta_out_smtp_username,
                 smtp_password=mta_out_smtp_password,
-                smtp_tls_security_level=settings.MTA_OUT_SMTP_TLS_SECURITY_LEVEL,
+                smtp_tls_security_level=settings.MTA_OUT_RELAY_TLS_SECURITY_LEVEL,
             )
         )
 

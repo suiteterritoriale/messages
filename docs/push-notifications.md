@@ -314,7 +314,7 @@ show instead of the sender and subject:
 ## 6. Cooperation with the realtime SSE relay
 
 When the app is **open** and in front of the user, it surfaces the mail on its
-own (today the 30s mailbox poll; the SSE relay when it lands) — a banner for it
+own (today the mailbox poll; the SSE relay when it lands) — a banner for it
 is noise. So no transport alerts while the app holds the foreground, badge
 included.
 - **Native (iOS):** the foreground-presentation handler presents nothing
@@ -326,7 +326,7 @@ included.
 - **Web:** the service worker skips `showNotification` (and the app badge) when
   `clients.matchAll()` reports a focused window **displaying the mailbox the
   message landed in**, read from the window's URL (`/mailbox/{mailboxId}`). A
-  focused window on another mailbox or page still gets the banner: the 30s
+  focused window on another mailbox or page still gets the banner: the mailbox
   poll only refreshes the mailbox being viewed, so nothing else would surface
   the message. This is the one case
   `userVisibleOnly: true` tolerates a silent push — browsers only substitute

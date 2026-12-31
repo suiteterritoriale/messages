@@ -26,6 +26,22 @@ The service is configured via environment variables:
 - `RSPAMD_password`: Password for rspamd API authentication
 - `PORT`: Port on which nginx listens (default: 8010)
 
+## Antivirus
+
+The app offers every MIME part for download, named or not, but rspamd's
+`antivirus` module only scans some of them by default (see
+[docs/spam.md](../../docs/spam.md#antivirus)). Make it scan every part:
+
+```
+# local.d/antivirus.conf
+clamav {
+  # servers, action, ...
+  mime_parts_filter_regex {
+    ANY = ".";
+  }
+}
+```
+
 ## API Usage
 
 The rspamd API is accessible at `http://mpa:8010/_api/checkv2` (internal) or `http://localhost:8918/_api/checkv2` (external).

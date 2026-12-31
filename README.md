@@ -95,8 +95,8 @@ The easiest way to start working on the project is to use [GNU Make](https://www
 $ make bootstrap
 ```
 
-This command builds all required containers, installs dependencies, performs
-database migrations and compiles translations. Later it's a good idea to run
+This command builds all required containers, installs dependencies and performs
+database migrations. Later it's a good idea to run
 `make update` each time you are pulling code from the project repository to avoid
 dependency-related or migration-related issues.
 
@@ -104,7 +104,8 @@ Your Docker services should now be up and running 🎉
 
 You can access the project by going to <http://localhost:8900>.
 
-You will be prompted to log in. The default credentials are:
+You will be prompted to log in. These accounts live in the development Keycloak
+realm; the first login creates the matching user in Messages:
 
 ```
 email: user{1,2,3}@example.local
@@ -137,7 +138,7 @@ When running the project, the following services are available:
 | **Keycloak** | [http://localhost:8902](http://localhost:8902) | Identity provider admin | `admin` / `admin` |
 | **Celery UI** | [http://localhost:8903](http://localhost:8903) | Task queue monitoring | No auth required |
 | **Mailcatcher** | [http://localhost:8904](http://localhost:8904) | Email testing interface | No auth required |
-| **MTA-in (SMTP)** | 8910 | Incoming email server | No auth required |
+| **MTA-in (SMTP)** | 8920 | Incoming email server | No auth required |
 | **PostgreSQL** | 8912 | Database server | `user` / `pass` |
 | **Redis** | 8913 | Cache and message broker | No auth required |
 | **OpenSearch** | 8914 | Search engine | No auth required |
@@ -188,7 +189,7 @@ make start
 # The domain must belong to a MailDomain with oidc_autojoin=True if you want the mailbox created automatically.
 # You can then read it on the frontend at http://localhost:8900/ (login as user1/user1) and reply to it there.
 # The replies will then be sent to the mailcatcher on http://localhost:8904/
-swaks --to=user1@example.local --server localhost:8910
+swaks --to=user1@example.local --server localhost:8920
 
 # Send a test message to the mailcatcher, then read it on http://localhost:8904/
 swaks --to=user1@example.local --server localhost:8917

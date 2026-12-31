@@ -37,6 +37,7 @@ from core.services.identity import keycloak as keycloak_service
 from core.services.importer.channel import merged_state
 from core.services.ssrf import SSRFValidationError, validate_hostname
 from core.services.trashbin import TRASHBIN_SCOPES
+from core.utils import parse_utc_datetime
 
 logger = getLogger(__name__)
 
@@ -60,7 +61,14 @@ class CreateOnlyFieldsMixin:
 
 @extend_schema_field({"type": "object", "additionalProperties": True})
 class ObjectJSONField(serializers.JSONField):
-    """JSONField annotated as ``type: object`` for OpenAPI schema generation."""
+    """JSONField annotated as ``type: object`` for OpenAPI schema generation,
+    refusing any other JSON value (read with ``.get`` afterwards)."""
+
+    def to_internal_value(self, data):
+        value = super().to_internal_value(data)
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Must be a JSON object.")
+        return value
 
 
 class ThreadEventUserSerializer(serializers.Serializer):
@@ -403,6 +411,7 @@ class MailboxSerializer(AbilitiesModelSerializer):
     name = serializers.SerializerMethodField(read_only=True)
     domain_id = serializers.UUIDField(read_only=True)
     role = serializers.SerializerMethodField(read_only=True)
+    count_unread_inbox = serializers.SerializerMethodField(read_only=True)
     count_unread_threads = serializers.SerializerMethodField(read_only=True)
     count_threads = serializers.SerializerMethodField(read_only=True)
     count_delivering = serializers.SerializerMethodField(read_only=True)
@@ -420,6 +429,7 @@ class MailboxSerializer(AbilitiesModelSerializer):
             "is_identity",
             "is_shared",
             "role",
+            "count_unread_inbox",
             "count_unread_threads",
             "count_threads",
             "count_delivering",
@@ -466,6 +476,13 @@ class MailboxSerializer(AbilitiesModelSerializer):
         cache_key = f"_counts_{instance.pk}"
         if not hasattr(self, cache_key):
             counts = instance.thread_accesses.aggregate(
+                # The threads the Inbox folder lists: active ones, minus the
+                # spam the threads list leaves out by default.
+                count_unread_inbox=Count(
+                    "id",
+                    filter=models.ThreadAccess.unread_filter()
+                    & Q(thread__has_active=True, thread__is_spam=False),
+                ),
                 count_unread_threads=Count(
                     "id",
                     filter=models.ThreadAccess.unread_filter(),
@@ -515,8 +532,12 @@ class MailboxSerializer(AbilitiesModelSerializer):
             setattr(self, cache_key, counts)
         return getattr(self, cache_key)
 
+    def get_count_unread_inbox(self, instance) -> int:
+        """Return the number of unread threads in the inbox of the mailbox."""
+        return self._get_cached_counts(instance)["count_unread_inbox"]
+
     def get_count_unread_threads(self, instance) -> int:
-        """Return the number of threads with unread messages in the mailbox."""
+        """Return the number of unread threads in the mailbox, all folders included."""
         return self._get_cached_counts(instance)["count_unread_threads"]
 
     def get_count_threads(self, instance) -> int:
@@ -1002,10 +1023,26 @@ class AttachmentSerializer(serializers.ModelSerializer):
     cid = serializers.CharField(
         read_only=True, allow_null=True, help_text="Content-ID for inline images"
     )
+    isEncodingProblem = serializers.SerializerMethodField(
+        help_text="The content is withheld: it was not read as the spam filter "
+        "read it, and the attachment downloads empty."
+    )
+    isTruncated = serializers.SerializerMethodField(
+        help_text="The content may be incomplete: base64 data following its "
+        "padding is left out."
+    )
 
     def get_sha256(self, obj):
         """Convert binary SHA256 to hex string."""
         return obj.sha256.hex() if obj.sha256 else None
+
+    def get_isEncodingProblem(self, obj) -> bool:  # pylint: disable=invalid-name,unused-argument
+        """An uploaded attachment is stored as given."""
+        return False
+
+    def get_isTruncated(self, obj) -> bool:  # pylint: disable=invalid-name,unused-argument
+        """An uploaded attachment is stored as given."""
+        return False
 
     class Meta:
         model = models.Attachment
@@ -1017,6 +1054,8 @@ class AttachmentSerializer(serializers.ModelSerializer):
             "sha256",
             "created_at",
             "cid",
+            "isEncodingProblem",
+            "isTruncated",
         ]
         read_only_fields = fields
 
@@ -1209,7 +1248,7 @@ class ThreadSerializer(serializers.ModelSerializer):
         """Return the IDs of the thread messages, chronologically ordered."""
         cached = getattr(instance, "_ordered_messages", None)
         if cached is None:
-            cached = instance.messages.order_by("created_at")
+            cached = instance.messages.order_by("created_at", "id")
         return [str(message.id) for message in cached]
 
     @extend_schema_field(serializers.IntegerField())
@@ -1376,6 +1415,12 @@ class MessageBodyItemSerializer(serializers.Serializer):
     partId = serializers.CharField()
     type = serializers.CharField()
     content = serializers.CharField(allow_blank=True)
+    isEncodingProblem = serializers.BooleanField(
+        required=False,
+        help_text="Present and true when the part is not shown as the spam "
+        "filter read it: an empty content is withheld, other text was read in "
+        "the fallback charset (windows-1252).",
+    )
 
     def create(self, validated_data):
         """Do not allow creating instances from this serializer."""
@@ -1464,15 +1509,23 @@ class MessageSerializer(serializers.ModelSerializer):
         """
         return message_snippet(instance.get_parsed_data())
 
+    @staticmethod
+    def _body_parts(instance, field):
+        """The parser's body parts, without its per-part ``_ext``."""
+        return [
+            {k: v for k, v in part.items() if k != "_ext"}
+            for part in instance.get_parsed_field(field) or []
+        ]
+
     @extend_schema_field(MessageBodyItemSerializer(many=True))
     def get_textBody(self, instance):  # pylint: disable=invalid-name
         """Return the list of text body parts (JMAP style)."""
-        return instance.get_parsed_field("textBody") or []
+        return self._body_parts(instance, "textBody")
 
     @extend_schema_field(MessageBodyItemSerializer(many=True))
     def get_htmlBody(self, instance):  # pylint: disable=invalid-name
         """Return the list of HTML body parts (JMAP style)."""
-        return instance.get_parsed_field("htmlBody") or []
+        return self._body_parts(instance, "htmlBody")
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_draftBody(self, instance):  # pylint: disable=invalid-name
@@ -1515,6 +1568,9 @@ class MessageSerializer(serializers.ModelSerializer):
                         "type": attachment["type"],
                         "cid": attachment.get("cid"),
                         "sha256": attachment.get("sha256"),
+                        "isEncodingProblem": bool(attachment.get("isEncodingProblem")),
+                        "isTruncated": "Base64DataAfterPaddingDefect"
+                        in attachment.get("_ext", {}).get("defects", ()),
                     }
                 )
             return stripped_attachments
@@ -2045,7 +2101,7 @@ class MailboxAdminSerializer(serializers.ModelSerializer):
         many=True, read_only=True
     )  # accesses is the related_name
     can_reset_password = serializers.BooleanField(read_only=True)
-    # ``Mailbox.own_correspondent`` is ``SET_NULL, null=True`` — an alias mailbox (or
+    # ``Mailbox.own_correspondent`` is ``SET_NULL, null=True``: an alias mailbox (or
     # one whose correspondent was deleted) has none, so the nested field must be nullable.
     contact = CorrespondentSerializer(
         source="own_correspondent", read_only=True, allow_null=True
@@ -2878,8 +2934,19 @@ class ChannelSerializer(CreateOnlyFieldsMixin, serializers.ModelSerializer):
 
     def validate_settings(self, value):
         """Validate settings, including tags if present."""
+        # Read with ``.get`` by the authentication and the webhooks.
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Must be a JSON object.")
         if not value:
             return value
+
+        # Read by ChannelApiKeyAuthentication: absent, null or "" for no
+        # expiry, anything else unreadable counts as expired.
+        expires_at = value.get("expires_at")
+        if expires_at not in (None, "") and parse_utc_datetime(expires_at) is None:
+            raise serializers.ValidationError(
+                {"expires_at": "Must be a valid ISO 8601 datetime."}
+            )
 
         tags = value.get("tags", [])
         if not tags:

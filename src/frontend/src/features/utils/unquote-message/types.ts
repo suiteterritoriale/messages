@@ -12,10 +12,13 @@ export interface CustomHandler {
   /** CSS selector to find potential quote elements */
   selector: string;
   /**
+   * Called for each element matched by the selector, in document order.
    * @param matchedElement - An element matched by the selector
+   * @param visited - Kept between these calls, for a handler to take the same
+   * elements only once
    * @returns An array of elements to remove/wrap
    */
-  detect?: (matchedElement: HTMLElement) => HTMLElement[];
+  detect?: (matchedElement: HTMLElement, visited: Set<HTMLElement>) => HTMLElement[];
 }
 
 export type UnquoteMode = "remove" | "wrap";

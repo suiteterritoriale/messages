@@ -978,7 +978,7 @@ class TestBlobDedup:
         thread = factories.ThreadFactory()
         factories.ThreadAccessFactory(mailbox=mailbox_a, thread=thread)
         factories.ThreadAccessFactory(mailbox=mailbox_b, thread=thread)
-        # Correspondent owned by B so it survives the deletion of A — the test
+        # Correspondent owned by B so it survives the deletion of A: the test
         # is specifically about the Blob lifecycle, not Correspondent cascade.
         correspondent = factories.CorrespondentFactory(mailbox=mailbox_b)
         original_content = b"shared message body" * 30

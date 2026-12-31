@@ -6,6 +6,7 @@ import { Correspondent } from "@/features/api/gen/models";
 import { Icon } from "@/features/ui/components/icon";
 import { ContactPopover } from "./contact-popover";
 import { DateHelper } from "@/features/utils/date-helper";
+import MailHelper from "@/features/utils/mail-helper";
 import clsx from "clsx";
 
 
@@ -15,7 +16,7 @@ export type ContactChipDeliveryStatus = {
     timestamp: string | null;
     message: string | null;
 }
-type ContactChipSenderStatus = 'unverified' | 'forged';
+type ContactChipSenderStatus = 'unverified' | 'weak' | 'forged';
 
 export type ContactChipDeliveryAction = {
     label: string;
@@ -39,11 +40,12 @@ export const ContactChip = ({ contact, status, displayOnlyEmail = false, display
 
     // Get delivery status info for popover (only if status is an object, not a sender status)
     const deliveryStatusInfo = status instanceof Object ? status : undefined;
+    const name = MailHelper.displayName(contact.name);
 
     const chipContent = (
         <div className={clsx(["contact-chip", className])} {...props}>
             <button type="button" ref={popoverTriggerRef} className="contact-chip__content" onClick={() => setIsPopoverOpen(open => !open)}>
-                {status === 'unverified' && (
+                {(status === 'unverified' || status === 'weak') && (
                     <Icon name="warning" type={IconType.OUTLINED} size={IconSize.SMALL} className="contact-chip__icon contact-chip__icon--warning" />
                 )}
                 {status === 'forged' && (
@@ -58,9 +60,9 @@ export const ContactChip = ({ contact, status, displayOnlyEmail = false, display
                 {status instanceof Object && status.status === 'cancelled' && (
                     <Icon name="cancel" type={IconType.FILLED} size={IconSize.SMALL} className="contact-chip__icon contact-chip__icon--muted" />
                 )}
-                {(!displayOnlyEmail && (contact.name || isUser)) ? (
+                {(!displayOnlyEmail && (name || isUser)) ? (
                     <>
-                        <strong className="contact-chip__identity-name">{isUser ? t('You') : contact.name}</strong>{' '}
+                        <strong className="contact-chip__identity-name">{isUser ? t('You') : name}</strong>{' '}
                         {!displayOnlyFullName && (
                             <span className="contact-chip__identity-email">&lt;{contact.email}&gt;</span>
                         )}
@@ -79,7 +81,7 @@ export const ContactChip = ({ contact, status, displayOnlyEmail = false, display
                 deliveryStatus={deliveryStatusInfo}
                 deliveryActions={deliveryActions}
                 isUser={isUser}
-                isUntrustedSender={status === 'forged' || status === 'unverified'}
+                isUntrustedSender={status === 'forged' || status === 'unverified' || status === 'weak'}
             />
         </div>
     );
@@ -87,6 +89,13 @@ export const ContactChip = ({ contact, status, displayOnlyEmail = false, display
     if (status === 'unverified') {
         return (
             <Tooltip content={t("This contact's identity could not be verified. Proceed with caution.")}>
+                {chipContent}
+            </Tooltip>
+        );
+    }
+    if (status === 'weak') {
+        return (
+            <Tooltip content={t("The sender's domain uses a signing key too weak to prove this message comes from it. Proceed with caution.")}>
                 {chipContent}
             </Tooltip>
         );

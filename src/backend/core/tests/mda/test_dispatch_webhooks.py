@@ -44,6 +44,7 @@ from core.mda.inbound_pipeline import (
     DEFERRAL_MAX_AGE,
     Decision,
     InboundContext,
+    apply_thread_access_flags,
 )
 from core.mda.inbound_tasks import (
     process_inbound_message_task,
@@ -398,8 +399,9 @@ class TestBuildJmapEmail:
 
     def test_attachments_stripped_of_parser_extensions(self):
         """Attachment parts keep their JMAP metadata but drop the
-        parser's ``content`` bytes and ``sha256`` extension — neither is
-        strict JMAP, and raw bytes aren't JSON-serialisable."""
+        parser's ``content`` bytes and its ``sha256``, ``isEncodingProblem``
+        and ``defects`` extensions: none is strict JMAP, and raw bytes aren't
+        JSON-serialisable."""
         parsed = {
             "subject": "x",
             "from": [{"email": "a@x"}],
@@ -424,6 +426,8 @@ class TestBuildJmapEmail:
                     "cid": "img1",
                     "content": b"\x89PNG\r\n",
                     "sha256": "deadbeef",
+                    "isEncodingProblem": True,
+                    "_ext": {"defects": ["InvalidBase64Defect"]},
                 },
             ],
         }
@@ -436,6 +440,8 @@ class TestBuildJmapEmail:
         # Project extensions are stripped — bytes never travel in the body.
         assert "content" not in email["attachments"][0]
         assert "sha256" not in email["attachments"][0]
+        assert "isEncodingProblem" not in email["attachments"][0]
+        assert "_ext" not in email["attachments"][0]
         assert email["attachments"][0]["blobId"] is None
 
 
@@ -2578,7 +2584,7 @@ class TestPipelineRetry:
     ):
         """Past the 48h window a still-failing blocking webhook stops
         holding: the message is delivered (never dropped), stamped
-        ``X-StMsg-Processing-Failed``, and forced to the inbox so the
+        ``postmark["processing"]``, and forced to the inbox so the
         warning banner is actually seen."""
         mailbox = factories.MailboxFactory()
         raw_data = (
@@ -3054,6 +3060,72 @@ class TestPipelineWebhookFlagActions:
         assert access.starred_at is not None
         assert access.read_at is not None
 
+    def test_mark_read_on_a_thread_read_before(self):
+        """A thread read days ago is read again up to the new message."""
+        access = factories.ThreadAccessFactory()
+        message = factories.MessageFactory(thread=access.thread)
+        old = dj_timezone.now() - timedelta(days=3)
+        starred = dj_timezone.now() - timedelta(days=2)
+        models.ThreadAccess.objects.filter(pk=access.pk).update(
+            read_at=old, starred_at=starred
+        )
+
+        apply_thread_access_flags(
+            access.thread, access.mailbox, mark_starred=True, mark_read=True
+        )
+
+        access.refresh_from_db()
+        assert access.read_at >= message.created_at
+        # Already starred: the date it was starred is kept.
+        assert access.starred_at == starred
+
+    def test_mark_read_never_moves_read_at_back(self):
+        """A pointer already past now (clock skew) is left as is."""
+        access = factories.ThreadAccessFactory()
+        later = dj_timezone.now() + timedelta(seconds=30)
+        models.ThreadAccess.objects.filter(pk=access.pk).update(read_at=later)
+
+        apply_thread_access_flags(
+            access.thread, access.mailbox, mark_starred=False, mark_read=True
+        )
+
+        access.refresh_from_db()
+        assert access.read_at == later
+
+    def test_flag_change_reindexes_thread_after_commit(
+        self, settings, django_capture_on_commit_callbacks
+    ):
+        """The search index carries the read and starred state."""
+        settings.OPENSEARCH_INDEX_THREADS = True
+        access = factories.ThreadAccessFactory()
+        with patch("core.signals.enqueue_thread_reindex") as mock_enqueue:
+            with django_capture_on_commit_callbacks() as callbacks:
+                apply_thread_access_flags(
+                    access.thread, access.mailbox, mark_starred=True, mark_read=True
+                )
+            mock_enqueue.assert_not_called()
+            for callback in callbacks:
+                callback()
+        mock_enqueue.assert_called_once_with(access.thread.id)
+
+    def test_unchanged_flags_do_not_reindex(
+        self, settings, django_capture_on_commit_callbacks
+    ):
+        settings.OPENSEARCH_INDEX_THREADS = True
+        access = factories.ThreadAccessFactory()
+        later = dj_timezone.now() + timedelta(seconds=30)
+        models.ThreadAccess.objects.filter(pk=access.pk).update(
+            read_at=later, starred_at=later
+        )
+        with (
+            patch("core.signals.enqueue_thread_reindex") as mock_enqueue,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            apply_thread_access_flags(
+                access.thread, access.mailbox, mark_starred=True, mark_read=True
+            )
+        mock_enqueue.assert_not_called()
+
     def test_mark_trashed_and_archived_set_message_fields(self):
         mailbox = factories.MailboxFactory()
         message = self._send(
@@ -3217,6 +3289,8 @@ class TestPipelineWebhookReplyDraft:
             parent=inbound,
         ).first()
         assert draft is not None
+        # A person sends the draft: it is no auto-reply.
+        assert draft.is_auto_reply is False
         # Draft is attributed to the firing webhook channel.
         assert draft.channel_id == channel.id
         # Subject auto-prefixed with Re:
@@ -3343,8 +3417,8 @@ class TestFinalizeStepIsolation:
 @pytest.mark.django_db
 class TestDeferralDelivery:
     """When a blocking webhook fails persistently past ``DEFERRAL_MAX_AGE``,
-    the message is delivered anyway — stamped with the ``X-StMsg-Processing-
-    Failed`` marker, forced to the inbox (``is_spam=False``), and the
+    the message is delivered anyway, stamped ``postmark["processing"]``,
+    forced to the inbox (``is_spam=False``), and the
     autoreply is suppressed."""
 
     @patch("core.mda.autoreply.try_send_autoreply")

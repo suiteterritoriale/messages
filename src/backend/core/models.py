@@ -11,10 +11,11 @@ import secrets
 import uuid
 from datetime import datetime as dt
 from datetime import time, timedelta
+from datetime import timezone as dt_timezone
 from functools import cached_property
 from logging import getLogger
 from typing import Any, Dict, List, Optional
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, available_timezones
 
 from django.conf import settings
 from django.contrib.auth import models as auth_models
@@ -66,6 +67,7 @@ from core.mda.addresses import (
     address_domain,
     address_local_part,
     ascii_lower,
+    display_name,
     normalize_address,
     normalize_domain,
 )
@@ -513,7 +515,7 @@ class MailDomain(BaseModel):
         self,
         selector: str = settings.MESSAGES_DKIM_DEFAULT_SELECTOR,
         algorithm: DKIMAlgorithmChoices = DKIMAlgorithmChoices.RSA,
-        key_size: int = 2048,
+        key_size: int | None = None,
     ) -> "DKIMKey":
         """
         Generate and create a new DKIM key for this domain.
@@ -521,11 +523,14 @@ class MailDomain(BaseModel):
         Args:
             selector: The DKIM selector (e.g., 'default', 'mail')
             algorithm: The signing algorithm
-            key_size: The key size in bits (e.g., 2048, 4096 for RSA)
+            key_size: The key size in bits (e.g., 2048, 4096 for RSA).
+                Defaults to settings.MESSAGES_DKIM_RSA_KEY_SIZE.
 
         Returns:
             The created DKIMKey instance
         """
+        if key_size is None:
+            key_size = settings.MESSAGES_DKIM_RSA_KEY_SIZE
         # Generate private and public keys
         private_key, public_key = _generate_dkim_key(algorithm, key_size=key_size)
         return DKIMKey.objects.create(
@@ -1349,19 +1354,50 @@ class Thread(BaseModel):
             )
         return ""
 
+    # Written by ``update_stats``.
+    STATS_FIELDS = (
+        "has_trashed",
+        "is_trashed",
+        "has_archived",
+        "has_draft",
+        "has_sender",
+        "has_messages",
+        "has_attachments",
+        "is_spam",
+        "has_active",
+        "has_delivery_pending",
+        "has_delivery_failed",
+        "messaged_at",
+        "active_messaged_at",
+        "trashed_messaged_at",
+        "draft_messaged_at",
+        "sender_messaged_at",
+        "archived_messaged_at",
+        "sender_names",
+        "snippet",
+    )
+
     @staticmethod
     def _sender_display_name(message_values):
-        """The name a thread lists a sender under: its local part if unnamed.
+        """The name a thread lists a sender under. Clients show it as it is.
 
-        Senders are no longer given their local part as a name, so the thread
-        list keeps showing a short name for them rather than nothing.
+        Senders are no longer given their local part as a name, so an unnamed
+        one is listed under its local part rather than nothing. A name that is
+        not to be shown (see ``display_name``) may read as another address: the
+        sender's own address replaces it.
         """
-        return message_values["sender__name"] or address_local_part(
-            message_values["sender__email"]
-        )
+        name = message_values["sender__name"]
+        email = message_values["sender__email"]
+        if not (name or "").strip():
+            return address_local_part(email)
+        return display_name(name) or email
 
     def update_stats(
-        self, source_message=None, source_parsed_email=None, force_snippet=False
+        self,
+        source_message=None,
+        source_parsed_email=None,
+        force_snippet=False,
+        save=True,
     ):
         """Update the denormalized stats of the thread.
 
@@ -1377,6 +1413,8 @@ class Thread(BaseModel):
         set in a way the timestamp cannot reflect — removing a message that
         may leave a same-``created_at`` sibling (bulk imports) as the new
         latest, i.e. a hard delete or a thread split.
+
+        With ``save=False`` the fields are only set on the instance.
         """
         # Fetch all message metadata in a single query to avoid multiple DB hits
         message_data = list(
@@ -1395,7 +1433,7 @@ class Thread(BaseModel):
             )
             # ``id`` tie-break so messages sharing a ``created_at`` (bulk
             # imports) are ordered deterministically — the snippet derivation
-            # picks the same message ``backfill_thread_snippets`` would.
+            # picks the same message ``reparse_messages`` does.
             .order_by("created_at", "id")
         )
 
@@ -1568,47 +1606,19 @@ class Thread(BaseModel):
                 else None
             )
 
-            # Set sender names (first and last sender names)
-            sender_names = None
-            listed_messages = active_messages or message_data
-            if listed_messages:
-                sender_names = [
-                    self._sender_display_name(listed_messages[0]),
-                    self._sender_display_name(listed_messages[-1]),
-                ]
+            # First and last sender, of the active messages when there are any.
+            pool = active_messages or message_data
+            first_sender, last_sender = (
+                self._sender_display_name(msg) for msg in (pool[0], pool[-1])
+            )
+            self.sender_names = (
+                [first_sender]
+                if first_sender == last_sender
+                else [first_sender, last_sender]
+            )
 
-            if sender_names:
-                # Get unique sender names from first and last messages
-                first_sender = sender_names[0]
-                last_sender = sender_names[-1]
-                if last_sender is not None and first_sender != last_sender:
-                    self.sender_names = [first_sender, last_sender]
-                else:
-                    self.sender_names = [first_sender]
-
-        self.save(
-            update_fields=[
-                "has_trashed",
-                "is_trashed",
-                "has_archived",
-                "has_draft",
-                "has_sender",
-                "has_messages",
-                "has_attachments",
-                "is_spam",
-                "has_active",
-                "has_delivery_pending",
-                "has_delivery_failed",
-                "messaged_at",
-                "active_messaged_at",
-                "trashed_messaged_at",
-                "draft_messaged_at",
-                "sender_messaged_at",
-                "archived_messaged_at",
-                "sender_names",
-                "snippet",
-            ]
-        )
+        if save:
+            self.save(update_fields=list(self.STATS_FIELDS))
 
     def get_abilities(self, user, mailbox_id=None):
         """
@@ -2255,8 +2265,8 @@ class Correspondent(BaseModel):
     def is_name_made_up(name, email):
         """Whether *name* says nothing the address does not already say.
 
-        Contacts used to be created with the local part of their address, as
-        written, or the address itself, as their name, and the Contacts app
+        Correspondents used to be created with the local part of their address,
+        as written, or the address itself, as their name, and the Contacts app
         names the people it has no name for after their address. Such a name
         went out in the headers of the messages sent to them as if someone
         had chosen it. A name only made of letters and digits, such as
@@ -2384,6 +2394,12 @@ class Message(BaseModel):
     is_spam = models.BooleanField("is spam", default=False)
     is_archived = models.BooleanField("is archived", default=False)
     has_attachments = models.BooleanField("has attachments", default=False)
+    is_auto_reply = models.BooleanField(
+        "is auto reply",
+        default=False,
+        db_default=False,
+        help_text="Sent by the mailbox's auto-reply, not written by a person.",
+    )
 
     trashed_at = models.DateTimeField("trashed at", null=True, blank=True)
     sent_at = models.DateTimeField("sent at", null=True, blank=True)
@@ -2439,9 +2455,12 @@ class Message(BaseModel):
     )
     # Sparse structured record of what our inbound pipeline determined about
     # this delivery — NULL in the happy path. Holds only data that is either
-    # computed AFTER the bytes are committed (so baking it would fork the blob)
-    # or per-recipient (so baking it would break blob dedup). Flat, short keys:
-    #   "auth":       "none" | "fail"   sender-auth verdict (verified ⇒ absent)
+    # computed AFTER the bytes are committed (so baking it would fork the blob),
+    # per-recipient (so baking it would break blob dedup), or shown to the
+    # user as ours (a header in the bytes could be the sender's). Flat, short
+    # keys:
+    #   "auth":       "none" | "fail" | "weak"
+    #                                   sender-auth verdict (verified ⇒ absent)
     #   "processing": "fail"            force-delivered past the deferral window
     #   "rcpt_to":    "<addr>"          envelope RCPT TO, only when it diverges
     #                                   from the MIME To/Cc (BCC / alias / catch-all)
@@ -2453,8 +2472,9 @@ class Message(BaseModel):
     #                                   an inbound iTIP REPLY that passed the
     #                                   checks; it does not tell that a task
     #                                   applies the reply
-    # Immutable ingest-time facts (ip/helo/hostname, MAIL FROM, widget referer)
-    # live in headers in the blob instead — see the ingest paths. Keep values
+    #   "widget-referer": "<url>"       page a widget form was sent from
+    # Immutable ingest-time facts (ip/helo/hostname, MAIL FROM) live in
+    # headers in the blob instead (see the ingest paths). Keep values
     # small and bounded; large/regenerated data (e.g. AI summaries) belongs in
     # its own field, never here. Surfaced via ``get_stmsg_headers``.
     postmark = models.JSONField(
@@ -2472,6 +2492,8 @@ class Message(BaseModel):
     # parse. Distinguishes "no content" from "content we can no longer read",
     # which the empty cache alone cannot express.
     _parse_failed: bool = False
+    # True when the parser leaves parts out of the body (``_ext.withheld``).
+    _structure_withheld: bool = False
 
     class Meta:
         db_table = "messages_message"
@@ -2560,7 +2582,9 @@ class Message(BaseModel):
                 self._parse_failed = True
                 self._parsed_email_cache = {}
                 return self._parsed_email_cache
-            parsed = parse_email(raw, body_values=False)
+            parsed = parse_email(raw, body_values=False, extensions=True)
+            if parsed is not None:
+                self._structure_withheld = parsed.pop("_ext")["withheld"]
             if parsed is None:
                 # The bytes are intact but the parser refuses them — a
                 # message stored under looser rules than the ones in force
@@ -2588,6 +2612,39 @@ class Message(BaseModel):
         self.get_parsed_data()
         return self._parse_failed
 
+    def has_encoding_problem(self) -> bool:
+        """True when a body part or attachment is not shown as the spam filter
+        read it (the parser's ``isEncodingProblem``): withheld because its
+        encoding is damaged or read otherwise by other readers, or text in a
+        charset that does not read it. Also when parts are left out: a
+        multipart shown without its parts, parts past the parser's limits. And
+        when a part, maybe the text of the message, is an attachment without a
+        name: its ``Content-Type`` does not read or is given twice, not the
+        same, or its text holds a control character, reads as HTML or, not
+        sent as an attachment, has a name that does not read. A text file
+        attached under a name is no such part.
+        """
+        unread_type = {"MalformedContentTypeDefect", "ConflictingContentTypeDefect"}
+        unread_text = {"BinaryTextDefect", "PlainTextReadAsHtmlDefect"}
+
+        def is_hidden_text(part):
+            defects = set(part.get("_ext", {}).get("defects", []))
+            if defects & unread_type:
+                return True
+            if part.get("name"):
+                return False
+            return bool(defects & unread_text) or (
+                "TextNamedAsFileDefect" in defects
+                and part.get("disposition") != "attachment"
+            )
+
+        parsed = self.get_parsed_data()
+        return self._structure_withheld or any(
+            part.get("isEncodingProblem") or is_hidden_text(part)
+            for field in ("textBody", "htmlBody", "attachments")
+            for part in parsed.get(field) or []
+        )
+
     def discard_parsed_data(self) -> None:
         """Drop the cached parse so a bulk reader can reclaim its memory.
 
@@ -2599,6 +2656,7 @@ class Message(BaseModel):
         """
         self._parsed_email_cache = None
         self._parse_failed = False
+        self._structure_withheld = False
 
     def get_parsed_field(self, field_name: str) -> Any:
         """Get a parsed field from the parsed JMAP Email object."""
@@ -2607,45 +2665,27 @@ class Message(BaseModel):
     def get_mime_headers(self) -> list[EmailHeader]:
         """Return the MIME headers as a JMAP ``EmailHeader[]`` list.
 
-        Each entry is ``{"name": <wire_case>, "value": <decoded>}`` in
-        document order. Use :func:`jmap_email.find_header` for
-        case-insensitive scalar lookups.
+        Each entry is ``{"name": <wire_case>, "value": <raw>}`` in
+        document order: folds kept, encoded words not decoded
+        (:func:`jmap_email.decode_rfc2047_header`). Use
+        :func:`jmap_email.find_header` for case-insensitive scalar lookups.
         """
         return self.get_parsed_data().get("headers", [])
 
     def get_stmsg_headers(self) -> Dict[str, str]:
-        """Return the pipeline hint headers as ``{suffix_lower: value}``.
+        """Return the pipeline verdicts of ``postmark`` as ``{key: value}``,
+        for the API's ``stmsg_headers``.
 
-        Two sources, unioned, during the transition away from MIME-baked
-        verdicts:
-
-        * **Legacy (bytes):** ``X-StMsg-*`` headers parsed from the stored
-          MIME. Serves every message written before ``postmark`` existed
-          (never backfilled in bulk), plus ``widget-referer``, which stays a
-          header permanently. Sender-supplied copies are stripped at ingest,
-          so this namespace is ours; first occurrence wins on duplicates.
-        * **Structured (``postmark``):** verdicts computed after the bytes are
-          committed now live here. Projected onto the same suffix shape and
-          overlaid LAST so the authoritative structured value wins over any
-          residual/legacy header.
-
-        A future release drops the legacy branch once ``postmark`` is fully
-        backfilled (see the ``backfill_postmark`` management command).
+        ``X-StMsg-*`` headers in the stored bytes are not read: a sender can
+        write them.
         """
         result: Dict[str, str] = {}
-        for h in self.get_parsed_data().get("headers", []):
-            name = h.get("name", "")
-            if name.lower().startswith("x-stmsg-"):
-                result.setdefault(name[len("x-stmsg-") :].lower(), h.get("value", ""))
-
         postmark = self.postmark or {}
         if postmark.get("auth"):
-            # ``sender-auth`` carries the verdict value verbatim ("none"/"fail"),
-            # matching the legacy header.
+            # The verdict value verbatim ("none", "fail", "weak").
             result["sender-auth"] = postmark["auth"]
         if postmark.get("processing"):
-            # ``processing-failed`` is a boolean flag; normalise to the legacy
-            # header value ("true") regardless of the structured reason.
+            # A boolean flag: "true" whatever the structured reason.
             result["processing-failed"] = "true"
         if postmark.get("spam"):
             # rspamd flagged probable spam but below the Junk threshold — the
@@ -2661,15 +2701,21 @@ class Message(BaseModel):
             # (the MTA did not say). Absent for a message received over modern
             # TLS, or not over SMTP. Nothing in the frontend reads it yet.
             result["tls"] = postmark["tls"]
-        if self._parse_failed:
-            # Set by the ``get_parsed_data`` call above. Not a pipeline verdict
-            # like the rest, but it rides the same channel because it needs the
-            # same banner: every field the UI would render is empty.
+        if self.has_unreadable_content():
+            # Not a pipeline verdict like the rest, but it rides the same
+            # channel because it needs the same banner: every field the UI
+            # would render is empty.
             result["unreadable"] = "true"
+        if self.has_encoding_problem():
+            # Same channel for the same reason: a part renders blank (or, for
+            # text read in the fallback charset, possibly garbled).
+            result["encoding-problem"] = "true"
         if postmark.get("itip-reply"):
             # Trust result of the sender of an inbound iTIP REPLY. It does not
             # tell that a task applies the reply.
             result["itip-reply"] = postmark["itip-reply"]
+        if postmark.get("widget-referer"):
+            result["widget-referer"] = postmark["widget-referer"]
         return result
 
     def generate_mime_id(self) -> str:
@@ -3527,6 +3573,38 @@ class DKIMKey(BaseModel):
         return f"v=DKIM1; k={algorithm_enum.label}; p={self.public_key}"
 
 
+# Names of the zoneinfo directory that browsers do not know: the frontend
+# reads them as UTC, and "localtime" depends on the server.
+_AUTOREPLY_TZ_UNKNOWN_TO_BROWSERS = frozenset({"localtime", "Factory"})
+
+
+def _autoreply_tz(metadata: dict) -> ZoneInfo:
+    """The autoreply's timezone, UTC when absent or invalid."""
+    name = metadata.get("timezone")
+    if isinstance(name, str) and name in _AUTOREPLY_TZ_UNKNOWN_TO_BROWSERS:
+        return ZoneInfo("UTC")
+    try:
+        return ZoneInfo(name or "UTC")
+    except (KeyError, ValueError, TypeError, OSError):
+        return ZoneInfo("UTC")
+
+
+def _autoreply_range_utc(start_at, end_at, tz: ZoneInfo) -> tuple[dt, dt]:
+    """Parse a date_range autoreply's bounds as UTC instants.
+
+    Naive bounds are read in ``tz``. Compared in UTC: two datetimes sharing a
+    ZoneInfo compare by wall clock, ignoring ``fold``, which is wrong in the
+    hour repeated when DST ends. Raises ValueError, TypeError or OverflowError.
+    """
+    bounds = []
+    for value in (start_at, end_at):
+        parsed = dt.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=tz)
+        bounds.append(parsed.astimezone(dt_timezone.utc))
+    return bounds[0], bounds[1]
+
+
 class MessageTemplate(BaseModel):
     """Message template model to store reusable message templates and signatures."""
 
@@ -3740,7 +3818,10 @@ class MessageTemplate(BaseModel):
                 raise ValidationError(
                     {"__all__": "Autoreply templates cannot be forced or default."}
                 )
-            self.validate_autoreply_metadata()
+            # An inactive one sends nothing: a schedule stored before a rule
+            # was added must not prevent turning it off.
+            if self.is_active:
+                self.validate_autoreply_metadata()
         super().clean()
 
     def validate_autoreply_metadata(self):
@@ -3767,9 +3848,10 @@ class MessageTemplate(BaseModel):
                     }
                 )
             try:
-                start = dt.fromisoformat(start_at)
-                end = dt.fromisoformat(end_at)
-            except (ValueError, TypeError) as exc:
+                start, end = _autoreply_range_utc(
+                    start_at, end_at, _autoreply_tz(metadata)
+                )
+            except (ValueError, TypeError, OverflowError) as exc:
                 raise ValidationError(
                     {
                         "metadata": "start_at and end_at must be valid ISO datetime strings."
@@ -3785,7 +3867,9 @@ class MessageTemplate(BaseModel):
                         "metadata": "recurring_weekly schedule requires 'intervals' as a list."
                     }
                 )
-            time_re = re.compile(r"^\d{2}:\d{2}$")
+            # Hours 00-23: Python reads "24:00" as 00:00, which would turn
+            # "09:00 → 24:00" into a span across the whole week.
+            time_re = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
             for interval in intervals:
                 if not isinstance(interval, dict):
                     raise ValidationError(
@@ -3818,14 +3902,18 @@ class MessageTemplate(BaseModel):
                             {"metadata": f"'{time_key}' must be a valid HH:MM string."}
                         ) from error
         # Validate timezone if provided
+        # Absent, null or "": UTC (see _autoreply_tz). Anything else must be
+        # a zone name.
         tz_name = metadata.get("timezone")
-        if tz_name:
-            try:
-                ZoneInfo(tz_name)
-            except (KeyError, ValueError) as exc:
-                raise ValidationError(
-                    {"metadata": f"Invalid timezone: {tz_name}"}
-                ) from exc
+        # A name from the system's time zone list: ZoneInfo also opens other
+        # files of the zoneinfo directory ("posixrules"), and raises OSError
+        # on a name too long for a path.
+        if tz_name not in (None, "") and (
+            not isinstance(tz_name, str)
+            or tz_name not in available_timezones()
+            or tz_name in _AUTOREPLY_TZ_UNKNOWN_TO_BROWSERS
+        ):
+            raise ValidationError({"metadata": f"Invalid timezone: {tz_name}"})
 
     def is_active_autoreply(self, now=None):
         """Check if this template is an active autoreply based on schedule.
@@ -3844,11 +3932,7 @@ class MessageTemplate(BaseModel):
         if schedule_type == "always":
             return True
 
-        tz_name = metadata.get("timezone", "UTC")
-        try:
-            tz = ZoneInfo(tz_name)
-        except (KeyError, ValueError):
-            tz = ZoneInfo("UTC")
+        tz = _autoreply_tz(metadata)
 
         if now is None:
             now = timezone.now()
@@ -3860,16 +3944,10 @@ class MessageTemplate(BaseModel):
             if not start_at or not end_at:
                 return False
             try:
-                start = dt.fromisoformat(start_at)
-                end = dt.fromisoformat(end_at)
-            except (ValueError, TypeError):
+                start, end = _autoreply_range_utc(start_at, end_at, tz)
+            except (ValueError, TypeError, OverflowError):
                 return False
-            # Make timezone-aware if naive
-            if start.tzinfo is None:
-                start = start.replace(tzinfo=tz)
-            if end.tzinfo is None:
-                end = end.replace(tzinfo=tz)
-            return start <= local_now <= end
+            return start <= now.astimezone(dt_timezone.utc) <= end
 
         if schedule_type == "recurring_weekly":
             intervals = metadata.get("intervals", [])
@@ -3879,10 +3957,23 @@ class MessageTemplate(BaseModel):
 
             for interval in intervals:
                 try:
-                    st = time.fromisoformat(interval["start_time"])
-                    et = time.fromisoformat(interval["end_time"])
                     sd = interval["start_day"]
                     ed = interval["end_day"]
+                    # Stored before validation refused it, "24:00" is the end
+                    # of the day, not its 00:00: a start then begins with the
+                    # next day, an end ends with this one.
+                    if interval["start_time"] == "24:00":
+                        if interval["end_time"] == "24:00" and sd == ed:
+                            # Empty, not a whole week.
+                            continue
+                        sd, st = sd % 7 + 1, time.min
+                    else:
+                        st = time.fromisoformat(interval["start_time"])
+                    et = (
+                        time.max
+                        if interval["end_time"] == "24:00"
+                        else time.fromisoformat(interval["end_time"])
+                    )
                 except (KeyError, ValueError, TypeError):
                     continue
                 start = (sd, st)
@@ -3935,8 +4026,8 @@ class MessageTemplate(BaseModel):
         Resolve placeholder values from mailbox, user, and message context.
 
         Args:
-            mailbox: Mailbox object — provides `name` via its correspondent
-            user: User object — source of `user_name`, fallback for `name`,
+            mailbox: Mailbox object, provides `name` via its correspondent
+            user: User object, source of `user_name`, fallback for `name`,
                 and source of custom attributes
             message: Message object — provides `recipient_name` from TO recipients
 

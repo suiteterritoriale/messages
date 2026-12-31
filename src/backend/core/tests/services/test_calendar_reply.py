@@ -114,6 +114,18 @@ def test_answer_for_the_series_goes_to_an_exception_without_answer():
     assert _partstat(exception, OTHER) == "NEEDS-ACTION"
 
 
+def test_answer_for_the_series_skips_a_cancelled_date():
+    stored = ICalendar.from_ical(SERIES)
+    cancelled = stored.walk("VEVENT")[1]
+    cancelled.add("STATUS", "CANCELLED")
+    before = cancelled.to_ical()
+
+    _, (series, exception) = _apply(_reply((None, "ACCEPTED", 0)), stored)
+
+    assert _partstat(series) == "ACCEPTED"
+    assert exception.to_ical() == before
+
+
 def test_answer_for_the_series_keeps_a_different_answer_for_an_exception():
     stored = ICalendar.from_ical(SERIES)
     _apply(_reply((MOVED, "DECLINED", 1)), stored)
@@ -411,10 +423,57 @@ def test_parse_refuses_an_invalid_recurrence_id():
     assert parse_reply(ics, ATTENDEE) == (None, "unparseable-reply")
 
 
-def test_parse_refuses_a_recurrence_id_that_does_not_parse():
-    ics = _reply(("RECURRENCE-ID:garbage", "DECLINED", 0))
+@pytest.mark.parametrize(
+    "recurrence_id",
+    [
+        "RECURRENCE-ID:garbage",
+        # Outside the years 1-9999 in UTC.
+        "RECURRENCE-ID;TZID=Asia/Tokyo:00010101T000000",
+        "RECURRENCE-ID;TZID=America/New_York:99991231T235959",
+    ],
+)
+def test_parse_refuses_a_recurrence_id_that_cannot_be_read(recurrence_id):
+    ics = _reply((recurrence_id, "DECLINED", 0))
 
     assert parse_reply(ics, ATTENDEE) == (None, "unparseable-reply")
+
+
+@pytest.mark.parametrize(
+    "recurrence_id",
+    [
+        "RECURRENCE-ID:garbage",
+        "RECURRENCE-ID;TZID=Asia/Tokyo:00010101T000000",
+        "RECURRENCE-ID:20260309T090000Z\nRECURRENCE-ID:20260323T090000Z",
+    ],
+)
+def test_stored_exception_that_cannot_be_read_does_not_stop_the_other_answers(
+    recurrence_id,
+):
+    stored = ICalendar.from_ical(
+        SERIES.replace("RECURRENCE-ID;TZID=Europe/Paris:20260309T100000", recurrence_id)
+    )
+
+    outcomes, (series, unreadable, added) = _apply(
+        _reply((None, "ACCEPTED", 0), (REGULAR, "DECLINED", 0)), stored
+    )
+
+    assert outcomes == ["applied", "applied"]
+    assert _partstat(series) == "ACCEPTED"
+    assert _partstat(unreadable) == "NEEDS-ACTION"
+    assert _partstat(added) == "DECLINED"
+
+
+def test_no_exception_for_a_series_with_an_rdate_that_does_not_parse():
+    stored = ICalendar.from_ical(
+        SERIES.replace(
+            "RRULE:FREQ=WEEKLY;COUNT=10", "RRULE:FREQ=WEEKLY;COUNT=10\nRDATE:garbage"
+        )
+    )
+
+    outcomes, events = _apply(_reply((REGULAR, "DECLINED", 0)), stored)
+
+    assert outcomes == ["no-matching-occurrence"]
+    assert len(events) == 2
 
 
 def test_parse_does_not_match_a_letter_that_lowers_to_ascii():

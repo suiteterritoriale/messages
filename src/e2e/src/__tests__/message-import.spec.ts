@@ -125,7 +125,7 @@ test.describe("Import Message", () => {
 
     // Messages are delivered by a Celery worker, so nothing on the wire marks
     // the thread list stale: the mailbox poll picks the new unread count up
-    // within 30s and invalidates it from there. Force that round rather than
+    // on its next tick and invalidates it from there. Force that round rather than
     // idling through it.
     await page.getByRole("button", { name: "Refresh" }).click();
 

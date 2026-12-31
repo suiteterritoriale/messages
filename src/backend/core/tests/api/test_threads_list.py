@@ -36,6 +36,34 @@ pytestmark = pytest.mark.django_db
 API_URL = reverse("threads-list")
 
 
+@pytest.fixture(autouse=True)
+def _deterministic_clock(monotonic_now):
+    """Thread ordering and read/unread compare ``auto_now_add`` stamps.
+
+    Module-wide, so a new test cannot quietly opt out.
+    """
+
+
+def test_list_threads_sends_the_address_for_a_sender_name_holding_an_at(api_client):
+    """Clients show ``sender_names`` as they are: a name that reads as
+    another address is replaced by the real one."""
+    user = UserFactory()
+    api_client.force_authenticate(user=user)
+    mailbox = MailboxFactory(users_read=[user])
+    thread = ThreadFactory()
+    ThreadAccessFactory(
+        mailbox=mailbox, thread=thread, role=enums.ThreadAccessRoleChoices.EDITOR
+    )
+    spoof = CorrespondentFactory(name="support@bank.test", email="x@evil.test")
+    MessageFactory(thread=thread, sender=spoof)
+    thread.update_stats()
+
+    response = api_client.get(API_URL, {"mailbox_id": str(mailbox.id)})
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data["results"][0]["sender_names"] == ["x@evil.test"]
+
+
 # --- Tests for thread ordering ---
 
 
@@ -1839,11 +1867,13 @@ class TestThreadListAPI:
             accessed_at=timezone.now() - timedelta(minutes=61)
         )
 
+        before = timezone.now()
         api_client.get(url, {"mailbox_id": str(mailbox.id)})
         access_datetime1 = MailboxAccess.objects.get(
             user=user, mailbox=mailbox
         ).accessed_at
-        assert (timezone.now() - access_datetime1) < timedelta(seconds=1)
+        # Updated by this request (not "within a second": a busy run is slower).
+        assert before <= access_datetime1 <= timezone.now()
 
     def test_list_for_other_user_should_update_mailbox_access_accessed_at(
         self, api_client, url

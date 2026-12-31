@@ -27,13 +27,127 @@ and this project adheres to
 - Apply the calendar replies (iTIP `REPLY`) received by email to the
   organizer's event on the CalDAV server, when `CALDAV_ITIP_REPLY_ENABLED`
   is set (off by default)
+- List the recipients refused at RCPT time for lack of a mailbox in a new
+  "Refused recipients" tab of the domain admin panel, kept in Redis for
+  `MESSAGES_REFUSED_RECIPIENTS_RETENTION_DAYS`, up to
+  `MESSAGES_REFUSED_RECIPIENTS_MAX_PER_DOMAIN` (300) per domain. Off by
+  default (0 days): it keeps personal data, see `docs/env.md`. The MTA now
+  sends the SMTP context (sender, client address, HELO) with each recipient
+  check.
+- Suggest the contacts and groups of a Contacts instance as recipients, and
+  show and add them in the app, when `CONTACTS_BASE_URL` is set (off by
+  default). See `docs/contacts.md`
+- `inbound_auth: "native"` now evaluates SPF (RFC 7208) and DMARC (RFC 7489)
+  locally, so it can flag forged mail without rspamd. SPF can clear a message
+  of forgery, but only an aligned DKIM signature verifies it. SPF allows 30 DNS
+  lookups like rspamd, instead of the RFC's 10. A trusted ARC sealer's
+  `dmarc=pass` overrides the forgery verdict for forwarded mail
+- `SPAM_CONFIG["inbound_auth_shadow"]` evaluates a second sender-auth backend
+  and logs its verdict next to the primary one, to compare them on real traffic
+- `DNS_RESOLVER_BACKEND` selects the system stub resolver (default) or a
+  recursive, DNSSEC-validating resolver for mail delivery, sender
+  authentication and the DNS check, not for outgoing HTTP requests or IMAP
+  imports. `DNS_RESOLVER_CACHE_MAX_TTL`, `DNS_RESOLVER_CACHE_NEGATIVE_TTL` and
+  `DNS_RESOLVER_CACHE_FAILURE_TTL` (SERVFAIL and timeouts, 30 s) bound the
+  Redis cache used for SPF, DMARC and inbound DKIM key lookups
+- `MESSAGES_THREADING_MIN_SENDER_AUTH` (default `unverified`): an inbound
+  message marked forged no longer joins an existing thread
+- `MTA_OUT_RELAY_TLS_SECURITY_LEVEL` sets the TLS level of the relay leg
+  apart from the direct-MX one
+- `MESSAGES_DKIM_VERIFY_OUTGOING_REQUIRE_DNSSEC` refuses our own DKIM key when
+  its lookup is not DNSSEC-secure (needs `DNS_RESOLVER_BACKEND=recursive`)
+- The send toast says when a message reached only some recipients, is still
+  being delivered, failed for everyone or was cancelled
+- `DNS_RESOLVER_INBOUND_AUTH_BUDGET` bounds the DNS time native inbound auth
+  spends on one message
+- `MESSAGES_DKIM_RSA_KEY_SIZE` sets the RSA key length of new DKIM keys
+  (default 2048)
+- `MESSAGES_DKIM_VERIFY_MIN_RSA_KEY_SIZE` sets the minimum RSA key length a
+  DKIM signature or ARC seal needs to be trusted (default 1024, 2048
+  recommended)
+- `manage.py reparse_messages` brings subjects, attachment flags, contact
+  names and thread fields up to date with the parser (dry run unless
+  `--apply`), and reports what it leaves as is
+- Tell when part of a message is not shown because it could not be read as
+  the spam filter read it: a banner, a notice in place of the part, and an
+  attachment marked not available and not forwarded. The API flags them
+  with `isEncodingProblem`. The banner also tells of a text left as an
+  attachment for a control character, HTML markup in plain text, or a
+  malformed or contradictory `Content-Type`
+- Warn about an attachment that may be cut short (base64 data after its
+  padding is left out), under its name and when forwarding it. It can still be
+  opened. The API flags it with `isTruncated`
 
 ### Changed
 
 - Bump keycloak to 26.8.4 and Alpine to 3.25 in the Keycloak image
+- The backend is built with the in-tree `src/jmap-email`, no longer the PyPI
+  package. If you build `src/backend/Dockerfile` yourself, pass
+  `--build-context jmap-email=src/jmap-email`, or the build fails. The
+  published images need nothing
 - Keycloak 26.8.2 rejects Admin REST API tokens without the `kc-admin-api`
   client scope: add it as a default scope to the service account client. The
   dev realm adds it to `rest-api`; an existing dev database needs a reset
+- With `MESSAGES_DKIM_VERIFY_OUTGOING`, the outgoing self-check also requires
+  the verified signature to come from the sending mailbox's domain: a raw
+  MIME submission could carry another domain's valid one. A composed message
+  is sent from the mailbox chosen at send time, so its `From` always aligns
+- Subjects are compared ignoring any short reply/forward prefix, list tags and
+  whitespace when threading, and an all-prefix subject no longer matches
+  every other one
+- `sent_at` is stamped on the first send attempt only, so retries no longer
+  move a message in its thread or restart the manual retry age limit
+- The relay leg follows `MTA_OUT_SMTP_TLS_SECURITY_LEVEL` only until
+  `MTA_OUT_RELAY_TLS_SECURITY_LEVEL` is set (deprecated, a startup warning
+  says so)
+- Refuse to send (HTTP 400) when a domain has an active DKIM key that fails to
+  sign, instead of sending unsigned
+- Native DKIM alignment follows the sender's published `adkim` mode (relaxed
+  by default) instead of always requiring an exact domain match
+- Verify every DKIM signature of an inbound message whose domain can align
+  with `From` (up to 5), not only the topmost one
+- The DNS check reads SPF/DKIM/DMARC records with RFC-conformant parsing
+- In `rspamd`, `arc` and `authentication-results` modes, a DKIM pass verifies
+  the sender only when its signing domain aligns with `From`, and a failing
+  extra signature no longer cancels it. ⚠️ In `arc` and
+  `authentication-results` modes, the relay must write `header.d=` or
+  `header.i=` next to `dkim=pass`: without it, all its mail shows as unverified
+- ⚠️ An ARC sealer whose key is not in the DNS makes the chain untrusted at
+  once, instead of holding the message for retry. An `arc_verdict: "untrusted"`
+  rule with action `drop` then discards it. Timeouts and SERVFAIL still hold
+- A DMARC lookup failure shows the message as unverified, in every mode:
+  `DMARC_DNSFAIL` (rspamd), `dmarc=temperror` (arc, authentication-results; it
+  read as forged before), and a failed `_dmarc` lookup in native mode (an
+  aligned DKIM signature verified before). So does a broken DMARC record
+  (`DMARC_BAD_POLICY`, `dmarc=permerror`), except in native mode, which reads
+  it as `p=none`
+- A message delivered after `MESSAGES_INBOUND_DEFERRAL_MAX_AGE` without its
+  sender-auth check shows as unverified, next to the processing warning
+- An unknown `inbound_auth` mode shows messages as unverified, instead of
+  without a warning like verified ones
+- Inbound DKIM key lookups go through the shared DNS cache
+- DKIM and ARC verification refuse ed25519 keys (RFC 8463), a local policy
+  following the December 2026 NSA post-quantum advisory, keys in testing mode
+  (`t=y`), keys for another
+  service than email and keys excluding `sha256` in `h=`, like an absent key.
+  A key listing several services (`s=email:tlsrpt`) is accepted
+- An inbound message whose From domain signed it with a valid signature, but
+  with an RSA key below `MESSAGES_DKIM_VERIFY_MIN_RSA_KEY_SIZE`, shows a "weak
+  key" warning (`postmark["auth"] = "weak"`, native mode) instead of passing.
+  ARC seals and our outgoing self-check refuse such a key
+- A DKIM key lookup whose DNSSEC validation fails makes the signature
+  `temperror` (unverified) instead of `fail`, which could read as forged
+- Outgoing DKIM signatures cover every header field except trace fields, and
+  also sign the absence of any extra copy, so adding a header breaks them.
+  `Sender` and `Resent-*` are signed only as present: mailing lists and
+  redirects add them. A message whose signature would list more than 200
+  header fields is refused (HTTP 400): our verifier refuses such a signature
+- A recipient domain that does not exist, or publishes a null MX (RFC 7505),
+  fails at once instead of being retried for days
+- A recipient's delivery status that fails to save is tried once more, so a
+  transient database error no longer makes the retry task send it again
+- The DNS check reports a DMARC record with a lower `pct` or `t=y` as
+  insecure, and an SPF record with a tab between terms as incorrect
 - Bump Caddy to 2.11.9 in the Keycloak image, the frontend image and the
   Scalingo post-frontend deploy script
 - Bump lprobe to v0.2.3 in the frontend image
@@ -41,11 +155,16 @@ and this project adheres to
   6 and the other npm dependencies in the Keycloak theme
 - Bump the Maven dependencies of the bulk-role-membership Keycloak extension
 - Bump @gouvfr-lasuite/ui-components to 1.3.0
+- PST import (libpff-python 20261030): recipients of sent items, the sender
+  sent on behalf of, Exchange, IMCEA and Lotus Notes addresses, ANSI
+  codepages, RTF-only bodies and top-level messages. An interrupted import
+  restarts from its first message; do not roll back while one runs. See
+  `docs/imports-pst.md`
 - Use the container IP as Host in the backend healthcheck
 - The published `mta-in-py` image is now the distroless build
   (`runtime-distroless-prod`): no shell, and no `EXEC_CMD` / `EXEC_CMD_ONLY`
-  modes. Build the `runtime-prod` target of `Dockerfile.pymta` for an image
-  with a shell
+  modes. Build the `runtime-prod` target of `src/mta-in/Dockerfile` for an
+  image with a shell
 - pymta: `PYMTA_SMTP_BIND_HOST` takes several addresses, comma-separated.
   `::` is IPv6 only: use `0.0.0.0,::` for both families
 - pymta: the image's healthcheck is `python -m pymta.healthcheck`, which waits
@@ -68,11 +187,156 @@ and this project adheres to
 
 ### Removed
 
+- `manage.py backfill_thread_snippets`: use
+  `reparse_messages --apply --limit 0`
+- `manage.py backfill_postmark`, which should have been run after the upgrade
+  to 0.9.0. Only messages received before 0.9.0 need it: an instance that
+  started on 0.9.0 or later has nothing to do. If it was not run to
+  completion, do so before upgrading, or the messages it did not reach lose
+  their sender-auth and processing banners. Pass `--before` with the date of
+  the upgrade to 0.9.0, and a `--limit` above the default of 10000. It counted
+  a message whose blob it could not read (logged `Failed to load blob content`)
+  as done: set their `postmark` to NULL and run it again
 - The DSFR theme jar `dsfr-2.3.4.jar`. A realm that selected the `DSFR` theme
   must select `lst-dsfr` once after the upgrade
+- Automated DNS provisioning (`dns_provision` command, the admin "Provision DNS
+  records" button and the Scaleway provider). `DNS_DEFAULT_PROVIDER` and
+  `DNS_SCALEWAY_*` now only log a warning. Messages checks DNS, it no longer
+  writes it
+- The Postfix inbound MTA image `mta-in`: run `mta-in-py`, which reads the
+  Postfix image's variables when its `PYMTA_*` ones are unset (see
+  `src/mta-in/README.md`). It no longer reads `deploy/env/mta-in.defaults`
+  and `deploy/env/mta-in.local`: move what it needs from the latter to
+  `deploy/env/mta-in-py.local`. The `make *-mta-in-py` targets are now
+  `*-mta-in`
+
+### Fixed
+
+- A header line that is no field (as in some Outlook exports) is skipped as
+  rspamd skips it, instead of turning the rest of the message into its body
+- Decode subjects and display names whose encoded words hold spaces, as
+  some senders write them
+- Keep senders and recipients whose display name is longer than 255
+  characters, and store a message with a Message-ID longer than a line
+  instead of retrying it until abandoned
+- An attachment type holding a line break made its download fail
+- An inbound or imported message whose date has an offset beyond ±15:59, or
+  is outside the years 1-9999 once in UTC, is delivered instead of being
+  retried until abandoned #855
+- A message date in the future is stored as the delivery time, so it no
+  longer pins a thread at the top of the list or keeps later messages marked
+  as read. An import uses the date of its topmost `Received:` header instead,
+  then the import time. Reply quotes never show a date other than the stored
+  one
+- The `read_at` and `starred_at` of the flag API are refused when out of range
+  and clamped to now (`read_at`: to the thread's last message if later). A
+  year-10000 value made the thread fail to load for every mailbox sharing it
+- "Mark as read" no longer leaves the latest mail unread when the device clock
+  is behind the server's
+- A calendar invite with an invalid date no longer breaks the message view;
+  an invite that still fails to render is shown as a plain attachment.
+  All-day invites show their own days west of UTC, not the day before
+- The calendar conflicts check skips a stored event whose date cannot be
+  read instead of failing, and an invite added to the calendar drops dates
+  that cannot be read, repeated DTSTART and huge sub-hourly recurrences
+- A webhook's `mark_read` now marks the new message read in a thread read
+  before
+- Splitting a thread whose messages share a date (imports) cuts in display
+  order and never moves the first message
+- Autoreply weekly intervals refuse `24:00`, which read as `00:00` and made
+  the interval cover the whole week; a stored one ends with the day, or
+  starts with the next, and the form opens it instead of failing to save
+- `compose_email` writes a sub-minute offset in UTC instead of an empty
+  `Date:`, and refuses a year before 100, which read back as a two-digit year
+- Startup check `core.E007` refuses duration settings over 100 years (e.g.
+  `TRASHBIN_CUTOFF_DAYS=999999`), which made the task using them fail
+- Silent login and the "empty trash" progress no longer stay stuck when the
+  device clock was set back
+- The PST import keeps a message whose `Date:` cannot be parsed, dated by the
+  MAPI timestamps, then its topmost `Received:`, which also replace a `Date:`
+  in the future
+- The PST import skips a recipient it cannot read instead of failing the
+  whole message
+- A plain text message keeps what follows its Drive attachment list (the
+  signature, the quote)
+- A draft whose text holds the separator of the Drive attachments opens
+- The frontend image answers 404 for an asset it does not have, instead of
+  `index.html` cached for a year under its URL: during a rolling deploy, it
+  could leave a browser with a blank page
+- Collapsing the quotes of a message no longer moves the text between two
+  of them after both
+- Autoreply date ranges are compared as instants, which was wrong in the hour
+  repeated when DST ends, and a naive bound no longer fails validation. A
+  stored invalid `timezone` falls back to UTC. The auto-replies list shows
+  their days in the auto-reply's time zone, not the browser's
+- The calendar conflicts API answers `400` to an out-of-range or non-string
+  `start` / `end`
+- An API key whose `expires_at` cannot be read (anything but a date, absent,
+  `null` or `""`) is refused as expired instead of never expiring, and
+  `expires_at` is validated on write
+- Migration `0042` clamps the dates already stored to the range above
+
+  _⚠️ Run `search_reindex --all --from-date <day before the upgrade>` after
+  the upgrade: the threads it changes are marked as updated._
 
 ### Security
 
+- Read every address field with the strict jmap-email parser: a display
+  name never becomes an address, and a message without exactly one From
+  address is never shown as verified (RFC 9989 §11.5)
+- The PST import takes addresses only from transport headers and MAPI
+  address properties, never from a display name, and decompresses RTF
+  bodies itself (libpff could return memory it never wrote)
+- Never show a contact name holding an "@", in the app or in push
+  notifications: the address is shown instead
+- Refuse inbound and submitted mail that rspamd or dkimpy may read otherwise
+  than the app (repeated once-only headers, a malformed header section or
+  From, ambiguous multiparts...). Imported mail is kept.
+  `MESSAGES_INBOUND_ACCEPTED_DEFECTS` accepts some of them inbound. See
+  `docs/mail-parsing.md`
+- Refuse a message with over 1 MB of `Content-*` headers: 10 MB of them took
+  over 10 s and 1.5 GB to parse. Nested forwarded messages no longer each
+  keep a copy of the message in memory
+- A message with much repeated white space no longer takes minutes to verify
+  or sign (DKIM, ARC), nor one repeating a `Content-Type` parameter or a long
+  `Reply-To` to parse
+- A crafted Drive attachment list, `srcset`, viewport height, text, quote
+  header or calendar invite in a message no longer freezes the browser tab. The
+  headers of quoted replies are found in linear time, no longer with regular
+  expressions
+- Remote images load only after consent and through the image proxy, whatever
+  names them (CSS, SVG, `background`...), in the mobile app and in print too
+- A Drive attachment card is shown only for links to the configured Drive
+- The name, photo and card of a contact are not shown for a sender that is
+  forged, unverified or signed with a weak key
+- A file whose name has no extension downloads as
+  `application/octet-stream`, and the app warns about it
+- A spam or forged message no longer names the contacts it creates, its sender
+  or its recipients
+- The message frame and its print show the nodes DOMPurify checked, never
+  their HTML parsed again. A printed message can no longer hide or cover the
+  From, To and Subject above it
+- A link with no scheme (`//host`, a path) is shown as text: rspamd checks
+  none. A URL written as text becomes a link only when rspamd extracts it with
+  the same host: not with a non-ASCII host, an `_` or a user name, nor followed
+  by a no-break space, `»` or `>`. A Drive attachment list is taken out of a
+  message as whole nodes, never joining the text or the link around it
+- `X-StMsg-*` headers in stored messages are no longer read, nor removed
+  from received mail: verdicts come from `postmark` only, and the widget's
+  Referer moves there. Stop the
+  previous version's workers, and once nothing queued before the upgrade
+  is left, run `reparse_messages --apply --limit 0`
+- Read headers written with white space before the colon (`Subject : x`):
+  the app ended the headers there
+- Show only what rspamd 4.3.4 scanned: a part, name, charset or link
+  readers may read otherwise is shown as an unnamed attachment, or not at
+  all. Subjects and display names are on one line, without bidi controls.
+  `reparse_messages --apply --limit 0` applies this to stored mail, the
+  subjects of sent mail aside. See `docs/mail-parsing.md`
+- The MPA image builds rspamd 4.3.4, patched to read invalid UTF-8 and
+  base64 as the app does. A stock rspamd still works: see
+  `docs/mail-parsing.md`. Use 4.3.4 or later: a message in ISO-2022-CN
+  can crash older ones (ICU-23165)
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML
   redirect binding signature bypass) and CVE-2026-107889 (stored XSS on the
   login page)
@@ -93,6 +357,8 @@ and this project adheres to
   and go-jose 4.1.9. They close GO-2026-6604, GO-2026-6612,
   GHSA-vp52-pcj8-j9qc, GHSA-2v4p-qf9q-27wj and GHSA-mgcc-cww5-fp2q, which
   v0.2.0 carried
+- Add recursive-resolver 0.3.0 (fixes DNSSEC validation bypasses of earlier
+  versions) and bump dnspython to 2.9.2 (CVE-2026-128089)
 - The Keycloak image removes `emSign ECC Root CA - G3` from the Java trust
   store after the eMudhra intermediate CA compromise of October 2026. The
   Comodo `AAA Certificate Services` root is already absent from the base image
@@ -108,6 +374,44 @@ and this project adheres to
 - pymta refuses Unicode format characters in envelope addresses (bidi
   overrides, zero-width space, BOM, soft hyphen), which only change how an
   address is displayed. The zero-width joiner and non-joiner stay accepted
+- A message composed in a mailbox the user can only edit, then sent from
+  another mailbox of the same domain, now goes out from the sending mailbox
+  instead of keeping the draft's From
+- Native DKIM verification ignores signatures whose `h=` does not sign
+  `From`, whose `l=` does not cover the whole body or that use `rsa-sha1`, and
+  refuses oversized keys
+- A message with several `From` header fields is never shown as verified: the
+  UI showed the first one while a DKIM signature could cover another
+- DKIM-Signature and ARC headers over 8 KB, or with more than 200 `h=`
+  entries, are refused before dkimpy checks them: its regexes are quadratic
+  and one header could hold a worker for minutes
+- A forged message can no longer escape the "forged" verdict with junk DKIM
+  signatures: a selector that cannot form a DNS name is a `fail`, and
+  From-domain signatures past the cap of 5 are `permerror`, both instead of
+  `temperror`. An aligned SPF `permerror` is a DMARC fail, not undecided
+  (RFC 7489 6.6.2): the void-lookup limit depends on the client IP
+- An ARC chain of more than 4 hops can be trusted: each key is looked up once,
+  still at most 8 per message, and the body is hashed once
+- A printed plain text message keeps its line breaks
+- A plain text message made of one long run of digits or Arabic letters no
+  longer freezes the browser tab
+- ARC trust is decided on the outermost `ARC-Seal` `d=`, which must equal the
+  `ARC-Message-Signature` `d=`. A valid AMS from a trusted sealer under
+  someone else's seal no longer lets a rewritten `ARC-Authentication-Results`
+  cancel the forged verdict
+- `Authentication-Results` comments are scrubbed with nesting and escaped
+  parentheses, so text after an inner comment is no longer read as a result
+- A DKIM signature dkimpy fails on with an unexpected error (`i=` equal to
+  `d=`, a `t=` of thousands of digits) is `permerror`, not `temperror`: a
+  junk signature no longer turns a forged message into an unverified one
+- A message holding a CR not followed by LF has no DKIM signature or ARC
+  chain counted: dkimpy and the parser that displays it would read different
+  headers, which let a valid signature cover a hidden `From`
+- A message repeating a header field that may occur once (`Subject`,
+  `Content-Type`, `Reply-To`, ...) is never shown as verified, as for `From`
+- ARC sealer keys get the DKIM key size cap, and both refuse an RSA public
+  exponent over 256 bits: a sender-chosen key could hold a worker for
+  minutes of pure-Python RSA
 
 
 ## [0.10.0] - 2026-09-29

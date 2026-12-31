@@ -131,13 +131,7 @@ def test_simple_email_delivery_with_multiple_recipients(mock_api_server, smtp_cl
 
 
 def test_email_delivery_with_non_utf8_header(mock_api_server, smtp_client):
-    """A header carrying a raw non-UTF-8 byte must not crash the milter.
-
-    pymilter hands header values to the callback decoded with
-    utf-8/surrogateescape, so a Latin-1 byte (0xe9 = 'é') arrives as the lone
-    surrogate '\\udce9'. Re-encoding it needs the same error handler — a plain
-    "utf-8" encode raised UnicodeEncodeError and tempfailed the whole message.
-    """
+    """A header carrying a raw non-UTF-8 byte is delivered, its bytes unchanged."""
 
     mock_api_server.add_mailbox("test@example.com")
 
@@ -152,8 +146,6 @@ def test_email_delivery_with_non_utf8_header(mock_api_server, smtp_client):
         b"This is a test email\r\n"
     )
 
-    # Before the fix this tempfailed (4xx) on the milter crash; it must now be
-    # accepted and delivered.
     smtp_client.sendmail(
         "sender@example.com",
         ["test@example.com"],

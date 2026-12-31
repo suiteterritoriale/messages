@@ -110,9 +110,12 @@ than the one the mailbox knows it by, and its top right corner offers:
   with the one the mailbox knows the address by, unless that name is only
   made of the address.
 - **In your contacts**, for an address the address book holds, and
-  **Open in Contacts** when `CONTACTS_FRONTEND_URL` is set: its full card, in
+  **View contact card** when `CONTACTS_FRONTEND_URL` is set: its full card, in
   a new tab of the browser, the system one from the mobile app. A contact is
   edited there, Messages editing none.
+
+Nothing of the contact is shown for a sender that is forged, unverified or
+signed with a weak key: it would vouch for whoever wrote the message.
 
 ## Other contacts
 

@@ -270,7 +270,9 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
     }, [previousSearchParams, searchParams]);
     const mailboxQuery = useMailboxesList({
         query: {
-            refetchInterval: 30 * 1000, // 30 seconds
+            // Only the unread badge needs a hidden tab to poll: it can lag to
+            // spare the server. Coming back to the tab refetches at once.
+            refetchInterval: () => (document.hidden ? 5 : 1) * 60 * 1000,
             // React Query pauses `refetchInterval` on a hidden tab, which is
             // exactly when the unread badge (use-unread-badge) needs to spot
             // mail arriving. Web Push covers that window only for the few users
@@ -308,6 +310,7 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
         MailboxHelper.persistLastActiveMailbox(user.id, selectedMailbox.id);
     }, [user?.id, selectedMailbox?.id]);
 
+    const previousUnreadInboxCount = usePrevious(selectedMailbox?.count_unread_inbox);
     const previousUnreadThreadsCount = usePrevious(selectedMailbox?.count_unread_threads);
     const previousDeliveringCount = usePrevious(selectedMailbox?.count_delivering);
     const previousUnreadMentionsCount = usePrevious(selectedMailbox?.count_unread_mentions);
@@ -704,14 +707,21 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
     }, [flattenThreads]);
 
     // Invalidate the threads query when mailbox stats change (unread messages,
-    // delivering count, unread mentions or assignments). The assignment
-    // counter is the cross-user notification channel: local assign/unassign
-    // mutations already invalidate explicitly, so this branch only fires
-    // when another user has assigned/unassigned the current user.
+    // delivering count, unread mentions or assignments). Both unread counts
+    // are needed: a reply flagged as spam moves a read thread out of the Inbox
+    // without changing the Inbox count, and archiving an unread thread leaves
+    // the mailbox-wide one unchanged. The assignment counter is the cross-user
+    // notification channel: local assign/unassign mutations already invalidate
+    // explicitly, so this branch only fires when another user has
+    // assigned/unassigned the current user.
     useEffect(() => {
         if (!selectedMailbox) return;
 
-        const hasUnreadCountChanged =
+        const hasUnreadInboxCountChanged =
+            previousUnreadInboxCount !== undefined &&
+            previousUnreadInboxCount !== selectedMailbox.count_unread_inbox;
+
+        const hasUnreadThreadsCountChanged =
             previousUnreadThreadsCount !== undefined &&
             previousUnreadThreadsCount !== selectedMailbox.count_unread_threads;
 
@@ -728,7 +738,8 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
             previousAssignedCount !== selectedMailbox.count_assigned;
 
         if (
-            hasUnreadCountChanged ||
+            hasUnreadInboxCountChanged ||
+            hasUnreadThreadsCountChanged ||
             hasDeliveringCountChanged ||
             hasUnreadMentionsCountChanged ||
             hasAssignedCountChanged
@@ -736,7 +747,7 @@ export const MailboxProvider = ({ children }: PropsWithChildren) => {
             invalidateThreadsStats();
             queryClient.invalidateQueries({ queryKey: getMailboxThreadsListQueryKeyPrefix(selectedMailbox?.id) });
         }
-    }, [selectedMailbox?.count_unread_threads, selectedMailbox?.count_delivering, selectedMailbox?.count_unread_mentions, selectedMailbox?.count_assigned]);
+    }, [selectedMailbox?.count_unread_inbox, selectedMailbox?.count_unread_threads, selectedMailbox?.count_delivering, selectedMailbox?.count_unread_mentions, selectedMailbox?.count_assigned]);
 
     // Invalidate the thread messages query to refresh the thread messages when there is a new message
     useEffect(() => {
