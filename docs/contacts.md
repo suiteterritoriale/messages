@@ -183,8 +183,8 @@ Contacts is unavailable](#when-contacts-is-unavailable)).
 ### Users who never came to Contacts
 
 Contacts refuses the reports of a user it does not know, unless the channel also
-holds `users:create`. It then creates their account from their `sub` and their
-email, and completes it at their first visit.
+holds `interactions:create_user`. It then creates their account from their `sub`
+and their email, and completes it at their first visit.
 
 Before granting this scope, check that Messages and Contacts get the same `sub`
 for the same person: otherwise their first login to Contacts may be refused. See
