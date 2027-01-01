@@ -235,7 +235,12 @@ and this project adheres to
   is behind the server's
 - A calendar invite with an invalid date no longer breaks the message view;
   an invite that still fails to render is shown as a plain attachment.
-  All-day invites show their own days west of UTC, not the day before
+  All-day invites, and the last day of a recurring one, show their own days
+  west of UTC, not the day before
+- Calendar invites showed European times one hour early in the last week of
+  October 2026 (fixed in `ts-ics` 2.4.10), and times without a time zone in
+  UTC instead of the reader's. An alarm after an attendee no longer hides the
+  answer buttons, nor a cancellation when it follows the status
 - The calendar conflicts check skips a stored event whose date cannot be
   read instead of failing, and an invite added to the calendar drops dates
   that cannot be read, repeated DTSTART and huge sub-hourly recurrences
@@ -320,11 +325,14 @@ and this project adheres to
 - The message frame and its print show the nodes DOMPurify checked, never
   their HTML parsed again. A printed message can no longer hide or cover the
   From, To and Subject above it
-- A link with no scheme (`//host`, a path) is shown as text: rspamd checks
-  none. A URL written as text becomes a link only when rspamd extracts it with
-  the same host: not with a non-ASCII host, an `_` or a user name, nor followed
-  by a no-break space, `»` or `>`. A Drive attachment list is taken out of a
-  message as whole nodes, never joining the text or the link around it
+- A link with no scheme or slashes (`//host`, a path, `https:host`), or
+  written so that rspamd reads no host or another (an empty port, an empty
+  user name, a `'` in the host...) is shown as text. A URL written as text
+  becomes a link only when rspamd extracts it with the same host: not with a
+  non-ASCII host, an `_` or a user name, nor followed by a no-break space, `»`
+  or `>`. The links of a calendar invite follow the same rule. A Drive
+  attachment list is taken out of a message as whole nodes, never joining the
+  text or the link around it
 - `X-StMsg-*` headers in stored messages are no longer read, nor removed
   from received mail: verdicts come from `postmark` only, and the widget's
   Referer moves there. Stop the

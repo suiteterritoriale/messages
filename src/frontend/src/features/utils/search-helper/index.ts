@@ -13,37 +13,30 @@ const KEYS_FLATTEN = Object.entries(SearchFiltersMap).reduce((acc, [, keys]) => 
 const KEYS_SINGLE = Object.fromEntries(Object.entries(KEYS_FLATTEN).filter(([key]) => key.includes('_')));
 const KEYS_PAIR = Object.fromEntries(Object.entries(KEYS_FLATTEN).filter(([key]) => !key.includes('_')));
 
+const findKey = (keys: Record<string, string[]>, localizedKey: string) =>
+    Object.keys(keys).find((key) => keys[key].includes(localizedKey))!;
+
 export class SearchHelper {
     static parseSearchQuery = (query: string): Record<string, string | boolean> => {
         const result: Record<string, string | boolean> = {};
-        // A group is a string of the form from:"value" or to:"value" or text:"value"
-        const regex_keys_single = new RegExp(Object.values(KEYS_SINGLE).flat().join('|'), 'g');
-        const regex_keys_pair = new RegExp(`(${Object.values(KEYS_PAIR).flat().join('|')}):"[^"]*"`, 'g');
-        const single_matches = query.match(regex_keys_single);
-        const pair_matches = query.match(regex_keys_pair);
+        // Filters are whole words. Pairs, of the form from:"value", are removed
+        // first: a value can hold anything but quotes.
+        const regex_keys_pair = new RegExp(`(^|\\s)(${Object.values(KEYS_PAIR).flat().join('|')}):"([^"]*)"`, 'g');
+        const regex_keys_single = new RegExp(`(^|\\s)(${Object.values(KEYS_SINGLE).flat().join('|')})(?=\\s|$)`, 'g');
 
-        // Extract remaining text
-        let rawText = query
-            .replace(regex_keys_single, '')
-            .replace(regex_keys_pair, '')
+        const rawText = query
+            .replace(regex_keys_pair, (_match, space, localizedKey, value) => {
+                result[findKey(KEYS_PAIR, localizedKey)] = value;
+                return space;
+            })
+            // Single values (e.g "is:unread", "in:trash")
+            .replace(regex_keys_single, (_match, space, localizedKey) => {
+                const key = findKey(KEYS_SINGLE, localizedKey);
+                if (key.startsWith('in_')) result['in'] = key.split('_')[1];
+                else result[key] = true;
+                return space;
+            })
             .trim();
-
-        // Process key-value pairs (e.g "from:value")
-        pair_matches?.forEach(match => {
-            const [localizedKey, value] = match.split(':');
-            const key = Object.entries(KEYS_PAIR).find(([, value]) => value.includes(localizedKey))?.[0];
-            if (key) result[key] = value?.replace(/"/g, '');
-            else rawText = `${rawText} ${match}`;
-        });
-
-
-        // Process single value (e.g "is_unread", "in_trash")
-        single_matches?.forEach(match => {
-            const key = Object.entries(KEYS_SINGLE).find(([, value]) => value.includes(match))?.[0];
-            if (!key) rawText = `${rawText} ${match}`;
-            else if(key.startsWith('in_')) result['in'] = key.split('_')[1];
-            else result[key] = true;
-        });
 
         if (rawText) {
             result.text = rawText;
@@ -68,8 +61,10 @@ export class SearchHelper {
                 if (value === 'all_messages' ||  !isFiltersMapKey(filterKey)) return acc;
                 return `${i18nFiltersMap[filterKey][0]} ${acc}`;
             }
-            if ((value as string).trim() && isFiltersMapKey(key)) {
-                return `${i18nFiltersMap[key][0]}:"${value}" ${acc}`;
+            // A quote would end the value.
+            const unquoted = (value as string).replace(/"/g, '');
+            if (unquoted.trim() && isFiltersMapKey(key)) {
+                return `${i18nFiltersMap[key][0]}:"${unquoted}" ${acc}`;
             }
             return acc;
         }, data.get('text') as string).trim();

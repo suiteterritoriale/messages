@@ -138,6 +138,14 @@ describe("invalid invite dates", () => {
             }
         });
 
+        it("shows the last day of a recurrence", () => {
+            const until = (value: string) =>
+                formatRecurrenceRule(parseVevent(`RRULE:FREQ=DAILY;UNTIL=${value}`).recurrenceRule!, t, "en-US");
+            expect(until("20260630")).toContain("June 30, 2026");
+            // 22:00 in New York.
+            expect(until("20260630T020000Z")).toContain("June 29, 2026");
+        });
+
         it("keeps a midnight-to-midnight meeting a timed event", () => {
             const event = parseVevent("DTSTART:20260601T000000Z\r\nDTEND:20260602T000000Z");
             expect(isDateOnlyEvent(event)).toBe(false);

@@ -146,6 +146,7 @@ function dangers(root: ParentNode): string[] {
 }
 
 describe("the shown message on random messages", () => {
+    const first = Number(process.env.FUZZ_FIRST_SEED ?? 0);
     const seeds = Number(process.env.PIPELINE_FUZZ_SEEDS ?? 400);
     const options = {
         canDisplayExternalImages: true,
@@ -155,7 +156,7 @@ describe("the shown message on random messages", () => {
     };
 
     it("holds nothing that runs, as it was checked", () => {
-        for (let seed = 0; seed < seeds; seed += 1) {
+        for (let seed = first; seed < first + seeds; seed += 1) {
             const next = random(seed);
             const bodyParts = parts(next);
             const context = `seed ${seed}: ${JSON.stringify(bodyParts)}`;

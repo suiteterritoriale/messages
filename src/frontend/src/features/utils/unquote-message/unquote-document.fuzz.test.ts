@@ -76,10 +76,11 @@ function message(next: () => number, depth = 0): string {
 const text = (root: Element) => (root.textContent ?? "").replace(/\s+/g, "");
 
 describe("unquoteDocument on random messages", () => {
+    const first = Number(process.env.FUZZ_FIRST_SEED ?? 0);
     const seeds = Number(process.env.UNQUOTE_FUZZ_SEEDS ?? 150);
 
     it("wraps what it would remove, and keeps every node it wraps", () => {
-        for (let seed = 0; seed < seeds; seed += 1) {
+        for (let seed = first; seed < first + seeds; seed += 1) {
             const html = message(random(seed));
             for (const options of OPTIONS.filter((o) => o.mode === "wrap")) {
                 const context = `seed ${seed} ${JSON.stringify(options)}: ${JSON.stringify(html)}`;
@@ -105,7 +106,7 @@ describe("unquoteDocument on random messages", () => {
     }, 300_000);
 
     it("removes quotes with the default options", () => {
-        for (let seed = 0; seed < seeds; seed += 1) {
+        for (let seed = first; seed < first + seeds; seed += 1) {
             const html = message(random(seed));
             const context = `seed ${seed}: ${JSON.stringify(html)}`;
             const doc = new DOMParser().parseFromString(html, "text/html");

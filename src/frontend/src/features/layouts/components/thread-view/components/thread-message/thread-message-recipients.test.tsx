@@ -75,6 +75,15 @@ describe("ThreadMessageRecipients", () => {
         expect(new Set(getDeliveryStatus.mock.calls.map(([entry]) => entry.id))).toEqual(new Set(["1"]));
     });
 
+    it("draws no more recipients than a line can hold, and counts the others", async () => {
+        const { container } = await render(
+            Array.from({ length: 1000 }, (_, index) => ({ name: null, email: `user${index}@example.org` }))
+        );
+
+        expect(getLines(container)).toHaveLength(100);
+        expect(container.querySelector(".thread-message__recipients-more")).not.toBeNull();
+    });
+
     it("shows no Reply to group without Reply-To addresses", async () => {
         const { container } = await render([]);
 

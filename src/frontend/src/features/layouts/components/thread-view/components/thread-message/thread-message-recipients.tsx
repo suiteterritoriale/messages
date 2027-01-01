@@ -37,12 +37,20 @@ const toEntries = (recipients: readonly MessageRecipient[]): RecipientEntry[] =>
     recipients.map((recipient) => ({ key: recipient.id, recipient }));
 
 /**
+ * How many recipients the measuring pass of the collapsed line draws, to keep
+ * those that fit. Drawing all of them, which can be tens of thousands, freezes
+ * the tab. 100 is more than a line holds on any screen. The others are
+ * still counted in "and X more", and listed once expanded.
+ */
+const MAX_COLLAPSED_ITEMS = 100;
+
+/**
  * Recipients of a message, Apple Mail style: a single collapsed line
  * "To: a, b Copy: c and X more" by default. Clicking "and X more" expands to
  * the full grouped list (To / Copy / BCC / Reply to on separate rows).
  *
  * The collapsed line cannot be laid out with CSS alone because the exact
- * overflow count must be displayed: a first render pass draws every recipient
+ * overflow count must be displayed: a first render pass draws the recipients
  * in a single hidden-overflow row to measure item widths, then only the items
  * fitting next to the "and X more" button are kept. Widths are cached and the
  * visible count is recomputed on container resize.
@@ -57,7 +65,7 @@ const ThreadMessageRecipients = ({
 }: ThreadMessageRecipientsProps) => {
     const { t } = useTranslation();
     const [isExpanded, setIsExpanded] = useState(false);
-    // null = measuring pass: render every item to capture their widths.
+    // null = measuring pass: render the items to capture their widths.
     const [visibleCount, setVisibleCount] = useState<number | null>(null);
     const containerRef = useRef<HTMLDivElement | null>(null);
     const itemRefs = useRef<(HTMLSpanElement | null)[]>([]);
@@ -102,7 +110,7 @@ const ThreadMessageRecipients = ({
             usedWidth += widths[count];
             count += 1;
         }
-        if (count >= widths.length) return widths.length;
+        if (count >= items.length) return count;
         // Free up room for the "and X more" button, but always keep one recipient.
         while (count > 1 && usedWidth + moreWidthRef.current > containerWidth) {
             count -= 1;
@@ -121,7 +129,7 @@ const ThreadMessageRecipients = ({
         if (isExpanded || visibleCount !== null) return;
         const container = containerRef.current;
         if (!container) return;
-        itemWidthsRef.current = items.map((_, index) => itemRefs.current[index]?.offsetWidth ?? 0);
+        itemWidthsRef.current = items.slice(0, MAX_COLLAPSED_ITEMS).map((_, index) => itemRefs.current[index]?.offsetWidth ?? 0);
         moreWidthRef.current = ghostMoreRef.current?.offsetWidth ?? 0;
         setVisibleCount(computeVisibleCount(container.clientWidth));
     });
@@ -185,7 +193,7 @@ const ThreadMessageRecipients = ({
     }
 
     const isMeasuring = visibleCount === null;
-    const renderedItems = isMeasuring ? items : items.slice(0, visibleCount);
+    const renderedItems = items.slice(0, visibleCount ?? MAX_COLLAPSED_ITEMS);
     const hiddenCount = items.length - renderedItems.length;
 
     return (

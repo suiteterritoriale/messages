@@ -108,6 +108,56 @@ describe("linkifyNode", () => {
         ["see https://a.example!?x next", null],
         ["see www.a.example.123 next", null],
         ["see https://1071396130/ next", null],
+        // The path of the URL before, to rspamd.
+        ["https:a/https://evil.example", null],
+        ["http:/a?https://evil.example", null],
+        ["ftp.a/https://evil.example", null],
+        ["https:a/\u00a0https://evil.example", null],
+        ["https:a/ https://b.example", "https://b.example"],
+        ["voir:https://b.example", "https://b.example"],
+        // A user name.
+        ["see https://evil.example'@ next", null],
+        ['see https://evil.example"x@y next', null],
+        ["see <https://evil.example>@ next", null],
+        ["see https://b.example/x'@ next", "https://b.example/x"],
+        ["a@x.example:https://b.example", "https://b.example"],
+        // A password, white space first.
+        ["see https:a: https://evil.example/x@y next", null],
+        ["see www.: https://evil.example/x@y next", null],
+        ["see https:a: https://b.example/x next", "https://b.example/x"],
+        ["see https:a: https://b.example/x a@b.example", "https://b.example/x"],
+        ["see a: https://b.example/x@y next", "https://b.example/x@y"],
+        // After "<", rspamd reads a URL on past a line break.
+        ["see <https://a.example\nx.evil.example/ next", null],
+        ["see <https://a.example\r\nx.evil.example/ next", null],
+        ["see <https:a/\nhttps://evil.example next", null],
+        ["see <www.a/\nwww.evil.example next", "https://www.a/"],
+        ["see <https:a/>\nhttps://b.example next", "https://b.example"],
+        ["see <https:a/ \nhttps://b.example next", "https://b.example"],
+        ["see <https://a.example/x\nnext", "https://a.example/x"],
+        ["see <https://a.example>\nnext", "https://a.example"],
+        ["see (https:a/\nhttps://b.example next", "https://b.example"],
+        // Characters it drops first: a soft hyphen, a zero width space.
+        ["see <\u00ADhttps:a/\nhttps://evil.example next", null],
+        ["see h\u200Bttps:a/https://evil.example next", null],
+        ["see w\u200Dww.a/https://evil.example next", null],
+        ["see https:a\u00AD:\nhttps://evil.example/x@y next", null],
+        ["see \u00ADhttps://b.example next", "https://b.example"],
+        ["a\u00ADb\u00ADhttps://b.example next", "https://b.example"],
+        ["see h\u200Bttps:a/ https://b.example next", "https://b.example"],
+        // White space rspamd extracts no "www." URL, or port, next to.
+        ["see \vwww.evil.example next", null],
+        ["see\rwww.evil.example next", null],
+        // A line break it removes after a "<", so "www." follows a letter.
+        ["a <b\nwww.evil.example next", null],
+        ["a <b\nhttps://a.example next", "https://a.example"],
+        ["a <b\r\nwww.a.example next", "https://www.a.example"],
+        ["a <b\n\nwww.a.example next", "https://www.a.example"],
+        ["a <b>\nwww.a.example next", "https://www.a.example"],
+        ["a <\nwww.a.example next", "https://www.a.example"],
+        ["see https://evil.example:80\v next", null],
+        ["see www./x next", null],
+        ["see www.# next", null],
         // Hosts readers may resolve otherwise.
         ["see https://good.example@a.example/x next", null],
         ["see https://a.example\\@good.example/ next", null],
@@ -120,7 +170,7 @@ describe("linkifyNode", () => {
         ["see https://1.2.3.256/x next", null],
     ])("links %j only as rspamd extracts it", (text, href) => {
         const container = document.createElement("div");
-        container.innerHTML = linkifyHtml(`<p>${text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</p>`);
+        container.innerHTML = linkifyHtml(`<p>${text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\r/g, "&#13;")}</p>`);
         const anchors = Array.from(container.querySelectorAll("a"));
         expect(anchors.map(anchor => anchor.getAttribute("href"))).toEqual(href ? [href] : []);
     });
@@ -273,6 +323,32 @@ describe("linkifyNode with the sources", () => {
         expect(linked(source)).toEqual([]);
     });
 
+    // The shown text lacks what follows the URL for rspamd: the sanitizer
+    // drops an element with its content, or browsers a tag left open.
+    it.each([
+        ["https://a.example<iframe>@evil.example</iframe>", []],
+        ["https://a.example<video>.evil.example</video>", []],
+        ["https://a.example:80<a href='https://b.example/->x</a>", []],
+        ["https://a.example <iframe>@evil.example</iframe>", ["https://a.example"]],
+        ["https://a.example<title>@evil.example</title>", ["https://a.example"]],
+        ["https://a.example<p>next</p>", ["https://a.example"]],
+    ])("reads what is not shown of %s", (source, hrefs) => {
+        const container = document.createElement("div");
+        container.innerHTML = linkifyHtml(source.replace(/<.*/, ""), [htmlSource(source)]);
+        expect(Array.from(container.querySelectorAll("a")).map(anchor => anchor.getAttribute("href"))).toEqual(hrefs);
+    });
+
+    // rspamd reads no text in the first ones.
+    it.each([
+        ["&lt; https://a.example", "< https://a.example", false],
+        ["&lt;3 https://a.example", "<3 https://a.example", false],
+        [" &lt;3 https://a.example", " <3 https://a.example", true],
+        ["&lt;3 <b>https://a.example</b>", "<3 <b>https://a.example</b>", true],
+        ["&lt;3 https://a.example", "&lt;3 https://a.example", true],
+    ])("links %s, sent as %s: %s", (html, source, isLinked) => {
+        expect(linkifyHtml(html, [htmlSource(source)]).includes("<a ")).toBe(isLinked);
+    });
+
     it("should leave out the content of a style element", () => {
         // rspamd 4.3.4 extracts "https://a.example/phttps://b.example".
         const source = "https://a.example/p<style> p{color:red} </style><b>https://b.example</b><br>text";
@@ -324,6 +400,10 @@ describe("linkifyNode in linear time", () => {
         fast(() => linkifyHtml(`<p>https://a${",".repeat(100_000)}x</p>`));
     });
 
+    it.each(["&lt;https:a\n", "https:a: @", "https:///", "https:/ /:", "www."])("should read many %j", (content) => {
+        fast(() => linkifyHtml(`<p>${content.repeat(50_000)}</p>`));
+    });
+
     it("should check many URLs against a long source", () => {
         const html = "<p>" + Array.from({ length: 2_000 }, (_, i) => `https://a${i}.example`).join(" ") + "</p>";
         const text = "x".repeat(5_000_000);
@@ -333,7 +413,7 @@ describe("linkifyNode in linear time", () => {
     // 10 MB, the default limit of an incoming message: a pattern overflowed the stack.
     it.each(['""', "x"])("should read one long tag of %s", (content) => {
         const source = `a<a ${content.repeat(10_000_000 / content.length)}>b`;
-        expect(htmlSource(source)).toEqual({ text: "a\nb", joined: "" });
+        expect(htmlSource(source)).toMatchObject({ text: "a\nb", joined: "" });
     });
 
     it.each(["a ", "a=1 ", "a ='b'\n", " ", "a", '"" '])("should check a tag of many %j", (content) => {

@@ -41,6 +41,22 @@ describe('SearchHelper', () => {
         });
     });
 
+    it.each(['Re: hello', 'admin:spam', 'in:trash', 'to:', '12:30'])('should keep the subject %s', (subject) => {
+        const formData = new FormData();
+        formData.append('subject', subject);
+        formData.append('text', 'main:sent Code:1');
+        const query = SearchHelper.serializeSearchFormData(formData, 'en-US');
+        expect(SearchHelper.parseSearchQuery(query)).toEqual({ subject, text: 'main:sent Code:1' });
+    });
+
+    it('should not let a quote end a value', () => {
+        const formData = new FormData();
+        formData.append('text', 'x');
+        formData.append('subject', 'say "in:trash" now');
+        const query = SearchHelper.serializeSearchFormData(formData, 'en-US');
+        expect(SearchHelper.parseSearchQuery(query)).toEqual({ subject: 'say in:trash now', text: 'x' });
+    });
+
     describe('serializeSearchFormData', () => {
         it('should serialize simple text', () => {
             const formData = new FormData();

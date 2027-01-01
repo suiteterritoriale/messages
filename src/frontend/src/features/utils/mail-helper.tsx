@@ -434,9 +434,17 @@ class MailHelper {
      * compares them: the first spelling met is kept.
      */
     static uniqueAddresses(emails: string[]): string[] {
-        return emails.filter((email, index) =>
-            emails.findIndex((other) => this.isSameAddress(other, email)) === index
-        );
+        return this.addressesNotIn(emails, new Set());
+    }
+
+    /** `uniqueAddresses`, also without those whose key is in `seen`. Adds the keys of the others to it. */
+    private static addressesNotIn(emails: string[], seen: Set<string>): string[] {
+        return emails.filter((email) => {
+            const key = this.addressKey(email);
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+        });
     }
 
     /**
@@ -444,11 +452,10 @@ class MailHelper {
      * over Cc, which wins over Bcc.
      */
     static dedupeRecipients({ to = [], cc = [], bcc = [] }: { to?: string[]; cc?: string[]; bcc?: string[] }): { to: string[]; cc: string[]; bcc: string[] } {
-        const isListedIn = (emails: string[]) => (email: string) =>
-            emails.some((other) => this.isSameAddress(other, email));
-        const uniqueTo = this.uniqueAddresses(to);
-        const uniqueCc = this.uniqueAddresses(cc).filter((email) => !isListedIn(uniqueTo)(email));
-        const uniqueBcc = this.uniqueAddresses(bcc).filter((email) => !isListedIn([...uniqueTo, ...uniqueCc])(email));
+        const seen = new Set<string>();
+        const uniqueTo = this.addressesNotIn(to, seen);
+        const uniqueCc = this.addressesNotIn(cc, seen);
+        const uniqueBcc = this.addressesNotIn(bcc, seen);
         return { to: uniqueTo, cc: uniqueCc, bcc: uniqueBcc };
     }
 

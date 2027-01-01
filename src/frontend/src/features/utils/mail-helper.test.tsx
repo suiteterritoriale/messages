@@ -1377,6 +1377,13 @@ describe('MailHelper', () => {
       expect(MailHelper.dedupeRecipients({ cc: ['bob@example.com', 'BOB@example.com'] }))
         .toEqual({ to: [], cc: ['bob@example.com'], bcc: [] });
     });
+
+    it('should not take quadratic time on a long list', () => {
+      const cc = Array.from({ length: 20_000 }, (_, index) => `user${index}@example.com`);
+      const start = performance.now();
+      expect(MailHelper.dedupeRecipients({ cc }).cc).toEqual(cc);
+      expect(performance.now() - start).toBeLessThan(5_000);
+    });
   });
 
   describe('reply addresses', () => {

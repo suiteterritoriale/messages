@@ -525,12 +525,13 @@ export const MessageForm = forwardRef<MessageFormHandle, MessageFormProps>(({
     // Only an unverified sender gets a warning: replying to the Reply-To an
     // authenticated domain chose is the daily case of contact forms and
     // mailing lists, and a warning on each of them would soon go unread.
-    const suspiciousReplyToAddresses = useMemo(
-        () => repliedMessage ? MailHelper.getSuspiciousReplyToAddresses(repliedMessage).map(({ email }) => email) : [],
+    const suspiciousReplyToKeys = useMemo(
+        () => new Set(repliedMessage
+            ? MailHelper.getSuspiciousReplyToAddresses(repliedMessage).map(({ email }) => MailHelper.addressKey(email))
+            : []),
         [repliedMessage]
     );
-    const isSuspiciousReplyToAddress = (email: string) =>
-        suspiciousReplyToAddresses.some((address) => MailHelper.isSameAddress(address, email));
+    const isSuspiciousReplyToAddress = (email: string) => suspiciousReplyToKeys.has(MailHelper.addressKey(email));
     const suspiciousReplyToRecipients = MailHelper.uniqueAddresses(allRecipients.filter(isSuspiciousReplyToAddress));
     const showReplyToWarning = suspiciousReplyToRecipients.length > 0;
     // Also marks the chip, so the address the banner warns about stands out

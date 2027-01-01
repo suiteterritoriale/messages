@@ -87,8 +87,6 @@ export function collapseRecurringEvents(events: IcsEvent[]): IcsEvent[] {
     return [...byKey.values()];
 }
 
-export { TextHelper } from "@/features/utils/text-helper";
-
 /**
  * Detect all-day events by checking if start/end are both at midnight.
  * Checks both local and UTC midnight because ICS VALUE=DATE fields are
@@ -213,6 +211,8 @@ export function formatRecurrenceRule(
     } else if (until) {
         const dateFormatter = new Intl.DateTimeFormat(language, {
             dateStyle: "long",
+            // ts-ics gives a day without a time as UTC midnight.
+            timeZone: rule.until?.type === "DATE" ? "UTC" : undefined,
         });
         text += ` · ${t("until {{date}}", { date: dateFormatter.format(until) })}`;
     }

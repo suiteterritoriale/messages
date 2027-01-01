@@ -78,7 +78,7 @@
     "react-stately": "3.48.0",
     "react-toastify": "11.1.0",
     "sass": "1.97.3",
-    "ts-ics": "2.4.0",
+    "ts-ics": "2.4.10",
     "zod": "4.3.6",
     "zod-from-json-schema": "0.5.2"
   },

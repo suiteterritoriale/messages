@@ -25,14 +25,48 @@ export const MIN_IMAGE_SIZE = 4;
 
 const SCHEME_OR_FRAGMENT = /^(?:[a-z][a-z\d+.-]*:|#)/i;
 
+// User, host and port of a web link. With fewer than two slashes, browsers
+// open a path of the app, whose URL is the base of the frame.
+const WEB_AUTHORITY = /^(?:https?|ftp):(?:[\\/]{2,}([^\\/?#]*))?/i;
+
+// Written so, rspamd 4.3.4 reads no URL where a browser opens one: an empty
+// user name with its ":", an empty port or port 0, a host label starting with
+// "-", or, before a port, a host percent-encoded or with ignored characters.
+// "(?:^|@)[^@%]*%[^@]*$" is a "%" after the last "@", in linear time.
+const UNREAD_AUTHORITY = /^(?::|%3a).*@|:0*$|(?:^|[.@])-|(?:^|@)[^@%]*%[^@]*$|\p{Default_Ignorable_Code_Point}/isu;
+
+// A host as `URL` gives it. At any other character, rspamd may end the host.
+const READ_HOST = /^(?:(?:[a-z\d_][a-z\d_-]*\.)*[a-z\d_][a-z\d_-]*\.?|\[[\da-f:.]+\])$/;
+
 /**
- * Whether `url` starts with a scheme or is a fragment, as the URL parser
- * reads it: leading C0 controls and spaces, tabs and newlines left out.
+ * Whether rspamd reads the link `url`, with the host a browser opens: a
+ * fragment, or a URL with its scheme. As the URL parser, it leaves out C0
+ * controls and spaces around, tabs and newlines.
  */
-export function hasSchemeOrFragment(url: string): boolean {
+export function isLinkRead(url: string): boolean {
     let start = 0;
-    while (start < url.length && url.charCodeAt(start) <= 0x20) start += 1;
-    return SCHEME_OR_FRAGMENT.test(url.slice(start).replace(/[\t\n\r]/g, ""));
+    let end = url.length;
+    while (start < end && url.charCodeAt(start) <= 0x20) start += 1;
+    while (end > start && url.charCodeAt(end - 1) <= 0x20) end -= 1;
+    const target = url.slice(start, end).replace(/[\t\n\r]/g, "");
+
+    const webLink = WEB_AUTHORITY.exec(target);
+    if (webLink === null) {
+        return SCHEME_OR_FRAGMENT.test(target);
+    }
+    const authority: string | undefined = webLink[1];
+    if (!authority) {
+        return false;
+    }
+    // NFKC: rspamd drops "https://evil．example:80", with a full-width dot.
+    if (UNREAD_AUTHORITY.test(authority) || authority !== authority.normalize("NFKC")) {
+        return false;
+    }
+    try {
+        return READ_HOST.test(new URL(target).hostname);
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -97,12 +131,12 @@ export function sanitizeTextHtml(
     const domPurify = DomPurify();
 
     domPurify.addHook("afterSanitizeAttributes", function (node) {
-        // rspamd reads a link only with its scheme: one with none
-        // ("//host", "\\host", "/path") would lead where it never looked, from
-        // the frame, whose base URL is the app's.
+        // A link rspamd does not read would lead where it never looked. One
+        // with no scheme ("//host", "\\host", "/path") would, from the frame,
+        // whose base URL is the app's.
         for (const namespace of [null, XLINK_NAMESPACE]) {
             const href = node.getAttributeNS(namespace, "href");
-            if (href !== null && !hasSchemeOrFragment(href)) {
+            if (href !== null && !isLinkRead(href)) {
                 node.removeAttributeNS(namespace, "href");
             }
         }

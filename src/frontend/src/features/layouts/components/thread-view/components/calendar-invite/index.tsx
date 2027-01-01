@@ -26,7 +26,6 @@ import {
     getEventEnd,
     getEventStart,
     isDateOnlyEvent,
-    TextHelper,
     formatEventDateRange,
     formatRecurrenceRule,
     getAttendeeStatusInfo,
@@ -34,6 +33,8 @@ import {
     collapseRecurringEvents,
 } from "./calendar-helper";
 import { cleanEventForDisplay } from "./event-display";
+import { readInviteUrls, renderInviteLinks } from "./invite-links";
+import { prepareIcs } from "./prepare-ics";
 import { CalendarSelect } from "./calendar-select";
 
 type CalendarInviteProps = {
@@ -374,11 +375,13 @@ export function buildAttendeeList(event: IcsEvent): AttendeeEntry[] {
  */
 const EventCard = ({
     event,
+    linkUrls,
     language,
     conflicts,
     headerRight,
 }: {
     event: IcsEvent;
+    linkUrls: ReadonlySet<string>;
     language: string;
     conflicts: ConflictInfo[];
     headerRight?: ReactNode;
@@ -516,10 +519,7 @@ const EventCard = ({
                             className="calendar-invite__detail-icon"
                         />
                         <span>
-                            {TextHelper.renderLinks(
-                                [display.location],
-                                { props: { className: "calendar-invite__link" } }
-                            )}
+                            {renderInviteLinks(display.location, linkUrls, "calendar-invite__link")}
                         </span>
                     </div>
                 )}
@@ -533,10 +533,7 @@ const EventCard = ({
                             className="calendar-invite__detail-icon"
                         />
                         <span>
-                            {TextHelper.renderLinks(
-                                [display.url],
-                                { props: { className: "calendar-invite__link" } }
-                            )}
+                            {renderInviteLinks(display.url, linkUrls, "calendar-invite__link")}
                         </span>
                     </div>
                 )}
@@ -550,7 +547,7 @@ const EventCard = ({
                             className="calendar-invite__detail-icon"
                         />
                         <div>
-                            <p>{TextHelper.renderLinks([displayedDescription])}</p>
+                            <p>{renderInviteLinks(displayedDescription, linkUrls)}</p>
                             {descriptionTruncated && (
                                 <button
                                     type="button"
@@ -653,18 +650,27 @@ const EventCard = ({
     );
 };
 
-const fetchAndParseCalendar = async (url: string): Promise<IcsCalendar> => {
+const NO_URLS: ReadonlySet<string> = new Set();
+
+type ParsedInvite = {
+    calendar: IcsCalendar;
+    linkUrls: ReadonlySet<string>;
+};
+
+const fetchAndParseCalendar = async (url: string): Promise<ParsedInvite> => {
     const response = await fetch(url, { credentials: "include" });
     if (!response.ok) {
         throw new Error(`HTTP error: ${response.status}`);
     }
-    const icsContent = await response.text();
-    // Property names are case-insensitive (RFC 5545), but ts-ics only reads
-    // upper-case names. Without this, a "method:REPLY" line gives no method.
-    return convertIcsCalendar(
+    const content = await response.arrayBuffer();
+    const icsContent = new TextDecoder().decode(content);
+    const calendar = convertIcsCalendar(
         undefined,
-        icsContent.replace(/^method(?=[:;])/im, "METHOD"),
+        prepareIcs(icsContent, Intl.DateTimeFormat().resolvedOptions().timeZone),
     );
+    // A byte order mark is kept: rspamd may not know the format after one.
+    const rawContent = new TextDecoder("utf-8", { ignoreBOM: true }).decode(content);
+    return { calendar, linkUrls: readInviteUrls(rawContent) };
 };
 
 const fetchIcsContent = async (url: string): Promise<string> => {
@@ -727,7 +733,7 @@ export const CalendarInvite = ({
     const language = i18n.resolvedLanguage || "en";
 
     // Fetch and parse calendar data
-    const { data: calendar, isLoading, isError, refetch } = useQuery<IcsCalendar>({
+    const { data: { calendar, linkUrls } = {}, isLoading, isError, refetch } = useQuery<ParsedInvite>({
         queryKey: ["calendar-invite", downloadUrl],
         queryFn: () => fetchAndParseCalendar(downloadUrl),
         meta: { noGlobalError: true },
@@ -1270,6 +1276,7 @@ export const CalendarInvite = ({
                 <EventCard
                     key={event.uid || index}
                     event={event}
+                    linkUrls={linkUrls ?? NO_URLS}
                     language={language}
                     conflicts={index === 0 ? conflicts : []}
                     headerRight={index === 0 ? headerRight : null}

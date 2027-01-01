@@ -98,7 +98,39 @@ describe("layer 1 — sanitiser blocks script execution", () => {
     "path/x",
     "1http://evil.example/",
     "",
-  ])("drops a link with no scheme, which rspamd never reads: %j", (href) => {
+    // Written so that a browser opens evil.example and rspamd reads no URL.
+    "https://evil.example:",
+    "https://evil.example:/x",
+    "https:\\\\evil.example:?x",
+    "https://u@evil.example:#x",
+    "https://:@evil.example/",
+    "https://:p@evil.example/",
+    "https://%3Ap@evil.example/",
+    "https://-x.evil.example/",
+    "https://u@-x.evil.example/",
+    "https://.evil.example/",
+    "https://evil.example\u00ad:8080/",
+    "https://ev\u200bil.example:8080/",
+    "https://evil\uff0eexample:8080/",
+    "https://evil%2eexample:8080/",
+    "https://evil\uff0f@evil.example/",
+    // rspamd reads another host.
+    "https://a'x.evil.example/",
+    "https://a(x.evil.example/",
+    "https://a+x.evil.example/",
+    "https://a{x.evil.example/",
+    // Without two slashes, browsers open a path of the app.
+    "https:evil.example",
+    "HTTP:/evil.example/x",
+    "https:\\evil.example/x",
+    "https:\n/evil.example/x",
+    "ftp:evil.example",
+    // Opens nothing.
+    "https://",
+    "https://evil.example:99999/",
+    "https://evil.example:0/",
+    "https://evil.example:00",
+  ])("drops a link rspamd reads no host of, or another: %j", (href) => {
     for (const payload of [
       `<a href="${href}">x</a>`,
       `<map name="m"><area href="${href}"></map>`,
@@ -112,10 +144,19 @@ describe("layer 1 — sanitiser blocks script execution", () => {
     }
   });
 
+  it("checks a link full of \"%\" in linear time", () => {
+    const start = performance.now();
+    sanitizeTextHtml(`<a href="https://${"%".repeat(100_000)}@evil.example/">x</a>`, new Map());
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   it.each([
     "https://a.example/", " https://a.example/", "\nhttps://a.example/", "HTTPS://a.example/",
     "mailto:a@b.example", "tel:+331", "#part", " #part",
-  ])("keeps a link with a scheme or a fragment: %j", (href) => {
+    "https://a.example:8080/", "https://a.example:080/", "https://u:p@a.example/", "https://a_b.example./", "http:\\\\a.example\\x", "http:///a.example",
+    "https://bücher.example:8080/", "https://xn--bcher-kva.example/", "http://192.0.2.1/", "https://[2001:db8::1]:8080/",
+    "https://localhost/x:y@z", "https://a.example/x:", "https://a.example?u=https://-b.example:",
+  ])("keeps a link rspamd reads, or a fragment: %j", (href) => {
     const fragment = sanitizeTextHtml(`<a href="${href}">x</a><svg><a xlink:href="${href}"><text>x</text></a></svg>`, new Map())!;
     // DOMPurify trims attribute values.
     expect(fragment.querySelector("a")!.getAttribute("href")).toBe(href.trim());

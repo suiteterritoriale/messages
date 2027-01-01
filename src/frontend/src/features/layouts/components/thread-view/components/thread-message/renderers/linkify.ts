@@ -33,11 +33,21 @@ const IPV4_PATTERN = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[
 const AFTER_HOST = new Set([",", ";", "!", ")", "]", "}"]);
 
 // What rspamd extracts a "www." URL after (or at the start of the text).
-const BEFORE_WWW = /[ \t\n\r\f\v ("'<[]/;
+const BEFORE_WWW = /[ \t\n\f ("'<[]/;
 
 // What may follow a URL for rspamd to extract it whole. A ">" may too,
 // when a "<" opens the URL.
 const AFTER_URL = /[ \t\n\r\f\v"']/;
+
+// Where rspamd may start a URL. It ends its path at white space only, so at
+// none of "<", quotes and no-break spaces.
+const URL_START = /(?:https?|s?ftp|file|news|nntp|telnet|webcal|h323|sip):|(?:www|ftp)\./i;
+
+// A URL it reads on past line breaks, up to a ">" or other white space.
+const BRACKETED_URL_START = new RegExp(`<(?:${URL_START.source})`, "i");
+
+// Characters rspamd drops before it looks for URLs.
+const DROPPED_CHARACTERS = /[\u00AD\u200B-\u200D\uFEFF]/g;
 
 // The tags rspamd 4.3.4 ends the text at, when not displayed inline. Not
 // <li>, <dt> or <dd>: it joins the text around those. Attributes it could
@@ -134,14 +144,121 @@ function createAnchor(doc: Document, url: string): HTMLAnchorElement {
 }
 
 /**
- * Whether rspamd extracts the URL matched as ``raw`` at ``index`` of
- * ``text``, with the host a browser opens. ``before`` and ``after`` are the
- * characters of the text nodes around (``""`` for none).
+ * Whether ``word`` ends with a URL cut after the ":" of its user name, as
+ * rspamd reads it: "https://a.example:".
  */
-function isLinkable(text: string, index: number, raw: string, before: string, after: string): boolean {
-    const previous = index > 0 ? text[index - 1] : before;
-    const next = index + raw.length < text.length ? text[index + raw.length] : after;
-    if (/^www\./i.test(raw) && previous && !BEFORE_WWW.test(previous)) {
+function endsWithUserName(word: string): boolean {
+    if (!word.endsWith(":")) {
+        return false;
+    }
+    let slashesEnd = word.length;
+    while (slashesEnd > 0 && !"/\\?#".includes(word[slashesEnd - 1])) {
+        slashesEnd -= 1;
+    }
+    let slashesStart = slashesEnd;
+    while (slashesStart > 0 && "/\\".includes(word[slashesStart - 1])) {
+        slashesStart -= 1;
+    }
+    const scheme = word.slice(Math.max(0, slashesStart - 10), slashesStart);
+    return URL_START.test(word.slice(slashesEnd)) || (scheme.endsWith(":") && URL_START.test(scheme));
+}
+
+/**
+ * Characters between white space as rspamd reads it, by their place in a
+ * text. White space is not when it follows a line of a URL opened by "<", or
+ * starts a password.
+ */
+type Run = {
+    /** Where the first URL rspamd may read starts, -1 for none. */
+    firstUrl: number;
+    /** Where the last "@" is, -1 for none. */
+    lastAt: number;
+};
+
+/** Where the URL rspamd reads first in ``word`` starts, -1 for none. */
+function firstUrlIndex(word: string): number {
+    let index = word.replace(DROPPED_CHARACTERS, "").search(URL_START);
+    if (index < 0) {
+        return -1;
+    }
+    for (const { index: dropped } of word.matchAll(DROPPED_CHARACTERS)) {
+        if (dropped > index) {
+            break;
+        }
+        index += 1;
+    }
+    return index;
+}
+
+/** Gives the run of ``text`` holding an index, for indexes in ascending order. */
+function runFinder(text: string): (index: number) => Run {
+    const words = text.matchAll(/[^ \t\n\r\f\v]+/g);
+    let end = 0;
+    let run: Run = { firstUrl: -1, lastAt: -1 };
+    let next = words.next();
+    // Reads one word. Whether a URL opened by "<" is still open after it.
+    const readWord = (word: RegExpExecArray, isOpen: boolean): boolean => {
+        const [content] = word;
+        const firstUrl = firstUrlIndex(content);
+        const lastAt = content.lastIndexOf("@");
+        if (run.firstUrl < 0 && firstUrl >= 0) {
+            run.firstUrl = word.index + firstUrl;
+        }
+        if (lastAt >= 0) {
+            run.lastAt = word.index + lastAt;
+        }
+        end = word.index + content.length;
+        next = words.next();
+        const closing = content.lastIndexOf(">");
+        return (isOpen && closing < 0)
+            || BRACKETED_URL_START.test(content.slice(closing + 1).replace(DROPPED_CHARACTERS, ""));
+    };
+    return (index) => {
+        while (index >= end && !next.done) {
+            run = { firstUrl: -1, lastAt: -1 };
+            let word = next.value;
+            let isOpen = readWord(word, false);
+            while (!next.done && (
+                (isOpen && /^[\r\n]+$/.test(text.slice(end, next.value.index)))
+                || (next.value[0].includes("@") && endsWithUserName(word[0].replace(DROPPED_CHARACTERS, "")))
+            )) {
+                word = next.value;
+                isOpen = readWord(word, isOpen);
+            }
+        }
+        return run;
+    };
+}
+
+/**
+ * Whether rspamd removes the "\n" at ``lineEnd`` of a plain text: when its line
+ * has a "<" with no ">" after it. It keeps a space for "\r\n".
+ */
+function isJoinedToNextLine(text: string, lineEnd: number): boolean {
+    if (lineEnd === 0 || text[lineEnd - 1] === "\r") {
+        return false;
+    }
+    const line = text.slice(text.lastIndexOf("\n", lineEnd - 1) + 1, lineEnd);
+    // A "<" ending the line may still open the URL.
+    return line.lastIndexOf("<") > line.lastIndexOf(">") && !line.endsWith("<");
+}
+
+/**
+ * Whether rspamd extracts the URL matched as ``raw`` at ``index`` of
+ * ``text``, in ``run``, with the host a browser opens.
+ */
+function isLinkable(text: string, index: number, raw: string, run: Run): boolean {
+    const previous = index > 0 ? text[index - 1] : "";
+    const next = text[index + raw.length] ?? "";
+    // Read as the path of the URL before: "https:a/https://evil.example".
+    if (run.firstUrl >= 0 && run.firstUrl < index) {
+        return false;
+    }
+    if (/^www\./i.test(raw) && (
+        (previous && !BEFORE_WWW.test(previous))
+        || !/^www\.[a-z\d]/i.test(raw)
+        || (previous === "\n" && isJoinedToNextLine(text, index - 1))
+    )) {
         return false;
     }
     if (next && !AFTER_URL.test(next) && !(next === ">" && previous === "<")) {
@@ -150,6 +267,14 @@ function isLinkable(text: string, index: number, raw: string, before: string, af
     // From ``raw``: "https://a.example: x" has no port, and rspamd drops it.
     const rest = raw.replace(/^https?:\/\//i, "");
     let authority = rest.split(/[/?#]/, 1)[0];
+    // A user name to rspamd: "https://a.example'@b.example".
+    if (authority === rest && run.lastAt > index) {
+        return false;
+    }
+    // The next line is part of the host: "<https://a.example\n.b.example".
+    if (authority === rest && previous === "<" && /[\r\n]/.test(next)) {
+        return false;
+    }
     if (authority === rest && !authority.includes(":")) {
         let end = authority.length;
         while (end > 0 && AFTER_HOST.has(authority[end - 1])) {
@@ -157,8 +282,9 @@ function isLinkable(text: string, index: number, raw: string, before: string, af
         }
         authority = authority.slice(0, end);
     }
-    // rspamd drops "https://a.example:80'" too: only white space ends a port.
-    if (authority === rest && authority.includes(":") && next && !/[ \t\n\r\f\v]/.test(next)) {
+    // rspamd drops "https://a.example:80'" too: only white space ends a port,
+    // but a vertical tab.
+    if (authority === rest && authority.includes(":") && next && !/[ \t\n\r\f]/.test(next)) {
         return false;
     }
     const match = AUTHORITY_PATTERN.exec(authority);
@@ -178,6 +304,8 @@ export type LinkSource = {
     text: string;
     /** As rspamd joins it: a line break only at the tags it ends the text at. Empty when unknown. */
     joined: string;
+    /** Of an HTML part, with no break at tags: the text of elements the sanitizer drops, too. */
+    glued?: string;
 };
 
 /**
@@ -280,6 +408,32 @@ function joinedText(html: string, markups: readonly Markup[]): string {
     return decodeEntities(pieces.join("")).replaceAll(JOINT, "");
 }
 
+/** ``LinkSource.glued`` of ``html``, ``markups`` being its tags and comments. */
+function gluedText(html: string, markups: readonly Markup[]): string {
+    const pieces: string[] = [];
+    let cursor = 0;
+    for (const { start, end } of markups) {
+        if (start < cursor) {
+            continue;
+        }
+        const markup = html.slice(start, end);
+        pieces.push(html.slice(cursor, start), JOINT);
+        cursor = end;
+        const dropped = DROPPED_CONTENT_PATTERN.exec(markup);
+        if (dropped) {
+            const closing = new RegExp(`</${dropped[1]}[ \\t\\r\\n\\f/>]`, "gi");
+            closing.lastIndex = end;
+            cursor = closing.exec(html)?.index ?? html.length;
+        } else if (end === html.length && !isRegularMarkup(markup)) {
+            // Left open: rspamd may read the end of it as text. An "@"
+            // follows no URL linked.
+            pieces.push("@");
+        }
+    }
+    pieces.push(html.slice(cursor));
+    return decodeEntities(pieces.join("")).replaceAll(JOINT, "");
+}
+
 export function htmlSource(html: string): LinkSource {
     const markups: Markup[] = [];
     const opening = /<[a-z/!?]/gi;
@@ -287,6 +441,10 @@ export function htmlSource(html: string): LinkSource {
         const end = markupEnd(html, match.index);
         markups.push({ start: match.index, end });
         opening.lastIndex = end;
+    }
+    // rspamd 4.3.4 reads no text in it.
+    if (html.startsWith("<") && markups.length === 0) {
+        return { text: "", joined: "" };
     }
 
     const pieces: string[] = [];
@@ -299,24 +457,63 @@ export function htmlSource(html: string): LinkSource {
     const text = decodeEntities(pieces.join(""));
 
     // A joint the sender wrote cannot be told from ours.
-    return { text, joined: text.includes(JOINT) ? "" : joinedText(html, markups) };
+    if (text.includes(JOINT)) {
+        return { text, joined: "", glued: "" };
+    }
+    return { text, joined: joinedText(html, markups), glued: gluedText(html, markups) };
+}
+
+/** The URLs of ``text`` rspamd extracts, as matched. */
+export function linkableUrls(text: string): string[] {
+    const runAt = runFinder(text);
+    return Array.from(text.matchAll(URL_PATTERN))
+        .filter((match) => isLinkable(text, match.index, match[0], runAt(match.index)))
+        .map((match) => match[0]);
+}
+
+/**
+ * ``text`` cut around the URLs with a scheme that are one of ``urls``, as
+ * ``linkableUrls`` gives them.
+ */
+export function splitLinks(text: string, urls: ReadonlySet<string>): { text: string, isLink: boolean }[] {
+    const pieces: { text: string, isLink: boolean }[] = [];
+    let cursor = 0;
+    for (const match of text.matchAll(URL_PATTERN)) {
+        const url = trimTrailingPunctuation(match[0]);
+        if (!urls.has(match[0]) || !/^https?:/i.test(url)) {
+            continue;
+        }
+        if (match.index > cursor) {
+            pieces.push({ text: text.slice(cursor, match.index), isLink: false });
+        }
+        pieces.push({ text: url, isLink: true });
+        cursor = match.index + url.length;
+    }
+    if (cursor < text.length) {
+        pieces.push({ text: text.slice(cursor), isLink: false });
+    }
+    return pieces;
 }
 
 /**
  * Split a text node content into a fragment mixing plain text and anchors.
  * Returns null when the text contains no URL to link, so the caller can keep
- * the original node untouched. ``before`` and ``after`` are the characters
- * of the text nodes around it. With ``sourceUrls``, a URL is linked only
- * when a source holds it whole: it is one of the URLs matched there. One of
- * ``scannedUrls`` is linked whatever is around: rspamd extracted it.
+ * the original node untouched. ``text`` is at ``offset`` of ``allText``, the
+ * text of all nodes, and ``runAt`` gives its runs. With ``sourceUrls``, a
+ * URL is linked only when a source holds it whole: it is one of the URLs
+ * matched there. One of ``scannedUrls`` is linked whatever is around: rspamd
+ * extracted it. With ``gluedUrls``, another is linked only when it is one of
+ * these: the sources hold nothing rspamd may join to it.
  */
 function linkifyTextNode(
     doc: Document,
     text: string,
-    before: string,
-    after: string,
+    allText: string,
+    offset: number,
+    runAt: (index: number) => Run,
     sourceUrls?: ReadonlySet<string>,
     scannedUrls?: ReadonlySet<string>,
+    gluedUrls?: ReadonlySet<string>,
 ): DocumentFragment | null {
     const matches = Array.from(text.matchAll(URL_PATTERN));
     if (matches.length === 0) {
@@ -328,11 +525,14 @@ function linkifyTextNode(
 
     matches.forEach((match) => {
         const url = trimTrailingPunctuation(match[0]);
-        if (!url || (!scannedUrls?.has(match[0]) && !isLinkable(text, match.index, match[0], before, after))) {
+        const index = offset + match.index;
+        if (!url || (sourceUrls && !sourceUrls.has(match[0]))) {
             return;
         }
-        if (sourceUrls && !sourceUrls.has(match[0])) {
-            return;
+        if (!scannedUrls?.has(match[0])) {
+            if ((gluedUrls && !gluedUrls.has(match[0])) || !isLinkable(allText, index, match[0], runAt(index))) {
+                return;
+            }
         }
         if (match.index > cursor) {
             fragment.appendChild(doc.createTextNode(text.slice(cursor, match.index)));
@@ -373,20 +573,20 @@ export function linkifyNode(root: Element, sources?: readonly LinkSource[]): boo
 
     const sourceUrls = sources && new Set(sources.flatMap(({ text }) => Array.from(text.matchAll(URL_PATTERN), (match) => match[0])));
     // Not one ending with a port: rspamd may drop it before a tag.
-    const scannedUrls = sources && new Set(sources.flatMap(({ joined }) =>
-        Array.from(joined.matchAll(URL_PATTERN))
-            .filter((match) => !/:\d+$/.test(match[0]) && isLinkable(joined, match.index, match[0], "", ""))
-            .map((match) => match[0])
-    ));
+    const scannedUrls = sources && new Set(sources.flatMap(({ joined }) => linkableUrls(joined).filter((url) => !/:\d+$/.test(url))));
+    const gluedUrls = sources && new Set(sources.flatMap(({ text, glued }) => linkableUrls(glued ?? text)));
+    const allText = allNodes.map((node) => node.data).join("");
+    const runAt = runFinder(allText);
     const skipped = new Map<Element, boolean>();
+    let nextOffset = 0;
     let hasChanged = false;
-    allNodes.forEach((node, index) => {
+    allNodes.forEach((node) => {
+        const offset = nextOffset;
+        nextOffset += node.data.length;
         if (isSkipped(node.parentElement, skipped)) {
             return;
         }
-        const before = index > 0 ? allNodes[index - 1].data.slice(-1) : "";
-        const after = index + 1 < allNodes.length ? allNodes[index + 1].data[0] : "";
-        const fragment = linkifyTextNode(doc, node.data, before, after, sourceUrls, scannedUrls);
+        const fragment = linkifyTextNode(doc, node.data, allText, offset, runAt, sourceUrls, scannedUrls, gluedUrls);
         if (fragment) {
             node.replaceWith(fragment);
             hasChanged = true;

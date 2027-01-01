@@ -56,10 +56,11 @@ const isAdded = (element: Element) => {
 };
 
 describe("linkifyNode on random messages", () => {
+    const first = Number(process.env.FUZZ_FIRST_SEED ?? 0);
     const seeds = Number(process.env.LINKIFY_FUZZ_SEEDS ?? 150);
 
     it("adds HTML anchors to the host shown, and nothing else", () => {
-        for (let seed = 0; seed < seeds; seed += 1) {
+        for (let seed = first; seed < first + seeds; seed += 1) {
             const raw = message(random(seed));
             for (const sources of [undefined, [htmlSource(raw)]]) {
                 const after = renderBodyPartsDocument([{ partId: "1", type: "text/html", content: raw }], new Map()).body;
