@@ -23,20 +23,20 @@ from core.services.attachments import guess_mime_extension
 
 logger = logging.getLogger(__name__)
 
-# The inside of an img tag. Not past the next "<img", or the time is quadratic on
-# many unclosed tags. Another "<" may be in an attribute, such as alt="a < b".
-_IN_IMG_TAG = r"[^<>]*(?:<(?!img\b)[^<>]*)*"
+# These patterns read text of several MB that may be hostile. They stop at the next
+# image, or the time is quadratic on many unclosed ones. Their loops are possessive
+# (*+), or each turn takes memory.
+_DATA_URL = r"data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)"
 
-# Matches src="data:<mime>;base64,<data>" in HTML img tags
+# Matches src="data:<mime>;base64,<data>" in HTML img tags. Another "<" may be in
+# an attribute, such as alt="a < b".
 _HTML_BASE64_IMG_RE = re.compile(
-    rf'(<img\b{_IN_IMG_TAG}\bsrc=["\'])data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(["\']{_IN_IMG_TAG}>)'
+    r"(<img\b(?:(?!<img\b|\bsrc=[\"']data:image/[a-zA-Z0-9.+-]+;base64,)[^>])*+"
+    rf"src=[\"']){_DATA_URL}([\"'](?:(?!<img\b)[^>])*+>)"
 )
 
-# Matches ![alt](data:<mime>;base64,<data>) in markdown text. The alt text stops
-# at the next "![" for the same reason.
-_MD_BASE64_IMG_RE = re.compile(
-    r"(!\[[^\]!]*(?:!(?!\[)[^\]!]*)*\]\()data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(\))"
-)
+# Matches ![alt](data:<mime>;base64,<data>) in markdown text
+_MD_BASE64_IMG_RE = re.compile(rf"(!\[(?:(?!!\[)[^\]])*+\]\(){_DATA_URL}(\))")
 
 
 def _resolve_image(

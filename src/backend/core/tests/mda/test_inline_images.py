@@ -5,6 +5,7 @@
 import base64
 import re
 import time
+import tracemalloc
 
 import pytest
 from jmap_email import compose_email
@@ -267,6 +268,22 @@ def test_unclosed_images_are_read_in_linear_time(start):
     assert extract_inline_images_text(body) == (body, [])
     assert extract_inline_images_html(body) == (body, [])
     assert time.process_time() - begin < 5.0
+
+
+@pytest.mark.parametrize(
+    "start,repeated",
+    [("![", "!"), ("<img ", "<"), ('<img src="data:image/png;base64,A"', "<")],
+)
+def test_memory_does_not_grow_with_the_text(start, repeated):
+    body = start + repeated * 500_000
+
+    tracemalloc.start()
+    try:
+        assert extract_inline_images_text(body) == (body, [])
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 5_000_000
 
 
 if __name__ == "__main__":
