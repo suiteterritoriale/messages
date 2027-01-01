@@ -8,6 +8,7 @@ iterate, and turn the final ``Decision`` into a task return value.
 
 # pylint: disable=unused-argument, broad-exception-raised, broad-exception-caught
 
+import uuid
 from datetime import timedelta
 from typing import Any, Dict, Optional
 
@@ -73,6 +74,9 @@ _INBOUND_TASK_SOFT_TIME_LIMIT = max(_INBOUND_TASK_TIME_LIMIT - 60, 1)
 # *live* task can never have its lock stolen (Celery kills the task before the
 # lock expires), while a *dead* task's lock frees ~a minute later so the 5-min
 # sweep can retry.
+# Dramatiq (#772) has no hard limit: it raises inside the task, which a call in
+# C code delays. The lock can then expire under a live task, and a second one
+# start on the same row: renew it while the task makes progress.
 _INBOUND_TASK_LOCK_TTL = _INBOUND_TASK_TIME_LIMIT + 60
 
 # How often a held row is re-attempted, as a function of how long it has
@@ -425,12 +429,10 @@ def process_inbound_message_task(self, inbound_message_id: str):
     deleted (we're done with it) and the task reports success.
     """
     # Redis lock keyed on the message id prevents two workers from racing on
-    # the same row. Its TTL is the task's hard time limit + 60s, so a live
-    # task (which Celery kills at the hard limit) can never have its lock
-    # stolen, while a crashed/OOM'd worker's lock still auto-frees for the
-    # next sweep.
+    # the same row, see ``_INBOUND_TASK_LOCK_TTL``.
     lock_key = f"process_inbound_message_lock:{inbound_message_id}"
-    if not cache.add(lock_key, "locked", _INBOUND_TASK_LOCK_TTL):
+    lock_token = uuid.uuid4().hex
+    if not cache.add(lock_key, lock_token, _INBOUND_TASK_LOCK_TTL):
         logger.warning(
             "InboundMessage %s is already being processed — skipping",
             inbound_message_id,
@@ -634,7 +636,7 @@ def process_inbound_message_task(self, inbound_message_id: str):
             # ``InboundMessage`` and process it later. (A concurrent second
             # task could also land here, but is structurally prevented in
             # practice — the prefork hard ``time_limit`` kills a task before
-            # its lock TTL frees; see ``process_inbound_message_task``.) Either
+            # its lock TTL frees; see ``_INBOUND_TASK_LOCK_TTL``.) Either
             # way the side effects already ran for the original create, so
             # repeating them here would duplicate them.
             #
@@ -837,8 +839,9 @@ def process_inbound_message_task(self, inbound_message_id: str):
             )
         return {"success": False, "error": str(e)}
     finally:
-        # Always release the lock
-        cache.delete(lock_key)
+        # Always release the lock, unless it expired and another task has it.
+        if cache.get(lock_key) == lock_token:
+            cache.delete(lock_key)
 
 
 @celery_app.task(bind=True)

@@ -301,6 +301,16 @@ class TestBlobAPI:
         # Should be denied
         assert response.status_code == status.HTTP_403_FORBIDDEN
 
+    @pytest.mark.parametrize("mailbox_id", [str(uuid.uuid4()), "not-a-uuid"])
+    def test_upload_unknown_mailbox(self, api_client, mailbox_id):
+        """An unknown or malformed mailbox id gives a 404."""
+        client, _ = api_client
+        url = reverse("blob-upload", kwargs={"mailbox_id": mailbox_id})
+        response = client.post(
+            url, {"file": self._create_test_file()}, format="multipart"
+        )
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
     def test_upload_rejects_oversize_file(self, api_client, user_mailbox, settings):
         """Files above MAX_OUTGOING_ATTACHMENT_SIZE are rejected with 413
         before being read into memory.

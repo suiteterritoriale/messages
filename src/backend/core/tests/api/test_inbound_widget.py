@@ -355,6 +355,48 @@ class TestInboundWidgetDeliver:
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert response.json() == {"detail": "Missing message"}
 
+    @pytest.mark.parametrize(
+        ("data", "detail"),
+        [
+            ([], "Invalid request"),
+            ("a", "Invalid request"),
+            ({"email": "a@b.example", "textBody": 1}, "Invalid message"),
+            ({"email": "a@b.example", "textBody": ["a"]}, "Invalid message"),
+            ({"email": "a@b.example", "textBody": None}, "Missing message"),
+        ],
+    )
+    def test_inbound_widget_deliver_malformed_json(
+        self, api_client, channel, data, detail
+    ):
+        """Any JSON may be posted to this public endpoint."""
+        response = api_client.post(
+            "/api/v1.0/inbound/widget/deliver/",
+            data=data,
+            format="json",
+            HTTP_X_CHANNEL_ID=str(channel.id),
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json() == {"detail": detail}
+
+    @patch("core.mda.inbound_tasks.process_inbound_message_task.delay")
+    def test_inbound_widget_deliver_text_postgres_or_utf8_refuse(
+        self, _mock_delay, api_client, channel
+    ):
+        """Half a surrogate pair in the text, a NUL in the Referer."""
+        response = api_client.post(
+            "/api/v1.0/inbound/widget/deliver/",
+            data='{"email": "a@b.example", "textBody": "x\\ud800y"}',
+            content_type="application/json",
+            HTTP_X_CHANNEL_ID=str(channel.id),
+            HTTP_REFERER="https://a.example/\x00",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        inbound = models.InboundMessage.objects.get()
+        assert b"x?y" in inbound.blob.get_content()
+        assert inbound.envelope["widget_referer"] == "https://a.example/"
+
     def test_inbound_widget_deliver_no_mailbox_configured(
         self, api_client, channel_without_mailbox
     ):

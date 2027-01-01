@@ -359,6 +359,25 @@ class TestMobileSessionExchange:
         )
         assert list_body.status_code == status.HTTP_400_BAD_REQUEST
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            rb'{"token": "one-time-token", "code_verifier": "\ud800"}',
+            rb'{"token": "\ud800", "code_verifier": "x"}',
+        ],
+    )
+    def test_exchange_half_a_surrogate_pair(self, body):
+        """A string that cannot be encoded is rejected, the token kept."""
+        self._mint_token(factories.UserFactory())
+        client = APIClient()
+
+        response = client.post(
+            reverse("mobile-auth-exchange"), body, content_type="application/json"
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert self._exchange(client).status_code == status.HTTP_200_OK
+
     def test_exchange_is_throttled_per_ip(self):
         """Repeated exchange attempts from one IP must be rate limited.
 

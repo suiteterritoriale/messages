@@ -1409,6 +1409,78 @@ Content-ID: <cid123@example.com>
         # Verify the blob content matches the original
         assert attachment.blob.get_content() == image_content
 
+    @pytest.mark.parametrize("cid", ["a b@c", "a>b", "x" * 256])
+    @pytest.mark.parametrize("from_client", [True, False])
+    def test_draft_forward_attachments_unusable_cid(
+        self,
+        api_client,
+        user_mailbox,
+        received_message_with_inline_image,
+        cid,
+        from_client,
+    ):
+        """A Content-ID the composer refuses, or too long to store, is left
+        out: it would block the forward."""
+        client, _ = api_client
+        message, original_cid, _ = received_message_with_inline_image
+        raw = message.blob.get_content().replace(original_cid.encode(), cid.encode())
+        message.blob = models.Blob.objects.create_blob(
+            content=raw, content_type="message/rfc822"
+        )
+        message.save()
+        attachment = {"blobId": f"msg_{message.id}_0", "name": "image.png"}
+        if from_client:
+            attachment["cid"] = cid
+
+        response = client.post(
+            reverse("draft-message"),
+            {
+                "senderId": str(user_mailbox.id),
+                "parentId": str(message.id),
+                "subject": "Fwd: Original message with inline image",
+                "draftBody": "{}",
+                "to": ["recipient@example.com"],
+                "attachments": [attachment],
+            },
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_201_CREATED
+        stored = models.Message.objects.get(id=response.data["id"]).attachments.get()
+        assert stored.cid is None
+
+    def test_draft_forward_attachments_long_type(
+        self, api_client, user_mailbox, received_message_with_inline_image
+    ):
+        """A media type too long to store does not block the forward."""
+        client, _ = api_client
+        message, _, image_content = received_message_with_inline_image
+        raw = message.blob.get_content()
+        assert b"image/png" in raw
+        message.blob = models.Blob.objects.create_blob(
+            content=raw.replace(b"image/png", b"image/" + b"x" * 200),
+            content_type="message/rfc822",
+        )
+        message.save()
+
+        response = client.post(
+            reverse("draft-message"),
+            {
+                "senderId": str(user_mailbox.id),
+                "parentId": str(message.id),
+                "subject": "Fwd: Original message with inline image",
+                "draftBody": "{}",
+                "to": ["recipient@example.com"],
+                "attachments": [{"blobId": f"msg_{message.id}_0", "name": "image.png"}],
+            },
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_201_CREATED
+        stored = models.Message.objects.get(id=response.data["id"]).attachments.get()
+        assert stored.blob.get_content() == image_content
+        assert stored.blob.content_type == "application/octet-stream"
+
     def test_draft_forward_attachments_inaccessible_message_fails(
         self, api_client, user_mailbox
     ):

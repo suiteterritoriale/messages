@@ -726,6 +726,37 @@ class TestLabelViewSet:
         assert response.status_code == status.HTTP_200_OK
         assert label.threads.count() == 0
 
+    @pytest.mark.parametrize("method", ["post", "put", "patch"])
+    def test_threads_of_a_saved_label_are_in_its_mailbox(
+        self, api_client, label, mailbox, method
+    ):
+        """``threads`` cannot hold a thread the label's mailbox has no access to."""
+        own_thread, other_thread = ThreadFactory.create_batch(2)
+        own_thread.accesses.create(
+            mailbox=mailbox, role=enums.ThreadAccessRoleChoices.VIEWER
+        )
+        other_thread.accesses.create(
+            mailbox=MailboxFactory(), role=enums.ThreadAccessRoleChoices.EDITOR
+        )
+        url = (
+            reverse("labels-list")
+            if method == "post"
+            else reverse("labels-detail", args=[label.pk])
+        )
+        response = getattr(api_client, method)(
+            url,
+            {
+                "name": "Saved",
+                "mailbox": str(mailbox.id),
+                "threads": [str(own_thread.id), str(other_thread.id)],
+            },
+            format="json",
+        )
+
+        assert response.status_code in (200, 201)
+        assert response.data["threads"] == [own_thread.id]
+        assert not other_thread.labels.exists()
+
     def test_remove_threads_thread_not_in_label_mailbox_forbidden(
         self, api_client, label, user
     ):

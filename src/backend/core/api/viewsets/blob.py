@@ -113,8 +113,12 @@ class BlobViewSet(ViewSet):
         blob ID and other metadata. The blob is associated with the specified mailbox.
         """
         try:
-            # Verify the mailbox exists and user has access
             mailbox = models.Mailbox.objects.get(id=mailbox_id)
+        except (models.Mailbox.DoesNotExist, DjangoValidationError) as e:
+            raise NotFound("Mailbox not found") from e
+
+        try:
+            # Verify the user has access
             if not models.MailboxAccess.objects.filter(
                 mailbox=mailbox,
                 user=request.user,
@@ -168,9 +172,6 @@ class BlobViewSet(ViewSet):
                 },
                 status=status.HTTP_201_CREATED,
             )
-
-        except models.Mailbox.DoesNotExist as e:
-            raise NotFound("Mailbox not found") from e
 
         except Exception as e:  # pylint: disable=broad-exception-caught
             logger.exception("Error uploading file: %s", str(e))

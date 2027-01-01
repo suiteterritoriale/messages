@@ -288,21 +288,23 @@ class ThreadViewSet(
 
     @staticmethod
     def _get_order_expression(query_params):
-        """Return the ordering expression based on the active view filter."""
+        """Return the ordering expression based on the active view filter: the
+        date that the thread list shows in this view."""
+        # Draft-only threads have messaged_at=NULL, fall back to draft_messaged_at
+        date_fields = ["messaged_at", "draft_messaged_at"]
         view_field_map = {
             "has_trashed": "trashed_messaged_at",
             "has_draft": "draft_messaged_at",
             "has_sender": "sender_messaged_at",
             "has_archived": "archived_messaged_at",
             "has_active": "active_messaged_at",
-            "has_starred": "active_messaged_at",
         }
         for param, field in view_field_map.items():
             if query_params.get(param) == "1":
-                return f"-{field}"
+                # NULL e.g. for a thread whose archived message is in the trash
+                return Coalesce(field, *date_fields).desc()
 
-        # Draft-only threads have messaged_at=NULL, fall back to draft_messaged_at
-        return Coalesce("messaged_at", "draft_messaged_at").desc()
+        return Coalesce(*date_fields).desc()
 
     @extend_schema(
         tags=["threads"],

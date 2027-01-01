@@ -8,11 +8,14 @@ from datetime import timedelta
 from email.utils import format_datetime
 from unittest.mock import patch
 
+from django.db import connection
 from django.db.utils import DataError, InterfaceError, OperationalError
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 import pytest
+from celery.exceptions import SoftTimeLimitExceeded
 from jmap_email import parse_email
 from kombu.exceptions import OperationalError as BrokerError
 
@@ -1284,8 +1287,8 @@ class TestDeliverInboundMessage:
         """Test that duplicate recipients don't cause errors during import.
 
         When the same email appears multiple times in recipients (e.g., in TO twice,
-        or in both TO and CC), the code should handle it gracefully using get_or_create
-        instead of failing with a uniqueness constraint violation.
+        or in both TO and CC), the code should handle it gracefully instead of failing
+        with a uniqueness constraint violation.
         """
 
         recipient_addr = f"{target_mailbox.local_part}@{target_mailbox.domain.name}"
@@ -1346,25 +1349,71 @@ class TestDeliverInboundMessage:
             to_recipients.first().correspondent == cc_recipients.first().correspondent
         )
 
-        # Verify no error/warning logs about recipient creation failures
-        # With get_or_create, duplicates are handled silently without logging errors
-        # With create(), we would see "Validation error creating recipient correspondent/link" logs
-        warning_calls = [
-            call
-            for call in mock_logger.warning.call_args_list
-            if "recipient correspondent/link" in str(call).lower()
-        ]
-        error_calls = [
-            call
-            for call in mock_logger.error.call_args_list
-            if "recipient correspondent/link" in str(call).lower()
-        ]
-        assert not warning_calls, (
-            f"Expected no warning logs for recipient creation, but got: {warning_calls}"
+        assert to_recipients.first().correspondent.name == "Recipient"
+
+        mock_logger.warning.assert_not_called()
+        mock_logger.error.assert_not_called()
+
+    @staticmethod
+    def _deliver_to(mailbox, count):
+        """Deliver a message to that many recipients."""
+        parsed_email = {
+            "from": [{"name": "", "email": "sender@test.com"}],
+            "to": [
+                {"name": f"User {i}", "email": f"user{i}@test.com"}
+                for i in range(count)
+            ],
+            "messageId": [f"{count}@test.com"],
+        }
+        return deliver_inbound_message(
+            str(mailbox), parsed_email, b"raw", is_import=True
         )
-        assert not error_calls, (
-            f"Expected no error logs for recipient creation, but got: {error_calls}"
+
+    def test_recipients_are_stored_in_grouped_queries(self, target_mailbox):
+        """The sender chooses how many there are."""
+        known = factories.CorrespondentFactory(
+            mailbox=target_mailbox, email="user1500@test.com", name="Known"
         )
+
+        with CaptureQueriesContext(connection) as queries:
+            assert self._deliver_to(target_mailbox, 2500)
+
+        assert len(queries) < 100
+        recipients = models.Message.objects.get().recipients.order_by("created_at")
+        assert [
+            (recipient.correspondent.email, recipient.correspondent.name)
+            for recipient in recipients.select_related("correspondent")
+        ] == [
+            (f"user{i}@test.com", "Known" if i == 1500 else f"User {i}")
+            for i in range(2500)
+        ]
+        assert recipients[1500].correspondent == known
+        assert recipients[0].delivery_status == (
+            enums.MessageDeliveryStatusChoices.SENT_EXTERNAL
+        )
+
+    def test_the_time_limit_stops_the_storage_of_recipients(self, target_mailbox):
+        """Celery raises it anywhere, once."""
+        with (
+            patch.object(
+                models.MessageRecipient.objects,
+                "bulk_create",
+                side_effect=SoftTimeLimitExceeded,
+            ),
+            pytest.raises(SoftTimeLimitExceeded),
+        ):
+            self._deliver_to(target_mailbox, 1)
+
+    def test_a_message_is_kept_when_its_recipients_cannot_be_stored(
+        self, target_mailbox
+    ):
+        """A failed delivery would lose more than its recipients."""
+        with patch.object(
+            models.MessageRecipient.objects, "bulk_create", side_effect=DataError
+        ):
+            assert self._deliver_to(target_mailbox, 1)
+
+        assert models.Message.objects.get().recipients.count() == 0
 
 
 def _utc(*args):

@@ -1146,6 +1146,16 @@ class LabelSerializer(CreateOnlyFieldsMixin, serializers.ModelSerializer):
             raise PermissionDenied("You don't have access to this mailbox")
         return value
 
+    def validate(self, attrs):
+        """Keep only the threads of the label's mailbox, as ``add_threads`` does."""
+        if attrs.get("threads"):
+            mailbox = self.instance.mailbox if self.instance else attrs["mailbox"]
+            attrs["threads"] = models.Thread.objects.filter(
+                id__in=[thread.id for thread in attrs["threads"]],
+                accesses__mailbox=mailbox,
+            )
+        return super().validate(attrs)
+
 
 class ThreadAccessDetailSerializer(serializers.ModelSerializer):
     """Serializer for thread access details."""
@@ -1743,6 +1753,13 @@ class ThreadEventSerializer(CreateOnlyFieldsMixin, serializers.ModelSerializer):
             "updated_at",
         ]
         create_only_fields = ["type", "message", "author"]
+
+    def validate_message(self, message):
+        """Refuse a message of another thread, as one that does not exist."""
+        thread_id = self.context["view"].kwargs["thread_id"]
+        if message and str(message.thread_id) != str(thread_id):
+            self.fields["message"].fail("does_not_exist", pk_value=message.pk)
+        return message
 
     def validate(self, attrs):
         """Validate ``data`` against the JSON Schema registered for ``type``.

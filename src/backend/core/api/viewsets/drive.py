@@ -262,7 +262,7 @@ class DriveAPIView(APIView):
             item["policy"],
             data=attachment["content"],
             headers={"Content-Type": attachment["type"], "x-amz-acl": "private"},
-            timeout=180,
+            timeout=60,
         )
         upload_response.raise_for_status()
 

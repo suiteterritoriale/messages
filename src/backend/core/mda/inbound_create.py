@@ -8,6 +8,7 @@ import logging
 import re
 import uuid
 from contextlib import contextmanager, nullcontext
+from itertools import batched
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -47,6 +48,8 @@ MINIMUM_MESSAGES_FOR_SUMMARY = 3  # Minimum number of messages to trigger summar
 # blob-cohort locks (see core.services.tiered_storage) so the two never
 # collide in Postgres' single global advisory-lock keyspace.
 _ADVISORY_LOCK_CLASSID_INBOUND = 0x696E626E  # 'inbn' in ASCII
+
+_RECIPIENTS_PER_QUERY = 1000
 
 
 def stored_subject(parsed_email: JmapEmail) -> str | None:
@@ -373,6 +376,78 @@ def _message_date(
     return now
 
 
+def _store_recipients(
+    message: models.Message,
+    parsed_email: JmapEmail,
+    mailbox: models.Mailbox,
+    *,
+    takes_names: bool,
+    delivery_status: int | None,
+) -> None:
+    """Link the message to a correspondent of the mailbox per recipient.
+
+    Their number is up to the sender, tens of thousands in one message: the
+    queries are grouped. An invalid address is skipped.
+    """
+    names: dict[str, str | None] = {}
+    links: dict[tuple[int, str], None] = {}
+    for type_choice, type_name in (
+        (models.MessageRecipientTypeChoices.TO, "to"),
+        (models.MessageRecipientTypeChoices.CC, "cc"),
+        (models.MessageRecipientTypeChoices.BCC, "bcc"),
+    ):
+        for recipient in parsed_email.get(type_name) or []:
+            email = recipient.get("email")
+            if email not in names:
+                try:
+                    models.Correspondent(email=email).clean_fields(exclude=["mailbox"])
+                except ValidationError as e:
+                    logger.warning(
+                        "Skipping recipient %s of message %s: %s", email, message.id, e
+                    )
+                    continue
+            name = recipient.get("name") if takes_names else None
+            names[email] = names.get(email) or _correspondent_name(name)
+            links[(type_choice, email)] = None
+
+    correspondents = models.Correspondent.objects.filter(mailbox=mailbox)
+    ids: dict[str, uuid.UUID] = {}
+    # Sorted: two deliveries creating the same ones in another order could
+    # deadlock.
+    for emails in batched(sorted(names), _RECIPIENTS_PER_QUERY, strict=False):
+        ids.update(correspondents.filter(email__in=emails).values_list("email", "id"))
+        missing = [email for email in emails if email not in ids]
+        if not missing:
+            continue
+        with transaction.atomic():
+            models.Correspondent.objects.bulk_create(
+                [
+                    models.Correspondent(
+                        email=email, mailbox=mailbox, name=names[email]
+                    )
+                    for email in missing
+                ],
+                ignore_conflicts=True,
+            )
+        # Read back: another delivery may have created some of them.
+        ids.update(correspondents.filter(email__in=missing).values_list("email", "id"))
+
+    for chunk in batched(links, _RECIPIENTS_PER_QUERY, strict=False):
+        with transaction.atomic():
+            models.MessageRecipient.objects.bulk_create(
+                [
+                    models.MessageRecipient(
+                        message=message,
+                        correspondent_id=ids[email],
+                        type=type_choice,
+                        delivery_status=delivery_status,
+                    )
+                    for type_choice, email in chunk
+                    if email in ids
+                ]
+            )
+
+
 def _create_message_from_inbound(  # pylint: disable=too-many-arguments
     recipient_email: str,
     parsed_email: JmapEmail,
@@ -458,7 +533,7 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
                 # upstream MTA redelivered the same Message-ID (SMTP retry /
                 # greylisting / relay double-send), so the original ``Message``
                 # already exists; a concurrent reprocess could land here too,
-                # but the prefork ``time_limit`` / lock-TTL coupling makes that
+                # but the task's time limit / lock-TTL coupling makes that
                 # structurally rare. Signal the caller so it skips the
                 # non-idempotent finalize side effects (events, draft replies,
                 # autoreply, the ``message.delivered`` webhook) that already
@@ -720,89 +795,20 @@ def _create_message_from_inbound(  # pylint: disable=too-many-arguments
             return None
 
     # --- 6. Create Recipient Correspondents and Links --- #
-    # deduplicate recipients
-    recipient_types_to_process = []
-    for type_choice, type_name in [
-        (models.MessageRecipientTypeChoices.TO, "to"),
-        (models.MessageRecipientTypeChoices.CC, "cc"),
-        (models.MessageRecipientTypeChoices.BCC, "bcc"),
-    ]:
-        recipients = list(
-            {
-                frozenset(recipient.items())
-                for recipient in (parsed_email.get(type_name) or [])
-            }
+    try:
+        _store_recipients(
+            message,
+            parsed_email,
+            mailbox,
+            takes_names=takes_names,
+            delivery_status=(
+                enums.MessageDeliveryStatusChoices.SENT_EXTERNAL
+                if is_import and not message.is_draft
+                else None
+            ),
         )
-        recipient_types_to_process.append(
-            (type_choice, [dict(recipient) for recipient in recipients])
-        )
-
-    for recipient_type, recipients_list in recipient_types_to_process:
-        for recipient_data in recipients_list:
-            email = recipient_data.get("email")
-            name = recipient_data.get("name") if takes_names else None
-            if not email:
-                logger.warning(
-                    "Skipping recipient with no email address for message %s.",
-                    message.id,
-                )
-                continue
-
-            try:
-                models.Correspondent(email=email).full_clean(
-                    exclude=["mailbox", "name"]
-                )  # Validate
-                recipient_correspondent, created = (
-                    models.Correspondent.objects.get_or_create(
-                        email=email,
-                        mailbox=mailbox,  # Associate correspondent with the recipient mailbox
-                        defaults={"name": _correspondent_name(name), "email": email},
-                    )
-                )
-                if created:
-                    logger.info(
-                        "Created correspondent for recipient %s in mailbox %s",
-                        email,
-                        mailbox.id,
-                    )
-
-                # Create the link between message and correspondent (use get_or_create to handle duplicates)
-                defaults = {}
-                if is_import and not message.is_draft:
-                    defaults["delivery_status"] = (
-                        enums.MessageDeliveryStatusChoices.SENT_EXTERNAL
-                    )
-                models.MessageRecipient.objects.get_or_create(
-                    message=message,
-                    correspondent=recipient_correspondent,
-                    type=recipient_type,
-                    defaults=defaults,
-                )
-            except ValidationError as e:
-                logger.warning(
-                    "Validation error creating recipient correspondent/link (%s) for message %s: %s",
-                    email,
-                    message.id,
-                    e,
-                )
-                # Continue processing other recipients even if one fails validation
-            except DjangoDbError as e:
-                logger.error(
-                    "DB error creating recipient correspondent/link (%s) for message %s: %s",
-                    email,
-                    message.id,
-                    e,
-                )
-                # Potentially return False here if one recipient failure should stop all?
-                # For now, log and continue.
-            except Exception as e:
-                logger.exception(
-                    "Unexpected error with recipient correspondent/link %s for msg %s: %s",
-                    email,
-                    message.id,
-                    e,
-                )
-                # Log and continue
+    except DjangoDbError as e:
+        logger.error("DB error storing the recipients of message %s: %s", message.id, e)
 
     # --- 7. Process Attachments if present --- #
     # if parsed_email.get("attachments"):

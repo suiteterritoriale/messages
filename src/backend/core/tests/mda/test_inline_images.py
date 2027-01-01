@@ -4,6 +4,7 @@
 
 import base64
 import re
+import time
 
 import pytest
 from jmap_email import compose_email
@@ -238,6 +239,18 @@ class TestComposerHandoff:
             }
         )
         assert f"<{img['cid']}>".encode("ascii") in raw
+
+
+@pytest.mark.parametrize(
+    "start", ["<img ", '<img src="data:image/png;base64,A"', "![", "![]("]
+)
+def test_unclosed_images_are_read_in_linear_time(start):
+    body = start * (500_000 // len(start))
+
+    begin = time.process_time()
+    assert extract_inline_images_text(body) == (body, [])
+    assert extract_inline_images_html(body) == (body, [])
+    assert time.process_time() - begin < 5.0
 
 
 if __name__ == "__main__":

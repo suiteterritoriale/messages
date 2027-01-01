@@ -1456,6 +1456,15 @@ class TestApiDraftAndSendReply:
             assert sent_message.is_draft is False
             assert sent_message.sent_at is not None
 
+    def test_update_draft_without_id(self, mailbox, authenticated_user):
+        """An update on the URL that has no message id gives a 400."""
+        client = APIClient()
+        client.force_authenticate(user=authenticated_user)
+        response = client.put(
+            reverse("draft-message"), {"senderId": mailbox.id}, format="json"
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+
     def test_update_nonexistent_draft(
         self, mailbox, authenticated_user, draft_detail_url
     ):

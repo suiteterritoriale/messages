@@ -213,17 +213,16 @@ class SubmitRawEmailView(APIView):
             }
             for addr in recipient_emails:
                 if normalize_address(addr) not in mime_recipients:
-                    try:
-                        correspondent, _ = models.Correspondent.objects.get_or_create(
-                            email=addr, mailbox=mailbox
-                        )
-                        models.MessageRecipient.objects.get_or_create(
-                            message=message,
-                            correspondent=correspondent,
-                            type=models.MessageRecipientTypeChoices.BCC,
-                        )
-                    except Exception:  # pylint: disable=broad-exception-caught
-                        logger.warning("Failed to add BCC recipient (masked)")
+                    # A failure must reach the caller: answering 202 would
+                    # lose the recipient. A ValidationError gives a 400.
+                    correspondent, _ = models.Correspondent.objects.get_or_create(
+                        email=addr, mailbox=mailbox
+                    )
+                    models.MessageRecipient.objects.get_or_create(
+                        message=message,
+                        correspondent=correspondent,
+                        type=models.MessageRecipientTypeChoices.BCC,
+                    )
 
             # Synchronous: validate recipients, throttle, DKIM sign, create blob.
             prepared = prepare_outbound_message(

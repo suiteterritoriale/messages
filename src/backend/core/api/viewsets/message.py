@@ -152,6 +152,8 @@ class MessageViewSet(
                 "Content-Disposition": 'attachment; filename="message.eml"',
             }
         message = self.get_object()
+        if not message.blob:
+            raise drf.exceptions.NotFound("This message has no EML file yet.")
         resp = HttpResponse(
             message.blob.get_content(),
             content_type=content_type,

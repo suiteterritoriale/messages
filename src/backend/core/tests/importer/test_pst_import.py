@@ -907,6 +907,22 @@ class TestReconstructEml:
         assert inline_parts[0].get_content_type() == "image/png"
         assert "img001@example.com" in (inline_parts[0]["Content-ID"] or "")
 
+    @pytest.mark.parametrize(
+        "properties", [{"content_id": "a b@c"}, {"mime_type": "image/png\r\nX: y"}]
+    )
+    def test_reconstruct_attachment_with_an_unusable_property(self, properties):
+        """The composer refuses the value: the message is still imported."""
+        att = _make_attachment(data=b"x", long_filename="a.png", **properties)
+        msg = _make_message(
+            transport_headers="From: a@b.com\r\n", num_attachments=1, attachments=[att]
+        )
+        parsed = email.message_from_bytes(reconstruct_eml(msg))
+
+        (part,) = [p for p in parsed.walk() if p.get_filename() == "a.png"]
+        assert part.get_content_type() == "application/octet-stream"
+        assert part.get_content_disposition() == "attachment"
+        assert part["Content-ID"] is None
+
     def test_reconstruct_attachment_mime_type(self):
         """Test that attachment MIME type is read from MAPI properties."""
         att = _make_attachment(
@@ -1318,6 +1334,7 @@ class TestReconstructEml:
             _lzfu([b"{\\rtf1}"], cut=1),
             _lzfu([b"{\\rtf1}"])[:-1],
             _lzfu([b"{\\rtf1}"]) + b"\x00",
+            _lzfu([b"{\\rtf1}"], raw_size=0xFFFFFFFF) + b"\x00",
             _lzfu([b"{\\rtf1}"])[:8] + b"ABCD" + _lzfu([b"{\\rtf1}"])[12:],
             # Runs past RAWSIZE, then never ends.
             _lzfu([b"{\\rtf1}"] + [(0, 17)] * 10_000, raw_size=7, end=False),
@@ -1333,6 +1350,7 @@ class TestReconstructEml:
             "truncated-reference",
             "compsize-short",
             "compsize-long",
+            "compsize-long-oversized",
             "unknown-type",
             "runs-past-rawsize",
             "uncompressed-shorter-than-rawsize",
@@ -1484,6 +1502,17 @@ class TestHtmlDecoding:
         result = _decode_html_bytes(html)
         assert "élève" in result
 
+    @pytest.mark.parametrize(
+        "charset",
+        ["punycode", "idna", "undefined", "unicode_escape", "raw_unicode_escape"]
+        + ["a\0b", "no-such-charset"],
+    )
+    def test_decode_html_with_a_name_that_is_no_charset(self, charset):
+        """The body is read as if it had no charset."""
+        html = f'<meta charset="{charset}"><p>\\u00e9 .xn--9ca. b-a'
+
+        assert _decode_html_bytes(html.encode("utf-8")) == html
+
     def test_decode_html_string_passthrough(self):
         """Test that string HTML body passes through without decoding."""
         msg = _make_message(
@@ -1580,6 +1609,15 @@ class TestSenderExtraction:
 
         result = _extract_sender_from_mapi(msg)
         assert result == ({"name": "", "email": "jean@example.org"}, None)
+
+    def test_long_sender_name_is_cut(self):
+        msg = _make_item_with_properties(
+            [(PR_SENDER_SMTP_ADDRESS, {"data_as_string": "jean@example.org"})]
+        )
+        _set_sender_name(msg, "é" * 300)
+
+        result = _extract_sender_from_mapi(msg)
+        assert result == ({"name": "é" * 255, "email": "jean@example.org"}, None)
 
     def test_sender_name_is_read_in_the_message_codepage(self):
         """As PR_SENT_REPRESENTING_NAME is: libpff gives CP1251 as CP1252."""

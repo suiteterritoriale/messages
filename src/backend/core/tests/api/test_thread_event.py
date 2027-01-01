@@ -226,6 +226,33 @@ class TestThreadEventCreate:
         # Thread should be from URL, not body
         assert response.data["thread"] == thread.id
 
+    def test_create_thread_event_message_of_the_thread_only(self, api_client):
+        """A message of another thread gives the error of one that does not exist."""
+        user, _mailbox, thread = setup_user_with_thread_access()
+        api_client.force_authenticate(user=user)
+        url = get_thread_event_url(thread.id)
+
+        def create(message_id):
+            data = {
+                "type": "im",
+                "data": {"content": "test"},
+                "message": str(message_id),
+            }
+            return api_client.post(url, data, format="json")
+
+        message = factories.MessageFactory(thread=thread)
+        response = create(message.id)
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.data["message"] == message.id
+
+        for message_id in (factories.MessageFactory().id, uuid.uuid4()):
+            response = create(message_id)
+            assert response.status_code == status.HTTP_400_BAD_REQUEST
+            assert response.data == {
+                "message": [f'Invalid pk "{message_id}" - object does not exist.']
+            }
+        assert thread.events.count() == 1
+
 
 class TestThreadEventRetrieve:
     """Test the GET /threads/{thread_id}/events/{id}/ endpoint."""

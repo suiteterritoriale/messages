@@ -26,6 +26,7 @@ from jmap_email import (
     ComposeError,
     compose_email,
     is_valid_addr_spec,
+    is_valid_content_id,
     is_valid_msg_id,
     parse_address,
     parse_addresses,
@@ -179,6 +180,11 @@ FOLDER_TYPE_DRAFTS = "drafts"
 
 # Regex to extract charset from HTML meta tags
 _CHARSET_RE = re.compile(rb'<meta[^>]+charset=["\']?([^"\';>\s]+)', re.IGNORECASE)
+
+# Python text codecs that are not charsets. ``punycode`` takes quadratic time.
+_NOT_CHARSETS = frozenset(
+    {"idna", "punycode", "raw-unicode-escape", "undefined", "unicode-escape"}
+)
 
 
 # Part of the UI contract: the imports list matches this marker in the run's
@@ -916,13 +922,14 @@ def _one_off_address(entry_id: bytes | None, x500: X500Map | None = None):
 
 def _clean_name(name: str | None, address: str) -> str:
     """A display name without Outlook's quotes and ``(addr)`` suffix, or
-    ``""`` when it only repeats the address."""
+    ``""`` when it only repeats the address. Cut as ``Correspondent.name``:
+    each character written in a header can take a millisecond."""
     name = name or ""
     split = _split_outlook_display(name)
     if split:
         name = split[0]
     name = _unquote(name)
-    return "" if ascii_lower(name) == ascii_lower(address) else name
+    return "" if ascii_lower(name) == ascii_lower(address) else name[:255]
 
 
 def _mailbox(name: str | None, address: str) -> EmailAddress:
@@ -1083,8 +1090,9 @@ def _decode_html_bytes(raw_html: bytes) -> str:
     if match:
         charset = match.group(1).decode("ascii", errors="ignore")
         try:
-            return raw_html.decode(charset)
-        except (UnicodeDecodeError, LookupError):
+            if codecs.lookup(charset).name not in _NOT_CHARSETS:
+                return raw_html.decode(charset)
+        except (ValueError, LookupError):
             pass
 
     # Try UTF-8 first (most modern)
@@ -1258,13 +1266,13 @@ def _decompress_rtf(data: bytes, budget: int) -> bytes:
     if len(data) < _LZFU_HEADER.size:
         raise _CorruptRtfError("truncated header")
     comp_size, raw_size, comp_type, crc = _LZFU_HEADER.unpack_from(data)
+    if comp_size != len(data) - 4:
+        raise _CorruptRtfError("compressed size mismatch")
     if raw_size > budget:
         raise OversizedAttachmentError(
             f"RTF body of {raw_size} bytes exceeds the per-message "
             f"budget ({budget} bytes)"
         )
-    if comp_size != len(data) - 4:
-        raise _CorruptRtfError("compressed size mismatch")
     body = memoryview(data)[_LZFU_HEADER.size :]
     if comp_type == _RTF_UNCOMPRESSED:
         # Some writers give RAWSIZE the value of COMPSIZE, 12 bytes too many.
@@ -1630,9 +1638,10 @@ def reconstruct_eml(
                 # Attachment method
                 attach_method = get_mapi_property_integer(attachment, PR_ATTACH_METHOD)
 
-                # Determine disposition
+                # Determine disposition. A Content-ID the composer refuses
+                # would lose the whole message.
                 disposition = "attachment"
-                if content_id and attach_method == ATTACH_BY_VALUE:
+                if attach_method == ATTACH_BY_VALUE and is_valid_content_id(content_id):
                     disposition = "inline"
 
                 att_dict = {
@@ -1641,7 +1650,7 @@ def reconstruct_eml(
                     "name": filename,
                     "disposition": disposition,
                 }
-                if disposition == "inline" and content_id:
+                if disposition == "inline":
                     att_dict["cid"] = content_id
 
                 attachments.append(att_dict)

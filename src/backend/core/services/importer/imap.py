@@ -48,10 +48,26 @@ UID_FETCH_MAX_RETRIES = 3
 # LIST name attributes (lower-cased) marking an entry that cannot be SELECTed.
 UNSELECTABLE_FOLDER_ATTRIBUTES = frozenset({"\\noselect", "\\nonexistent"})
 
-# Hierarchy delimiter of a LIST response line (RFC 9051 §7.3.1), captured with
-# its backslash when escaped: folder names are kept escaped too.
+# A LIST response line (RFC 9051 §7.3.1): attributes, hierarchy delimiter, name.
+# The last two are captured as escaped in a quoted string.
 # https://www.rfc-editor.org/info/rfc9051/#section-7.3.1-13
-FOLDER_DELIMITER_PATTERN = re.compile(r'\s*\([^)]*\)\s*"(\\?[^"])"')
+FOLDER_LINE_PATTERN = re.compile(
+    r'\s*\((?P<attributes>[^)]*)\)\s*(?:NIL|"(?P<delimiter>\\?[^"])")\s*'
+    r'(?:"(?P<quoted>(?:[^"\\]|\\.)+)"|(?P<atom>[^"\s].*))',
+    re.IGNORECASE | re.DOTALL,
+)
+# The size imaplib leaves in front of a name sent as a literal.
+LITERAL_SIZE_PATTERN = re.compile(rb"\{\d+\}$")
+
+# A FETCH response starts with the number of its message.
+FETCH_RESPONSE_PATTERN = re.compile(rb"(\d+) \(")
+
+# The flags of a message, which hold no parenthesis (RFC 9051 §9): stopping at
+# one keeps the search linear on a hostile answer.
+FLAGS_PATTERN = re.compile(r"FLAGS\s*\(([^()]*)\)")
+
+# The FETCH response of an empty message, not sent as a literal.
+EMPTY_BODY_PATTERN = re.compile(rb'\d+ \([^"\r\n]*\bBODY\[\] (?:""|NIL)')
 
 # Response codes RFC 5530 defines as temporary: a NO carrying one says nothing
 # about whether the folder exists, so it must park the run, never let the
@@ -336,37 +352,30 @@ class IMAPConnectionManager:
 
 def _parse_imap_folder_info(folder_info: str) -> tuple[str, str | None] | None:
     """Parse IMAP folder info and return the folder name along with its
-    hierarchy delimiter (``None`` when the server sends none)."""
-    try:
-        # Name attributes are case-insensitive (RFC 9051 §9): some servers
-        # send ``\NoSelect``, and ``\NonExistent`` implies it (§7.3.1).
-        attributes_match = re.match(r"\s*\(([^)]*)\)", folder_info)
-        if attributes_match:
-            attributes = {a.lower() for a in attributes_match.group(1).split()}
-            if attributes & UNSELECTABLE_FOLDER_ATTRIBUTES:
-                return None
+    hierarchy delimiter (``None`` when the server sends none), both as escaped
+    in a quoted string."""
+    match = FOLDER_LINE_PATTERN.match(folder_info)
+    if not match:
+        return None
+    # Name attributes are case-insensitive (RFC 9051 §9): some servers
+    # send ``\NoSelect``, and ``\NonExistent`` implies it (§7.3.1).
+    attributes = {a.lower() for a in match["attributes"].split()}
+    if attributes & UNSELECTABLE_FOLDER_ATTRIBUTES:
+        return None
+    folder_name = match["quoted"] or match["atom"].strip()
+    if folder_name == "/":
+        return None
+    return folder_name, match["delimiter"]
 
-        # Parse IMAP folder info format: (flags) "delimiter" "folder_name"
-        parts = folder_info.split('"')
-        if len(parts) < 3:
-            return None
 
-        if parts[-1] == "":
-            folder_name = parts[-2]  # Quoted name: keep verbatim
-        else:
-            # Bare atom (Dovecot/Courier send ``"/" INBOX`` unquoted): the
-            # split leaves the separating space in front of the name, and a
-            # `" INBOX"` folder is unselectable on every server.
-            folder_name = parts[-1].strip()
-
-        if not folder_name or folder_name == "/":
-            return None
-        delimiter_match = FOLDER_DELIMITER_PATTERN.match(folder_info)
-        return folder_name, delimiter_match.group(1) if delimiter_match else None
-    except Exception as e:
-        logger.error("Error parsing folder info '%s': %s", folder_info, e)
-
-    return None
+def _folder_line(folder_info) -> bytes:
+    """An item of imaplib's LIST data as one line. A name sent as a literal
+    comes apart from the rest: it is put back as a quoted string."""
+    if not isinstance(folder_info, tuple):
+        return folder_info
+    start, name = folder_info
+    quoted = name.replace(b"\\", rb"\\").replace(b'"', rb"\"")
+    return LITERAL_SIZE_PATTERN.sub(b"", start) + b'"' + quoted + b'"'
 
 
 def get_selectable_folders(imap_connection) -> dict[str, str | None]:
@@ -382,10 +391,8 @@ def get_selectable_folders(imap_connection) -> dict[str, str | None]:
             continue
         # ``errors="replace"``: a non-UTF-8 LIST line for one folder must not
         # raise and abort discovery of every other folder.
-        raw = (
-            folder_info if isinstance(folder_info, bytes) else str(folder_info).encode()
-        )
-        parsed = _parse_imap_folder_info(raw.decode("utf-8", errors="replace"))
+        line = _folder_line(folder_info).decode("utf-8", errors="replace")
+        parsed = _parse_imap_folder_info(line)
         if parsed:
             folder_name, delimiter = parsed
             selectable_folders[folder_name] = delimiter
@@ -411,7 +418,9 @@ def create_folder_mapping(folders: dict[str, str | None]) -> dict[str, str]:
     mapping = {}
     for folder, delimiter in folders.items():
         name = decode_imap_utf7(folder)
-        mapping[folder] = name.replace(delimiter, "/") if delimiter else name
+        if delimiter:
+            name = name.replace(delimiter, "/")
+        mapping[folder] = re.sub(r'\\(["\\])', r"\1", name)
     return mapping
 
 
@@ -490,7 +499,7 @@ def _extract_flags_from_metadata(metadata: bytes) -> list[str]:
     flags = []
     metadata_str = metadata.decode(errors="ignore")
     if "FLAGS" in metadata_str:
-        flags_match = re.search(r"FLAGS\s*\(([^)]*)\)", metadata_str)
+        flags_match = FLAGS_PATTERN.search(metadata_str)
         if flags_match:
             flags_str = flags_match.group(1)
             flags = re.findall(r"\\\w+", flags_str)
@@ -501,6 +510,7 @@ def _extract_imap_flags_and_content(msg_data) -> tuple[list[str], bytes | None]:
     """Extract IMAP flags and raw email content from fetch response."""
     flags = []
     raw_email = None
+    number = None
 
     # Extract flags and content from the message
     for response_part in msg_data:
@@ -514,15 +524,23 @@ def _extract_imap_flags_and_content(msg_data) -> tuple[list[str], bytes | None]:
                 # Extract flags from metadata
                 if isinstance(metadata, bytes):
                     flags = _extract_flags_from_metadata(metadata)
+                    start = FETCH_RESPONSE_PATTERN.match(metadata)
+                    number = start[1] if start else None
 
-                # Extract message content
-                if content and isinstance(content, bytes):
+                # Extract message content, which may be empty (``{0}``)
+                if isinstance(content, bytes):
                     raw_email = content
         elif isinstance(response_part, bytes):
+            # The server may add the new flags of another message at any time.
+            other = FETCH_RESPONSE_PATTERN.match(response_part)
+            if number and other and other[1] != number:
+                continue
+            if EMPTY_BODY_PATTERN.match(response_part):
+                raw_email = b""
             # Sometimes content can be directly in response_part
             response_str = response_part.decode(errors="ignore")
             if "FLAGS" in response_str:
-                flags_match = re.search(r"FLAGS\s*\(([^)]*)\)", response_str)
+                flags_match = FLAGS_PATTERN.search(response_str)
                 if flags_match:
                     flags_str = flags_match.group(1)
                     flags = re.findall(r"\\\w+", flags_str)

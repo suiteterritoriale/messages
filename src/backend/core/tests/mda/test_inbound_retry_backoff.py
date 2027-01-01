@@ -15,13 +15,14 @@ short.
 
 from unittest.mock import patch
 
+from django.core.cache import cache
 from django.utils import timezone
 
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
 
 from core import factories, models
-from core.mda.inbound_pipeline import DEFERRAL_MAX_AGE
+from core.mda.inbound_pipeline import DEFERRAL_MAX_AGE, Decision
 from core.mda.inbound_tasks import (
     _INBOUND_TASK_SOFT_TIME_LIMIT,
     _RETRY_BACKOFF,
@@ -349,3 +350,27 @@ class TestSoftTimeLimitIsCaughtAndBounded:
         inbound.refresh_from_db()
         assert inbound.abandoned_at is not None
         assert str(_INBOUND_TASK_SOFT_TIME_LIMIT) in inbound.error_message
+
+
+@pytest.mark.django_db
+class TestLock:
+    """The lock that keeps two tasks from processing the same row."""
+
+    @pytest.mark.parametrize("expired", [False, True])
+    def test_only_the_owner_releases_the_lock(self, expired):
+        """A lock that expired can belong to another task by then."""
+        inbound = _inbound(factories.MailboxFactory())
+        key = f"process_inbound_message_lock:{inbound.id}"
+
+        def step(ctx):
+            assert cache.get(key)
+            if expired:
+                cache.set(key, "another task")
+            return Decision.RETRY
+
+        with patch(
+            "core.mda.inbound_tasks.build_inbound_pipeline", return_value=[step]
+        ):
+            process_inbound_message_task(str(inbound.id))
+
+        assert cache.get(key) == ("another task" if expired else None)

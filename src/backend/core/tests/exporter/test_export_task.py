@@ -1690,6 +1690,11 @@ def test_strip_stale_headers_drops_a_cr_led_fold_of_a_stripped_header():
         (b"no field\nStatus: RO\n", b"\nno field\nStatus: RO\n"),
         (b" fold\nno field\r\nStatus: RO", b"\r\nno field\r\nStatus: RO"),
         (b"From x\nno field", b"From x\n\nno field"),
+        # "\r\r\n" is no empty line to the parser.
+        (b"no field\r\r\nX: y\r\n", b"\r\nno field\r\r\nX: y\r\n"),
+        # One line with a lone CR and no header.
+        (b"\r, Trash", b"\n\r, Trash"),
+        (b"no field\rStatus: RO\r\n", b"\nno field\rStatus: RO\r\n"),
         # A lone CR before the colon is a space to the parser.
         (b"Status\r: RO\nSubject: s\n\nbody\n", b"Subject: s\n\nbody\n"),
     ],
@@ -1703,6 +1708,8 @@ def test_strip_stale_headers_reads_lines_as_the_parser(raw, stripped):
     [
         (b"Subject: s\nno field\nX-Gmail-Labels: Trash, Starred\n\nbody\n", "body\n"),
         (b"no field\nX-Gmail-Labels: Trash\n", "no field\nX-Gmail-Labels: Trash\n"),
+        (b"no field\r\r\nX-Gmail-Labels: a\n", "no field\n\nX-Gmail-Labels: a\n"),
+        (b"\r, Trash, Starred\n", "\n, Trash, Starred\n"),
     ],
 )
 def test_a_line_that_is_no_field_hides_no_stale_header(raw, body):

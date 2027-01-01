@@ -135,6 +135,37 @@ def test_list_threads_draft_only_thread_not_first(api_client):
     assert result_ids == [str(thread_with_message.id), str(thread_draft_only.id)]
 
 
+@pytest.mark.parametrize("param", ["has_starred", "has_archived"])
+def test_list_threads_without_the_date_of_the_view_not_first(api_client, param):
+    """A thread with no date for the view takes the place of its last message:
+    starred then archived, or archived with that message in the trash."""
+    user = UserFactory()
+    api_client.force_authenticate(user=user)
+    mailbox = MailboxFactory(users_read=[user])
+    now = timezone.now()
+    threads = [ThreadFactory() for _ in range(3)]
+    for thread in threads:
+        ThreadAccessFactory(mailbox=mailbox, thread=thread, starred_at=now)
+    old, middle, recent = threads
+    starred = param == "has_starred"
+    for thread, days, flags in (
+        (old, 3, {"is_archived": not starred}),
+        (middle, 2, {"is_archived": starred}),
+        (middle, 4, {"is_archived": True, "is_trashed": True}),
+        (recent, 1, {"is_archived": not starred}),
+    ):
+        message = MessageFactory(thread=thread, **flags)
+        message.created_at = now - timedelta(days=days)
+        message.save()
+    for thread in threads:
+        thread.update_stats()
+
+    response = api_client.get(API_URL, {"mailbox_id": str(mailbox.id), param: "1"})
+
+    result_ids = [thread["id"] for thread in response.data["results"]]
+    assert result_ids == [str(recent.id), str(middle.id), str(old.id)]
+
+
 def test_list_threads_draft_only_ordered_by_draft_date(api_client):
     """Test that among draft-only threads, the most recent draft comes first."""
     user = UserFactory()

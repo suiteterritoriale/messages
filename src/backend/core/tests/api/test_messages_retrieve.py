@@ -146,3 +146,12 @@ class TestRetrieveMessage:
         response = client.get(message_url_eml)
         assert response.status_code == status.HTTP_200_OK
         assert response.content == message.blob.get_content()
+
+    def test_retrieve_draft_eml(self, thread, mailbox_access):
+        """A draft has no EML yet."""
+        draft = factories.MessageFactory(thread=thread, is_draft=True)
+
+        client = APIClient()
+        client.force_authenticate(user=mailbox_access.user)
+        response = client.get(reverse("messages-eml", kwargs={"id": draft.id}))
+        assert response.status_code == status.HTTP_404_NOT_FOUND

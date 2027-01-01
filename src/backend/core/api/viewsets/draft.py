@@ -276,7 +276,7 @@ class DraftMessageView(APIView):
         )
 
     @transaction.atomic
-    def put(self, request, message_id: str):
+    def put(self, request, message_id: str | None = None):
         """Update an existing draft message."""
         if not message_id:
             raise drf.exceptions.ValidationError(

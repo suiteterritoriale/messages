@@ -922,6 +922,32 @@ class TestRunImap:
         channel.refresh_from_db()
         assert "folders" not in channel.settings["import"]
 
+    def test_an_empty_message_does_not_stop_the_import(self, mailbox, user):
+        """Read as a failed fetch, it would be tried again on every run and
+        nothing after it would ever be imported."""
+        raw = _eml_bytes(frm="s@example.com", subject="Two", message_id="<e2@x>")
+        fetched = {
+            "1": [(b"1 (UID 1 FLAGS () BODY[] {0}", b""), b")"],
+            "2": [(b"2 (UID 2 FLAGS () BODY[] {%d}" % len(raw), raw), b")"],
+        }
+        patchers = _patch_imap({"INBOX": dict.fromkeys([1, 2])})[:-1]
+        manager = MagicMock()
+        manager.__enter__.return_value.uid = lambda _command, uid, _items: (
+            "OK",
+            fetched[uid],
+        )
+        patchers[0] = patch(
+            "core.services.importer.imap.IMAPConnectionManager", return_value=manager
+        )
+        channel = _imap_channel(mailbox, user)
+
+        result = _run_with_patches(patchers, lambda: run_imap(channel, {}))
+
+        assert result == (1, 1, 2)
+        state = read_state(channel.id)
+        assert state["folders"]["INBOX"]["last_uid"] == 2
+        assert state["failure_reasons"] == {"unparseable": 1}
+
     @staticmethod
     def _import_dotted_folder(channel, folder):
         """Import one message from ``folder``, listed by a server nesting its

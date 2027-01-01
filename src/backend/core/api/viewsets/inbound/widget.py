@@ -152,8 +152,19 @@ class InboundWidgetViewSet(viewsets.GenericViewSet):
         auth_data = request.auth
         channel = auth_data["channel"]
 
+        if not isinstance(data, dict):
+            return Response(
+                {"detail": "Invalid request"}, status=status.HTTP_400_BAD_REQUEST
+            )
+
         sender_email = data.get("email")
-        message_text = data.get("textBody", "")
+        message_text = data.get("textBody") or ""
+        if not isinstance(message_text, str):
+            return Response(
+                {"detail": "Invalid message"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        # A JSON string may hold half of a surrogate pair, which has no UTF-8.
+        message_text = message_text.encode("utf-8", errors="replace").decode("utf-8")
 
         if not sender_email:
             return Response(
@@ -198,7 +209,8 @@ class InboundWidgetViewSet(viewsets.GenericViewSet):
             target_name = str(mailbox)
 
         def sanitize_header(header: str) -> str:
-            return header.replace("\r", "").replace("\n", "")[0:1000]
+            # NUL too: the envelope is stored as JSON, where Postgres refuses it.
+            return header.translate(dict.fromkeys(map(ord, "\r\n\x00")))[0:1000]
 
         # ``Return-Path`` (envelope MAIL FROM) and the widget ``Received`` are
         # immutable ingest facts → baked as headers in the one blob. The

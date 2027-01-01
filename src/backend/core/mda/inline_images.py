@@ -23,14 +23,16 @@ from core.services.attachments import guess_mime_extension
 
 logger = logging.getLogger(__name__)
 
-# Matches src="data:<mime>;base64,<data>" in HTML img tags
+# Matches src="data:<mime>;base64,<data>" in HTML img tags. Not past a "<", or
+# the time is quadratic on many unclosed tags.
 _HTML_BASE64_IMG_RE = re.compile(
-    r'(<img\b[^>]*\bsrc=["\'])data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(["\'][^>]*>)'
+    r'(<img\b[^<>]*\bsrc=["\'])data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(["\'][^<>]*>)'
 )
 
-# Matches ![alt](data:<mime>;base64,<data>) in markdown text
+# Matches ![alt](data:<mime>;base64,<data>) in markdown text. The alt text has
+# a limit for the same reason.
 _MD_BASE64_IMG_RE = re.compile(
-    r"(!\[[^\]]*\]\()data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(\))"
+    r"(!\[[^\]]{0,1000}\]\()data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(\))"
 )
 
 

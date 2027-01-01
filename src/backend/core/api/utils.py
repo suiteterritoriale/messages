@@ -48,11 +48,11 @@ def _user_file_prefix(user_id) -> str:
 def generate_file_key(user_id) -> str:
     """Mint a storage key for one upload to the message-imports bucket.
 
-    Unique per call: the random segment guarantees NOTHING is ever
-    overwritten — a second upload of the same filename gets its own object,
-    so a resumable import can never see its underlying archive replaced
-    mid-run. The user-derived prefix scopes the key so ``validate_file_key``
-    can check ownership without any DB state.
+    Unique per call: a second upload of the same filename gets its own object,
+    so it never replaces the archive a resumable import is reading. Using the
+    same presigned URL twice still does, until it expires. The user-derived
+    prefix scopes the key so ``validate_file_key`` can check ownership without
+    any DB state.
     """
     return f"{_user_file_prefix(user_id)}/{uuid.uuid4().hex}"
 
@@ -81,7 +81,8 @@ def generate_presigned_url(storage, *args, **kwargs):
     # This is needed because the domain name is used to compute the signature. So it can't be
     # changed dynamically by the frontend application.
     if replace_domain_url := settings.AWS_S3_DOMAIN_REPLACE:
-        s3_client = boto3.client(
+        # Its own session: the default one of boto3 is not thread-safe.
+        s3_client = boto3.session.Session().client(
             "s3",
             aws_access_key_id=storage.access_key,
             aws_secret_access_key=storage.secret_key,

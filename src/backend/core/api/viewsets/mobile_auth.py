@@ -52,17 +52,15 @@ class MobileSessionExchangeView(APIView):
     @extend_schema(exclude=True)
     def post(self, request):
         """Verify the token and PKCE verifier, then attach the session to the response."""
-        # JSON bodies may be a non-object or carry non-string values, which
-        # would crash .get() or _s256() with a 500 instead of a controlled
-        # rejection.
+        # JSON bodies may be a non-object or carry non-string values, or half a
+        # surrogate pair, which would crash .get(), the cache or _s256() with a
+        # 500 instead of a controlled rejection.
         data = request.data if isinstance(request.data, dict) else {}
         token = data.get("token", "")
         code_verifier = data.get("code_verifier", "")
-        if (
-            not isinstance(token, str)
-            or not isinstance(code_verifier, str)
-            or not token
-            or not code_verifier
+        if not all(
+            isinstance(value, str) and value and value.isascii()
+            for value in (token, code_verifier)
         ):
             return Response(
                 {"detail": "Missing token or code_verifier."},

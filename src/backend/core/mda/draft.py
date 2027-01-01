@@ -10,7 +10,7 @@ from django.db import transaction
 from django.utils import timezone
 
 import rest_framework as drf
-from jmap_email import is_valid_addr_spec
+from jmap_email import is_valid_addr_spec, is_valid_content_id
 
 from core import enums, models
 from core.api.utils import get_attachment_from_blob_id
@@ -21,6 +21,13 @@ from core.services.attachments import (
 from core.services.blob_gc import release_upload, schedule_for_gc
 
 logger = logging.getLogger(__name__)
+
+
+def _usable_cid(cid) -> Optional[str]:
+    """``cid`` when it can be stored and sent, else None: that of a received
+    part may be any text, and the attachment is then a regular one."""
+    max_length = models.Attachment._meta.get_field("cid").max_length  # noqa: SLF001
+    return cid if is_valid_content_id(cid) and len(cid) <= max_length else None
 
 
 def validate_body_size(body_bytes: bytes) -> None:
@@ -108,8 +115,7 @@ def _get_or_create_attachment_from_message_blob(
             return None
 
         # Use cid from parsed attachment if not provided
-        if not cid:
-            cid = parsed_attachment.get("cid")
+        cid = _usable_cid(cid or parsed_attachment.get("cid"))
 
         # Forwarding round-trips our own serializer output back to us.
         # No name, or the bare placeholder stem, both mean "none supplied".
@@ -123,6 +129,11 @@ def _get_or_create_attachment_from_message_blob(
         # is NOT NULL, so this is what keeps the save from failing.
         name = get_attachment_display_name(name, parsed_attachment.get("type"))
 
+        content_type = parsed_attachment["type"]
+        max_length = models.Blob._meta.get_field("content_type").max_length  # noqa: SLF001
+        if len(content_type) > max_length:
+            content_type = "application/octet-stream"
+
         # Atomic: the Blob INSERT and the Attachment INSERT must be
         # visible together so the GC sweep never sees the blob row
         # without its referencing FK row. ``BlobManager.create_blob``
@@ -132,7 +143,7 @@ def _get_or_create_attachment_from_message_blob(
         with transaction.atomic():
             blob = models.Blob.objects.create_blob(
                 content=parsed_attachment["content"],
-                content_type=parsed_attachment["type"],
+                content_type=content_type,
             )
 
             attachment, created = models.Attachment.objects.get_or_create(
@@ -179,7 +190,7 @@ def _get_or_create_attachment_from_blob(
     """
     blob_id = attachment_data.get("blobId")
     name = attachment_data.get("name")
-    cid = attachment_data.get("cid")
+    cid = _usable_cid(attachment_data.get("cid"))
 
     try:
         # Convert blob_id to UUID if it's a string

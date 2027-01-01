@@ -234,7 +234,7 @@ class TestSubmitAuth:
 
         fake_message = MagicMock()
         fake_message.id = uuid.uuid4()
-        fake_message.recipients.values_list.return_value = []
+        fake_message.recipients.values_list.return_value = ["attendee@example.com"]
 
         with (
             patch(CREATE_MSG_MOCK, return_value=fake_message),
@@ -257,7 +257,7 @@ class TestSubmitAuth:
         response and the message-creation mock."""
         fake_message = MagicMock()
         fake_message.id = uuid.uuid4()
-        fake_message.recipients.values_list.return_value = []
+        fake_message.recipients.values_list.return_value = ["attendee@example.com"]
 
         with (
             patch(CREATE_MSG_MOCK, return_value=fake_message) as create_mock,
@@ -968,6 +968,29 @@ class TestSubmitIntegration:
             correspondent__email="hidden@example.com",
             type=MessageRecipientTypeChoices.BCC,
         ).exists()
+
+    @patch(TASK_MOCK)
+    def test_an_envelope_recipient_we_cannot_store_is_refused(
+        self, mock_task, client, auth_header, mailbox
+    ):
+        """Not accepted with a 202 and then left out. A well-formed address
+        may be longer than the 254 characters a correspondent holds."""
+        from core.models import Correspondent, Message
+
+        too_long = "a" * 60 + "@" + ".".join(["b" * 60] * 4) + ".test"
+        response = client.post(
+            SUBMIT_URL,
+            data=MINIMAL_MIME,
+            content_type="message/rfc822",
+            HTTP_X_MAIL_FROM=str(mailbox.id),
+            HTTP_X_RCPT_TO=f"attendee@example.com,{too_long}",
+            **auth_header,
+        )
+
+        assert response.status_code == 400
+        assert not Message.objects.exists()
+        assert not Correspondent.objects.exists()
+        mock_task.delay.assert_not_called()
 
     @patch(TASK_MOCK)
     def test_to_less_submission_gets_undisclosed_recipients(

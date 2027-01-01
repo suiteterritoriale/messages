@@ -5,6 +5,7 @@
 import imaplib
 import socket
 import ssl
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -232,6 +233,34 @@ class TestImapFolderHelpers:
         mapping = create_folder_mapping(get_selectable_folders(conn))
         assert list(mapping.values()) == [expected]
 
+    @pytest.mark.parametrize(
+        ("folder_info", "quoted", "label"),
+        [
+            # A literal: what servers use for a name a quoted string would
+            # have to escape. imaplib gives it in a tuple.
+            ((b'(\\HasNoChildren) "/" {3}', b'a"b'), r'"a\"b"', 'a"b'),
+            ((b'(\\HasNoChildren) "/" {5}', b"a\\b c"), r'"a\\b c"', "a\\b c"),
+            ((b"() NIL {5}", b"Plain"), '"Plain"', "Plain"),
+            (b'() "/" "a\\"b"', r'"a\"b"', 'a"b'),
+            (b'() "/" "a\\\\b"', r'"a\\b"', "a\\b"),
+            (b"() NIL INBOX", '"INBOX"', "INBOX"),
+            # Extended data (RFC 5258) after the name.
+            (b'() "/" "a" ("CHILDINFO" ("SUBSCRIBED"))', '"a"', "a"),
+        ],
+    )
+    def test_folder_names_whatever_their_form(self, folder_info, quoted, label):
+        """The name is selected as the server knows it, and shown unescaped."""
+        conn = MagicMock()
+        # imaplib adds what follows a literal, most often nothing.
+        conn.list.return_value = ("OK", [folder_info, b""])
+        folders = get_selectable_folders(conn)
+        assert list(create_folder_mapping(folders).values()) == [label]
+
+        conn.select.side_effect = lambda name: (
+            ("OK", [b"1"]) if name == quoted else ("NO", [b"no such mailbox"])
+        )
+        assert all(select_imap_folder(conn, folder) for folder in folders)
+
     def test_create_folder_mapping_keeps_homonym_subfolders_apart(self):
         """Subfolders sharing a name under different parents must not be
         merged into one label once the INBOX/ prefix is stripped."""
@@ -251,6 +280,54 @@ class TestImapFolderHelpers:
         )
         assert flags == ["\\Seen", "\\Flagged"]
         assert content == raw
+
+    @pytest.mark.parametrize(
+        ("msg_data", "expected"),
+        [
+            ([(b"1 (UID 7 FLAGS (\\Seen) BODY[] {0}", b""), b")"], b""),
+            ([b'1 (UID 7 FLAGS (\\Seen) BODY[] "")'], b""),
+            ([b"1 (UID 7 FLAGS (\\Seen) BODY[] NIL)"], b""),
+            # Deleted since the SEARCH.
+            ([None], None),
+        ],
+    )
+    def test_an_empty_message_is_not_a_missing_one(self, msg_data, expected):
+        assert _extract_imap_flags_and_content(msg_data)[1] == expected
+
+    @pytest.mark.parametrize(
+        "msg_data",
+        [
+            [
+                (b"1 (UID 7 FLAGS (\\Seen) BODY[] {4}", b"a: b"),
+                b")",
+                b"2 (FLAGS (\\Deleted))",
+            ],
+            [
+                b"2 (FLAGS (\\Deleted))",
+                (b"1 (UID 7 FLAGS (\\Seen) BODY[] {4}", b"a: b"),
+                b")",
+            ],
+            # Its own flags, apart or after the text.
+            [(b"1 (UID 7 BODY[] {4}", b"a: b"), b")", b"1 (FLAGS (\\Seen))"],
+            [(b"1 (UID 7 BODY[] {4}", b"a: b"), b" FLAGS (\\Seen))"],
+        ],
+    )
+    def test_the_flags_of_another_message_are_ignored(self, msg_data):
+        """Someone reading their mail during the import changes flags."""
+        assert _extract_imap_flags_and_content(msg_data) == (["\\Seen"], b"a: b")
+
+    @pytest.mark.parametrize("in_metadata", [True, False])
+    def test_flags_never_closed(self, in_metadata):
+        """The server is the one the user names: its answer must stay cheap."""
+        answer = b"1 (" + b"FLAGS(" * 15000
+        start = time.process_time()
+
+        flags, _ = _extract_imap_flags_and_content(
+            [(answer, b"a: b")] if in_metadata else [answer]
+        )
+
+        assert flags == []
+        assert time.process_time() - start < 1
 
 
 class TestUidSearchAll:
