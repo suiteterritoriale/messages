@@ -3366,6 +3366,32 @@ class TestAddressInjectionViaCompose:
     def test_a_quote_in_an_encoded_word_is_part_of_the_name(self, name, written):
         assert format_address(name, "a@b.co") == written
 
+    @pytest.mark.parametrize("utf8", [False, True])
+    def test_an_id_that_looks_like_an_encoded_word_is_not_decoded(self, utf8):
+        """Decoded, it is another id, and its line may be too long: 400
+        bytes make 1,200."""
+        word = base64.b64encode(b"\x80" * 400).decode()
+        cid = f"=?windows-1252?b?{word}?="
+        msg_id = "a=?utf-8?q?b?=@x.co"
+        raw = compose_email(
+            self._minimal_jmap(
+                inReplyTo=[msg_id],
+                attachments=[
+                    {
+                        "content": "YQ==",
+                        "type": "image/png",
+                        "name": "a.png",
+                        "disposition": "inline",
+                        "cid": cid,
+                    }
+                ],
+            ),
+            options=ComposeOptions(allow_smtputf8=utf8),
+        )
+        assert max(len(line) for line in raw.split(b"\r\n")) <= 998
+        assert f"\r\nIn-Reply-To: <{msg_id}>\r\n".encode() in raw
+        assert f"\r\nContent-ID: <{cid}>\r\n".encode() in raw
+
     def test_comma_in_addr_spec_is_refused(self):
         """One ``email`` value, one mailbox — never two."""
         with pytest.raises(InvalidAddressError):

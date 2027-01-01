@@ -980,6 +980,7 @@ class TestBoundaryReuseDefence:
             ("mixed", b"Content-Type: message/global\r\n"),
             ("mixed", b"Content-Type: message/rfc822;\r\n"),
             ("digest", b""),
+            ("digest", b"not a field\r\n"),
         ],
     )
     @pytest.mark.parametrize(

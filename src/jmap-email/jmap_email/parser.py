@@ -351,8 +351,8 @@ def _fill(
     rspamd then decodes it with. So is a part whose
     ``Content-Type`` does not read and names a multipart: rspamd may split
     it and read its parts, decoded, not the part as sent. When such a part,
-    or a carried message, names the boundary of a multipart around it
-    (``multipart.names_boundary_of``), the structure is
+    one of a digest, or a carried message, names the boundary of a
+    multipart around it (``multipart.names_boundary_of``), the structure is
     ``BoundaryReuseAmbiguousStructure``.
     """
     encodings = _field_values(part, "content-transfer-encoding")
@@ -477,7 +477,12 @@ def _fill(
             _part_type(child).startswith("message/")
             or (
                 child.media is multipart.OPAQUE
-                and multipart.names_composite(tree.body, part_start, part_end)
+                # mail-parser takes a part of a digest it cannot read for a
+                # message.
+                and (
+                    media.subtype == "digest"
+                    or multipart.names_composite(tree.body, part_start, part_end)
+                )
             )
         ) and multipart.names_boundary_of(
             tree.body, part_start, part_end, (*enclosing, key)

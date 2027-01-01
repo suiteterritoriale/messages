@@ -146,12 +146,14 @@ def decode(data: bytes, codec_name: str) -> str | None:
     invalid bytes replaced by U+FFFD. None if the text must not be shown.
 
     In a multibyte charset, an invalid lead byte (0x81 to 0xFE) also
-    swallows the byte after it, as ICU does: otherwise that byte could
-    come out as an ASCII character ICU never produced. ISO-2022-JP is not
-    shown if it holds a non-ASCII byte, an escape RFC 1468 does not define,
-    two escapes in a row, SO, SI, or anything but pairs of printable bytes
-    in kanji (ICU is back in ASCII after a line break): ICU decodes those
-    differently.
+    swallows the byte after it, as ICU does when that may be a trail byte:
+    otherwise it could come out as an ASCII character ICU never produced.
+    ICU keeps the others, where a character is missing here.
+
+    ISO-2022-JP is not shown if it holds a non-ASCII byte, an escape RFC
+    1468 does not define, two escapes in a row, SO, SI, or anything but
+    pairs of printable bytes in kanji (ICU is back in ASCII after a line
+    break): ICU decodes those differently.
     """
     if _iso_2022_jp_unsafe(data, codec_name):
         return None

@@ -53,8 +53,14 @@ class _MessageIdsHeader(UnstructuredHeader, BaseHeader):
 
     The stdlib writes an id too long for a line of 78 characters (those of
     Exchange are) as encoded-words, which RFC 2047 §5 does not allow there:
-    other clients do not decode them and lose the thread, or the image.
+    other clients do not decode them and lose the thread, or the image. For
+    the same reason, an id that looks like one is written as it is.
     """
+
+    @classmethod
+    def parse(cls, value: str, kwds: dict[str, Any]) -> None:
+        super().parse(value, kwds)
+        kwds["decoded"] = value
 
     def fold(self, *, policy: Policy) -> str:
         if not (self.isascii() or cast(EmailPolicy, policy).utf8):

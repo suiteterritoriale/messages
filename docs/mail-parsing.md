@@ -52,9 +52,11 @@ mail is kept. Other defects are never refused.
 
 A message with more than 1000 header fields, a header value over 100 KiB
 or over 1 MB of `Content-*` headers of its own (jmap-email
-`max_header_fields`, `max_header_value_bytes` and `max_mime_header_bytes`)
-is not parsed at all: it is refused with `554 5.6.0 Message rejected by
-delivery agent`, and an import counts it as unparseable.
+`max_header_fields`, `max_header_value_bytes` and `max_mime_header_bytes`),
+or 2^18 (262 144) header values, the most the antivirus can hold (addresses,
+ids and parameters in all, which no real mail reaches), is not parsed at
+all: it is refused with `554 5.6.0 Message rejected by delivery agent`, and
+an import counts it as unparseable.
 
 `MESSAGES_INBOUND_ACCEPTED_DEFECTS` ([env.md](./env.md)) accepts some of
 them. Mail so accepted is mostly shown with less (a multipart without its
@@ -98,3 +100,12 @@ reads on, so it scans bytes the reader does not see, and may glue the
 footer to the last line (a link `evil.com` scanned as
 `evil.comx.example`). An attachment read so is served as it was read, with
 a notice that it may be incomplete (`isTruncated` in the API).
+
+## rspamd settings
+
+Set `options.max_html_len` to at least three times the largest message
+accepted (`128M` for 35 MiB). Past it, 10 MB by default, rspamd does not
+parse the HTML: it misses a link with a tab in its scheme or a line break in
+its host, which a browser opens. The size counts after the conversion to
+UTF-8, where a character of one byte can take three, so a message of 6.5 MB
+in KOI8-R can exceed the default.
