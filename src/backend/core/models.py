@@ -32,7 +32,6 @@ from django.utils.html import escape
 from django.utils.text import slugify
 
 import pyzstd
-from encrypted_fields.fields import EncryptedJSONField, EncryptedTextField
 from jmap_email import body_part_text, parse_email
 from jmap_email.types import EmailHeader, JmapEmail
 from timezone_field import TimeZoneField
@@ -62,6 +61,7 @@ from core.enums import (
     thread_event_type_choices,
     user_event_type_choices,
 )
+from core.fields import EncryptedJSONField, EncryptedTextField
 from core.mda.addresses import (
     AddrSpecValidator,
     address_domain,

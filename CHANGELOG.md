@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- `WEB_THREADS` sets the threads of each web process (experimental, 1 by
+  default), see `docs/self-hosting.md`
 - Support passkey sign-in in the `lst-dsfr` Keycloak theme (off by default)
 - Add the `lst-dsfr` login and account theme (Keycloakify, react-dsfr) with
   the ProConnect look. The dev realm keeps the built-in themes.
@@ -85,6 +87,9 @@ and this project adheres to
   package. If you build `src/backend/Dockerfile` yourself, pass
   `--build-context jmap-email=src/jmap-email`, or the build fails. The
   published images need nothing
+- `WEB_CONCURRENCY` sets the number of web processes, still 3 without it.
+  ⚠️ Platforms such as Heroku and Scalingo set it from the size of the
+  container: set it to 3 before the upgrade to keep the current number
 - Keycloak 26.8.2 rejects Admin REST API tokens without the `kc-admin-api`
   client scope: add it as a default scope to the service account client. The
   dev realm adds it to `rest-api`; an existing dev database needs a reset
@@ -283,6 +288,27 @@ and this project adheres to
   in other mail clients
 - The end of a long accented subject or display name is no longer lost for some
   readers, nor the text of a sent message holding a control character
+- An attachment whose Content-ID holds a space or is too long, or whose type is
+  too long, no longer blocks the draft forwarding it, nor makes the PST import
+  drop its message
+- The IMAP import no longer skips a folder whose name holds a `"`, is sent as a
+  literal, or comes unquoted from a server without folder hierarchy. An empty
+  message no longer blocks it, and a message no longer gets the flags another
+  one receives meanwhile
+- An image or a webhook whose URL or redirect is malformed, a malformed widget
+  submission and an invalid answer of a CalDAV server are refused instead of
+  failing with a server error. So are the update of a draft without its id, the
+  EML of a draft, and an upload to a malformed mailbox id
+- An invite whose time zone could not be read back is refused when added to a
+  calendar, instead of being stored and failing at each later answer
+- A thread comment can no longer reference a message of another thread
+- The submit API refuses a recipient address too long to store, instead of
+  accepting the message without that recipient
+- Archived threads no longer stay at the top of the Starred view: threads are
+  sorted by the date shown
+- Creating or updating a label ignores the threads its mailbox has no access to
+- With web threads (off by default), a channel could be read with its secrets
+  still encrypted, and saved so
 - Migration `0042` clamps the dates already stored to the range above
 
   _⚠️ Run `search_reindex --all --from-date <day before the upgrade>` after
@@ -313,6 +339,27 @@ and this project adheres to
   header or calendar invite in a message no longer freezes the browser tab. The
   headers of quoted replies are found in linear time, no longer with regular
   expressions
+- A calendar invite whose time zone or recurrence rule never ends no longer
+  ties up a worker, and its time zones no longer apply to the next calendars
+  the worker reads
+- A receiving mail server answering without end, or a byte at a time, no longer
+  exhausts the memory of the worker delivering to it, nor holds it. At most 5 MX
+  hosts of a domain are tried in one attempt
+- The size of what a CalDAV server or a push endpoint answers is bounded, and a
+  webhook receiver sending its answer slowly no longer outlasts the 30 s limit
+- The timeouts of webhooks, Web Push, the image proxy and CalDAV limit the whole
+  exchange, redirects included: a server sending a byte at a time no longer
+  holds a worker. Redis, S3 and Keycloak that do not answer no longer do either
+- A message with thousands of recipients no longer holds a worker for minutes in
+  each mailbox it reaches, nor freezes the browser when opened or on "Reply all".
+  One with hundreds of invites shows the first 10 as cards, not each of them
+  with a conflict check in every calendar
+- An import whose file is replaced by a smaller one meanwhile stops, instead of
+  holding a worker without end. A hostile IMAP server can no longer hold one for
+  minutes with a single line, nor TXT records full of spaces slow down the DNS
+  check of a domain
+- A message of a PST archive naming `punycode` as its charset no longer stalls
+  the import, nor does a draft with many unclosed images its sending
 - Remote images load only after consent and through the image proxy, whatever
   names them (CSS, SVG, `background`...), in the mobile app and in print too
 - A Drive attachment card is shown only for links to the configured Drive
@@ -348,7 +395,8 @@ and this project adheres to
 - The MPA image builds rspamd 4.3.4, patched to read invalid UTF-8 and
   base64 as the app does. A stock rspamd still works: see
   `docs/mail-parsing.md`. Use 4.3.4 or later: a message in ISO-2022-CN
-  can crash older ones (ICU-23165)
+  can crash older ones (ICU-23165). Set `options.max_html_len` in its
+  configuration: by default, rspamd misses links of a very large HTML body
 - Keycloak 26.8.2 fixes more than 30 CVEs, among them CVE-2026-117691 (SAML
   redirect binding signature bypass) and CVE-2026-107889 (stored XSS on the
   login page)

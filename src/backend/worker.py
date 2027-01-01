@@ -41,6 +41,8 @@ ALL_QUEUES = ["management", "inbound", "outbound", "default", "imports", "reinde
 DEFAULT_QUEUES = ALL_QUEUES  # By default, process all queues
 
 
+# Dramatiq (#772) adds WORKER_THREADS, the threads of each process. Before it goes
+# above 1, search the backend for the other comments naming #772.
 def get_default_concurrency():
     """Get default concurrency from environment variables."""
     env_value = os.environ.get("WORKER_CONCURRENCY") or os.environ.get(

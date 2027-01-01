@@ -1,7 +1,7 @@
 """Shared push-delivery infrastructure.
 
 Result types, the thin payload, device storage (``Channel(type="push")``
-registration + management), recipient resolution, the process-global HTTP
+registration + management), recipient resolution, the long-lived HTTP
 clients, and stale-device deactivation. The per-transport senders live in
 :mod:`apns` / :mod:`fcm` / :mod:`webpush`; the Celery tasks in :mod:`tasks`.
 """
@@ -11,6 +11,7 @@ clients, and stale-device deactivation. The per-transport senders live in
 from __future__ import annotations
 
 import hashlib
+import threading
 from datetime import datetime
 from functools import lru_cache
 from logging import getLogger
@@ -406,30 +407,29 @@ def _is_transient_status(status_code: int) -> bool:
     return status_code == 429 or 500 <= status_code <= 599
 
 
-# Process-global HTTP clients, reused across notification tasks.
+# Long-lived HTTP clients, reused across notification tasks.
 #
 # Delivery is one Celery task per push, but opening a fresh TLS connection per
 # push is wasteful — and for APNs specifically, Apple penalizes rapid
 # connect/disconnect (it reads as abuse) and HTTP/2 setup is comparatively
-# expensive. So we keep one client (and its kept-alive connection pool) per
-# worker *process* for the gateways that talk to a single host: APNs (HTTP/2,
-# multiplexed) and FCM (HTTP/1.1, keep-alive). Web Push can't share a client —
-# each subscription is a different push-service host, delivered through a
-# per-request SSRF-IP-pinned session — so it stays per-call.
-_APNS_CLIENT: httpx.Client | None = None
+# expensive. So we keep one client (and its kept-alive connection pool) for the
+# gateways that talk to a single host: APNs (HTTP/2) and FCM (HTTP/1.1). Web
+# Push can't share a client — each subscription is a different push-service
+# host, delivered through a per-request SSRF-IP-pinned session — so it stays
+# per-call.
+#
+# One APNs client per thread: the HTTP/2 connection of httpx is not thread-safe,
+# and one request that breaks it fails all the others. Celery runs one thread per
+# process, but Dramatiq (#772) can run several.
+_APNS_CLIENTS = threading.local()
 _FCM_CLIENT: httpx.Client | None = None
 
 
 def _apns_client() -> httpx.Client:
-    """Return the process-global APNs HTTP/2 client, creating it on first use.
-
-    Lazy init is safe under the default prefork pool (one task per process at a
-    time). A race under a threaded pool would at worst leak one extra client.
-    """
-    global _APNS_CLIENT  # noqa: PLW0603  # pylint: disable=global-statement
-    if _APNS_CLIENT is None:
-        _APNS_CLIENT = httpx.Client(http2=True, timeout=PUSH_HTTP_TIMEOUT)
-    return _APNS_CLIENT
+    """Return the APNs HTTP/2 client of this thread, creating it on first use."""
+    if getattr(_APNS_CLIENTS, "client", None) is None:
+        _APNS_CLIENTS.client = httpx.Client(http2=True, timeout=PUSH_HTTP_TIMEOUT)
+    return _APNS_CLIENTS.client
 
 
 def _fcm_client() -> httpx.Client:
@@ -442,15 +442,17 @@ def _fcm_client() -> httpx.Client:
 
 @worker_process_shutdown.connect
 def _close_push_clients(**_kwargs):
-    """Close the shared clients when a worker process shuts down."""
-    global _APNS_CLIENT, _FCM_CLIENT  # noqa: PLW0603  # pylint: disable=global-statement
-    for client in (_APNS_CLIENT, _FCM_CLIENT):
+    """Close the clients when a worker process stops."""
+    # This only sees the APNs client of the calling thread. Dramatiq (#772) calls
+    # it from another thread than those of the tasks: close theirs there.
+    global _FCM_CLIENT  # noqa: PLW0603  # pylint: disable=global-statement
+    for client in (getattr(_APNS_CLIENTS, "client", None), _FCM_CLIENT):
         if client is not None:
             try:
                 client.close()
             except Exception as exc:
                 logger.debug("Error closing push HTTP client: %s", exc)
-    _APNS_CLIENT = None
+    _APNS_CLIENTS.client = None
     _FCM_CLIENT = None
 
 

@@ -187,10 +187,22 @@ extra-standard-library = ["tomllib"]
 "email.utils.parseaddr".msg = "Parse addresses with `jmap_email.parse_addresses` / `parse_address` / `single_from_address`."
 "email._header_value_parser".msg = "Parse addresses with `jmap_email.parse_addresses` / `parse_address` / `single_from_address`."
 "email.headerregistry".msg = "Parse addresses with `jmap_email.parse_addresses` / `parse_address` / `single_from_address`."
+# icalendar shares the time zones of the calendars it parses between threads.
+"icalendar.Calendar.from_ical".msg = "Use `parse_ics` or `parse_untrusted_ics` from `core.services.calendar.untrusted_ics`."
+"icalendar.Event.from_ical".msg = "Use `parse_ics` or `parse_untrusted_ics` from `core.services.calendar.untrusted_ics`."
+"icalendar.timezone".msg = "Use `parse_ics` or `parse_untrusted_ics` from `core.services.calendar.untrusted_ics`."
+"icalendar.cal".msg = "Import the components from the top-level `icalendar` package."
+# Its fields keep the state of a validation on the field, which all threads share.
+"encrypted_fields.fields".msg = "Import the encrypted fields from `core.fields`."
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/*" = ["S", "SLF"]
+"core/fields.py" = ["TID251"]
 "core/services/dns/resolver.py" = ["TID251"]
+"core/services/calendar/untrusted_ics.py" = ["TID251"]
+"core/tests/**/test_calendar*.py" = ["TID251"]
+"core/tests/models/test_encrypted_fields.py" = ["TID251"]
+"core/tests/services/test_untrusted_ics.py" = ["TID251"]
 
 [tool.pytest.ini_options]
 addopts = [

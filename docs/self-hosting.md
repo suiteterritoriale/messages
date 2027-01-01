@@ -225,6 +225,14 @@ For production deployment, create your own Docker Compose configuration based on
 - Implement proper restart policies
 - Configure reverse proxy (Caddy) for SSL termination
 
+**Web processes:** `WEB_CONCURRENCY` sets their number, 3 by default. Some platforms, such as Heroku and Scalingo, set it from the size of the container: set it yourself to keep another number.
+
+**Web threads (experimental):** by default, each web process answers one request at a time. To try 4 at a time, set `WEB_THREADS=4`, and remove it to go back. Before you do it, know that:
+- Gunicorn no longer stops a request that takes more than 90 seconds. Requests to other servers keep their own timeouts.
+- Each busy thread uses a database connection. Compare processes x threads with `max_connections` in PostgreSQL.
+- A process needs more memory, as it answers several requests at once.
+- A crash, or a kill for lack of memory, stops all the requests of the process.
+
 ## Security Considerations
 
 ### Messages-Specific Security

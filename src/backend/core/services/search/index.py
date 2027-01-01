@@ -142,6 +142,8 @@ def get_opensearch_client():
             "timeout": settings.OPENSEARCH_TIMEOUT,
             "retry_on_timeout": True,
             "max_retries": settings.OPENSEARCH_MAX_RETRIES,
+            # With one, the default, threads drop and reopen connections.
+            "pool_maxsize": 10,
         }
         if settings.OPENSEARCH_CA_CERTS:
             kwargs["ca_certs"] = settings.OPENSEARCH_CA_CERTS

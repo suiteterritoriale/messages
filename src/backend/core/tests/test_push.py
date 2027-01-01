@@ -17,6 +17,7 @@ Every external gateway (APNs / FCM / Web Push) is mocked — no network.
 import base64
 import hashlib
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from unittest import mock
 
@@ -965,6 +966,19 @@ def _items(*channels, payload=None):
 class TestApnsSender:
     """The APNs sender: delivery, stale-device removal, and transient handling."""
 
+    def test_one_client_per_thread(self):
+        """The HTTP/2 connection of httpx is not thread-safe."""
+        client = push_common._apns_client()
+        assert push_common._apns_client() is client
+        with ThreadPoolExecutor(1) as pool:
+            other = pool.submit(push_common._apns_client).result()
+        try:
+            assert other is not client
+        finally:
+            other.close()
+            push_common._close_push_clients()
+        assert client.is_closed
+
     def test_noop_when_not_configured(self, settings, push_caplog):
         """Without an APNs signing key the sender delivers nothing — and warns
         once per process (not per notification) instead of dropping silently."""
@@ -1460,6 +1474,22 @@ class TestWebpushSender:
         assert session.post.call_args.kwargs["headers"]["content-encoding"] == (
             "aes128gcm"
         )
+
+    def test_the_body_of_the_answer_is_not_read(self, settings):
+        """The endpoint is the client's choice: its body may have any length."""
+        _configure_webpush(settings)
+        ch = self._web_channel()
+        response = mock.Mock(status_code=201)
+        session = _ssrf_session_returning(response)
+        with (
+            mock.patch.object(push.webpush, "_load_vapid", return_value=_vapid_mock()),
+            mock.patch("http_ece.encrypt", return_value=b"ciphertext"),
+            mock.patch.object(push.webpush, "SSRFSafeSession", return_value=session),
+        ):
+            push.send_webpush(_items(ch), "t-1")
+
+        assert session.post.call_args.kwargs["stream"] is True
+        response.close.assert_called_once_with()
 
     def test_gone_removes_channel(self, settings):
         """A 410 Gone from the push service deletes the subscription."""

@@ -819,6 +819,13 @@ channels and resumed from a Redis watermark by `run_import_task`. See
 |----------|---------|-------------|----------|
 | `SPAM_CONFIG` | `{}` | JSON config for the spam checker. Empty `{}` disables it. Example: `{"rspamd_url": "http://mpa:8010/_api", "rspamd_auth": ""}`. | Optional |
 
+### Web Server
+
+| Variable | Default | Description | Required |
+|----------|---------|-------------|----------|
+| `WEB_CONCURRENCY` | `3` | Number of web processes. Some platforms, such as Heroku and Scalingo, set it from the size of the container. | Optional |
+| `WEB_THREADS` | `1` | Threads of each web process (above 1: experimental). See [Production Deployment](self-hosting.md#8-production-deployment). | Optional |
+
 ### Celery / Task Queue
 
 | Variable | Default | Description | Required |

@@ -2,7 +2,7 @@
 
 A visible, high-priority, content-free alert that survives app termination. The
 provider token is minted once and cached (Apple throttles re-minting); requests
-go over the process-global HTTP/2 client (see :mod:`common`).
+go over the HTTP/2 client of the thread (see :mod:`common`).
 """
 
 # pylint: disable=broad-exception-caught
@@ -173,7 +173,7 @@ def send_apns(
     transient = 0
     stale: list[models.Channel] = []
     try:
-        # Process-global HTTP/2 client, reused across notification tasks.
+        # The HTTP/2 client of this thread, reused across notification tasks.
         client = _apns_client()
         for channel, payload in items:
             token = _channel_token(channel)

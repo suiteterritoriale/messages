@@ -8,7 +8,7 @@ recipient mailbox's user(s) registered.
 Layout:
 
 - :mod:`common` — result types, the thin payload, device storage/registration,
-  recipient resolution, the process-global HTTP clients, stale-device deletion.
+  recipient resolution, the long-lived HTTP clients, stale-device deletion.
 - :mod:`preview` — the device-encrypted message preview and when it is allowed.
 - :mod:`apns` / :mod:`fcm` / :mod:`webpush` — the per-transport senders.
 - :mod:`tasks` — the Celery orchestrator + the per-user delivery task.
