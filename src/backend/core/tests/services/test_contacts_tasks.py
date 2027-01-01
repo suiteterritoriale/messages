@@ -10,11 +10,8 @@ import pytest
 import responses
 
 from core import factories, models
-from core.services.contacts.tasks import (
-    MAX_REPORT_RETRIES,
-    report_sent_message_task,
-    sent_message_people,
-)
+from core.services.contacts.sent_mail import sent_message_people
+from core.services.contacts.tasks import MAX_REPORT_RETRIES, report_sent_message_task
 
 pytestmark = pytest.mark.django_db
 
@@ -46,7 +43,7 @@ def mailbox():
 @pytest.fixture
 def user():
     """The user who sends the messages."""
-    return factories.UserFactory(email="agent@brigny.example")
+    return factories.UserFactory(email="agent@brigny.example", sub="agent-sub")
 
 
 def sent_message(mailbox, user, recipients, **kwargs):
@@ -127,8 +124,9 @@ def test_report(mailbox, user):
     assert json.loads(request.body) == {
         "kind": "email_sent",
         "items": [{"email": "jean@perso.example", "name": "Jean Dupont"}],
+        "on_behalf_of": "agent@brigny.example",
+        "sub": "agent-sub",
     }
-    assert "on_behalf_of=agent%40brigny.example" in request.url
 
 
 @responses.activate
