@@ -7,6 +7,7 @@
 
 import DomPurify from "dompurify";
 import { blockCssUrls, isInlineUrl } from "./css-urls";
+import { unreadEntityFinder } from "./unread-entities";
 import { getFirstSrcsetUrl, parseDimension, XLINK_NAMESPACE } from "./utils";
 
 const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
@@ -129,6 +130,7 @@ export function sanitizeTextHtml(
     }
 
     const domPurify = DomPurify();
+    const holdsUnreadEntity = unreadEntityFinder(content);
 
     domPurify.addHook("afterSanitizeAttributes", function (node) {
         // A link rspamd does not read would lead where it never looked. One
@@ -136,7 +138,7 @@ export function sanitizeTextHtml(
         // whose base URL is the app's.
         for (const namespace of [null, XLINK_NAMESPACE]) {
             const href = node.getAttributeNS(namespace, "href");
-            if (href !== null && !isLinkRead(href)) {
+            if (href !== null && (!isLinkRead(href) || holdsUnreadEntity(href))) {
                 node.removeAttributeNS(namespace, "href");
             }
         }

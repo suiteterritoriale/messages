@@ -129,7 +129,16 @@ describe("linkifyNode", () => {
         ["see a: https://b.example/x@y next", "https://b.example/x@y"],
         // After "<", rspamd reads a URL on past a line break.
         ["see <https://a.example\nx.evil.example/ next", null],
-        ["see <https://a.example\r\nx.evil.example/ next", null],
+        ["see <https://a.example\r\nx.evil.example/ next", "https://a.example"],
+        ["see <https://a.example\rx.evil.example/ next", null],
+        ["see <\u200Bhttps://a.example\nx.evil.example/ next", null],
+        ["see <\nhttps://a.example\rx.evil.example/ next", null],
+        ["see <\nhttps://a.example\nx.evil.example/ next", "https://a.example"],
+        ["see <\r\nhttps://a.example\r\n> next", "https://a.example"],
+        // A "<" ending the line before opens the URL.
+        ["see <\nhttp:a.example/x<\nhttps://evil.example/ next", null],
+        ["see <\n\u200Bhttp:a.example/x<&\n&https://evil.example/ next", null],
+        ["see <\nhttp:a.example/x\nhttps://b.example/ next", "https://b.example/"],
         ["see <https:a/\nhttps://evil.example next", null],
         ["see <www.a/\nwww.evil.example next", "https://www.a/"],
         ["see <https:a/>\nhttps://b.example next", "https://b.example"],
@@ -155,6 +164,27 @@ describe("linkifyNode", () => {
         ["a <b\n\nwww.a.example next", "https://www.a.example"],
         ["a <b>\nwww.a.example next", "https://www.a.example"],
         ["a <\nwww.a.example next", "https://www.a.example"],
+        // A scheme or "www." across a line break it removes.
+        ["h\rttp://a.example/xhttps://evil.example/ next", null],
+        ["ht\rt\rp://a.example/xhttps://evil.example/ next", null],
+        ["h\u200B\rttp://a.example/xhttps://evil.example/ next", null],
+        ["w\rww.a.example/xhttps://evil.example/ next", null],
+        ["ftp:h\rttp://a.example/xhttps://evil.example/ next", null],
+        ["a <b h\nttp://a.example/xhttps://evil.example/ next", null],
+        ["h\rttps:a: https://evil.example/x@y next", null],
+        ["<h\rttp://a.example/\nhttps://b.example/ next", "https://b.example/"],
+        ["http:\rhttps://b.example/ next", "https://b.example/"],
+        ["h\r\nttp://a.example/xhttps://b.example/ next", "https://b.example/"],
+        ["Site\rvoir:https://b.example/ next", "https://b.example/"],
+        ["see\rhttps://b.example/ next", "https://b.example/"],
+        // The host of an email address goes on past a no-break space.
+        ["x@a.example\u00A0www.evil.example next", null],
+        ["x@a.example\u00A0–\u00A0www.evil.example next", null],
+        ["x@a.example \u00A0www.b.example next", "https://www.b.example"],
+        ["x@a.example,\u00A0www.b.example next", "https://www.b.example"],
+        ["Site\u00A0:\u00A0www.b.example next", "https://www.b.example"],
+        ["Site\u00A0www.b.example next", "https://www.b.example"],
+        ["x@a.example\u00A0https://b.example next", "https://b.example"],
         ["see https://evil.example:80\v next", null],
         ["see www./x next", null],
         ["see www.# next", null],
@@ -332,6 +362,10 @@ describe("linkifyNode with the sources", () => {
         ["https://a.example <iframe>@evil.example</iframe>", ["https://a.example"]],
         ["https://a.example<title>@evil.example</title>", ["https://a.example"]],
         ["https://a.example<p>next</p>", ["https://a.example"]],
+        // Browsers may move the text of a table after it.
+        ["https://a.example<b '><table>.evil.example<td '> x", []],
+        ["https://a.example <b '><table>.evil.example<td '> x", ["https://a.example"]],
+        ["https://a.example<b title='>'> x</b>", ["https://a.example"]],
     ])("reads what is not shown of %s", (source, hrefs) => {
         const container = document.createElement("div");
         container.innerHTML = linkifyHtml(source.replace(/<.*/, ""), [htmlSource(source)]);
@@ -342,6 +376,10 @@ describe("linkifyNode with the sources", () => {
     it.each([
         ["&lt; https://a.example", "< https://a.example", false],
         ["&lt;3 https://a.example", "<3 https://a.example", false],
+        ["&lt;3 https://a.example x", "<3 https://a.example <html>x", false],
+        ["&lt;3 https://a.example ", "<3 https://a.example </", false],
+        ["&lt;3 https://a.example ", "<3 https://a.example </b x", false],
+        ["&lt;3 x https://a.example", "<3 x <html>https://a.example", true],
         [" &lt;3 https://a.example", " <3 https://a.example", true],
         ["&lt;3 <b>https://a.example</b>", "<3 <b>https://a.example</b>", true],
         ["&lt;3 https://a.example", "&lt;3 https://a.example", true],
@@ -363,6 +401,83 @@ describe("linkifyNode with the sources", () => {
         '<b>https://a.example</b><div title="a&amp;b">text</div>',
     ])("should not link a URL whose end is in doubt: %s", (source) => {
         expect(linked(source)).toEqual([]);
+    });
+
+    // rspamd 4.3.4 extracts "https://a.b" of each.
+    it.each([
+        "&https://a.b&#46x.example/x",
+        "&x,https://a.b&#x2Ex.example/x",
+        "&copy,https://a.b&#46x.example/x",
+        "&a&b&x\u00A0https://a.b&#46x.example/x",
+        "https://a.b&#X2Ex.example/x",
+        "https://a.b&#46&#120;.example/x",
+    ])("should not link a URL holding an entity rspamd does not decode: %s", (source) => {
+        expect(linkifyHtml(source)).toContain('href="https://a.b.x.example/x"');
+        expect(linked(source)).toEqual([]);
+    });
+
+    it.each([
+        "&https://a.b&#46;x.example/x",
+        "&x;https://a.b&#46x.example/x",
+        "a & https://a.b&#46x.example/x",
+        "https://a.b&#x2Ex.example/x",
+        "https://a.b&#X2E;x.example/x",
+    ])("should link a URL holding an entity rspamd decodes: %s", (source) => {
+        expect(linked(source)).toEqual(["https://a.b.x.example/x"]);
+    });
+
+    // rspamd 4.3.4 extracts one URL of each, of host a.example.
+    it.each([
+        "https://a.example/&x&#32https://b.example",
+        "https://a.example/&#X20https://b.example",
+        "https://a.example/&#65&Tab;https://b.example",
+        "https://a.example/&x&#46y&#32https://b.example",
+        "https://a.example/&#x3c&&Tab;https://b.example",
+    ])("should not link a URL after a space rspamd does not decode: %s", (source) => {
+        expect(linkifyHtml(source)).toContain('href="https://b.example"');
+        expect(linked(source)).toEqual([]);
+    });
+
+    it("should see the URL that follows an entity rspamd does not decode", () => {
+        // rspamd 4.3.4 extracts "https://a.example/<&https:/b.example".
+        expect(linked("&x&ltwww.https://a.example/<&https://b.example")).toEqual([]);
+    });
+
+    // rspamd 4.3.4 extracts no URL of these.
+    it.each([
+        "&ltwww.b.example/&",
+        "&quotwww.b&period;example",
+        "&x&#60www.b.example",
+        "&#X3Cwww.b.example",
+    ])("should not link a www. URL after an entity with no semicolon: %s", (source) => {
+        expect(linkifyHtml(source)).toContain('href="https://www.b.example');
+        expect(linked(source)).toEqual([]);
+    });
+
+    it("should link a www. URL after an entity", () => {
+        expect(linked("&x&lt;www.b.example next")).toEqual(["https://www.b.example"]);
+    });
+
+    // rspamd 4.3.4 extracts "https://a.example/%https:/evil.example" of the first ones.
+    it.each([
+        ["<iframe><h http:a.example/%</iframe>https://evil.example", []],
+        ["<noembed></h http:a.example/%</noembed>https://evil.example", []],
+        ["<iframe><h x</iframe>https://b.example", ["https://b.example"]],
+        ['<iframe src="x"></iframe>https://b.example', ["https://b.example"]],
+    ])("reads the content of a raw element as text: %s", (source, hrefs) => {
+        const container = document.createElement("div");
+        container.innerHTML = linkifyHtml(source.replace(/<.*>/, ""), [htmlSource(source)]);
+        expect(Array.from(container.querySelectorAll("a")).map(anchor => anchor.getAttribute("href"))).toEqual(hrefs);
+    });
+
+    it("should read an encoded carriage return as displayed", () => {
+        // rspamd 4.3.4 extracts "http://a.example/xhttps:/b.example".
+        expect(linked("<p>h&#13;ttp://a.example/xhttps://b.example next</p>")).toEqual([]);
+        expect(linked("<p>x&#13;www.a.example next</p>")).toEqual([]);
+    });
+
+    it("should link a URL with a query written with bare ampersands", () => {
+        expect(linked("<p>https://a.example/?a=1&b=2&c=3 next</p>")).toEqual(["https://a.example/?a=1&b=2&c=3"]);
     });
 
     it("should not take a private use character for a joint", () => {

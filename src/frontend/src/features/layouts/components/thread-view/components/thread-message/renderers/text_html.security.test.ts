@@ -144,6 +144,45 @@ describe("layer 1 — sanitiser blocks script execution", () => {
     }
   });
 
+  // rspamd 4.3.4 decodes none of these entities, browsers do.
+  it.each([
+    "https://a.b&#X2Ex.example/x",
+    "https://&#97&#46x.example/x",
+    "https://&u@a.b&#46x.example/x",
+    "https:/&#X2Fx.example/x",
+    "http&#X3A//x.example/x",
+    "https:/\n/a&#X2Ex.example/x",
+    "https://a&#X2E&#120;.example/x",
+    "https://a&#X0Dx.example/x",
+    "https://a.b&#65&#46;example/x",
+    "https://a.exampl&#101&#47x",
+    "https://&#97&period;example/x",
+    "https://a.b&#35&.example/x",
+    "https://a.b&#47&.example/x",
+    "https://a&#X2Eb.example/x",
+  ])("drops a link with an entity rspamd does not decode: %j", (href) => {
+    const fragment = sanitizeTextHtml(
+      `<a href="${href}">x</a><svg><a xlink:href="${href}"><text>x</text></a></svg>`, new Map())!;
+    expect(fragment.querySelector("a")!.hasAttribute("href")).toBe(false);
+    expect(fragment.querySelector("svg a")!.hasAttributeNS(XLINK_NAMESPACE, "href")).toBe(false);
+  });
+
+  it.each([
+    ["https://a&#46x.example/x", "https://a.x.example/x"],
+    ["https://a&#x2Ex.example/x", "https://a.x.example/x"],
+    ["https://a&#X2E;x.example/x", "https://a.x.example/x"],
+    ["https://a.example/?a=1&b=2&#38c=3", "https://a.example/?a=1&b=2&c=3"],
+  ])("keeps a link whose host rspamd decodes: %j", (sent, href) => {
+    const fragment = sanitizeTextHtml(`<p>Q&A&#39s</p><a href="${sent}">x</a>`, new Map())!;
+    expect(fragment.querySelector("a")!.getAttribute("href")).toBe(href);
+  });
+
+  it("drops the links of a message with too many entities rspamd does not decode", () => {
+    const text = Array.from({ length: 30 }, (_, i) => `&#X41x${i} `).join("");
+    const fragment = sanitizeTextHtml(`${text}<a href="https://a.example/">x</a>`, new Map())!;
+    expect(fragment.querySelector("a")!.hasAttribute("href")).toBe(false);
+  });
+
   it("checks a link full of \"%\" in linear time", () => {
     const start = performance.now();
     sanitizeTextHtml(`<a href="https://${"%".repeat(100_000)}@evil.example/">x</a>`, new Map());

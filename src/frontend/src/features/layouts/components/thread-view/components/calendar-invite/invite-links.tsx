@@ -19,7 +19,10 @@ export function readInviteUrls(ics: string): ReadonlySet<string> {
     if (!ics.startsWith("BEGIN:VCALENDAR")) {
         return new Set();
     }
-    const properties = ics.slice(0, MAX_READ_LENGTH).split(PROPERTY_END, MAX_READ_LINES);
+    // Whole properties only: a URL cut short is another one.
+    let length = 0;
+    const properties = ics.split(PROPERTY_END, MAX_READ_LINES)
+        .filter((property) => (length += property.length) <= MAX_READ_LENGTH);
     return new Set(properties.flatMap((property) => {
         const [, name, value] = /^([^:]*):([\s\S]*)$/.exec(property.replace(/[\r\n]+[ \t\v\f\r\n]/g, "")) ?? [];
         if (!name || !/^(?:description|location|url)(?:;|$)/i.test(name)) {

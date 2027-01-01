@@ -15,6 +15,8 @@
  * source shows it whole (``htmlSource``).
  */
 
+import { escapeUnreadEntities, JOINT } from "./unread-entities";
+
 // From a scheme or "www." to white space, "<", ">" or a quote.
 const URL_PATTERN = /(?:https?:\/\/|www\.)[^\s<>"']+/gi;
 
@@ -43,8 +45,15 @@ const AFTER_URL = /[ \t\n\r\f\v"']/;
 // none of "<", quotes and no-break spaces.
 const URL_START = /(?:https?|s?ftp|file|news|nntp|telnet|webcal|h323|sip):|(?:www|ftp)\./i;
 
+const MAX_URL_START_LENGTH = 7;
+
 // A URL it reads on past line breaks, up to a ">" or other white space.
 const BRACKETED_URL_START = new RegExp(`<(?:${URL_START.source})`, "i");
+
+const LINE_BREAKS = /[\r\n]+/y;
+
+// What rspamd reads as the host of an email address, no-break spaces included.
+const ADDRESS_HOST_CHARACTER = /[\w.\\\-\u0080-\uFFFF]/;
 
 // Characters rspamd drops before it looks for URLs.
 const DROPPED_CHARACTERS = /[\u00AD\u200B-\u200D\uFEFF]/g;
@@ -67,9 +76,8 @@ const DOCTYPE_PATTERN = /^<!doctype(?:[^"'<>]|"[^"<>]*"){0,100}>$/i;
 const TAG_PATTERN = /^<\/?(?!(?:textarea|iframe|xmp|noembed|noframes|noscript|template|plaintext)[\s/>])[a-z][a-z0-9:-]*(?:[ \t\r\n]+[^\s"'<>/=]+(?:[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^\s"'<>=`]+))?)*[ \t\r\n]*\/?>$/i;
 const MAX_TAG_LENGTH = 1_000_000;
 
-// Stands for a tag that does not end the text, until entities are decoded:
-// "&#3<b></b>2;" is no entity. A private use character.
-const JOINT = "\uE000";
+// Elements whose content is text to browsers and to rspamd.
+const RAW_CONTENT_PATTERN = /^<(iframe|noembed)[\s/>]/i;
 
 // Text content of those elements must never be linkified.
 // Raw text elements too: an element in them would read as text.
@@ -190,16 +198,28 @@ function firstUrlIndex(word: string): number {
     return index;
 }
 
+/** Whether a URL starts in the first ``length`` characters of ``text``, its scheme or "www." ending after them. */
+function hasSplitUrlStart(text: string, length: number): boolean {
+    const starts = text.slice(0, length + MAX_URL_START_LENGTH).matchAll(new RegExp(URL_START, "gi"));
+    return Array.from(starts).some(({ index, 0: start }) => index < length && index + start.length > length);
+}
+
 /** Gives the run of ``text`` holding an index, for indexes in ascending order. */
 function runFinder(text: string): (index: number) => Run {
     const words = text.matchAll(/[^ \t\n\r\f\v]+/g);
     let end = 0;
     let run: Run = { firstUrl: -1, lastAt: -1 };
     let next = words.next();
+    // The last word read, after the end of the one before when rspamd removes
+    // the line break between them: "h\rttps://a.example" is a URL to it.
+    let joined = "";
     // Reads one word. Whether a URL opened by "<" is still open after it.
     const readWord = (word: RegExpExecArray, isOpen: boolean): boolean => {
         const [content] = word;
-        const firstUrl = firstUrlIndex(content);
+        const gap = text.slice(end, word.index);
+        const tail = isRemovedBreak(text, end, gap) ? joined.slice(-MAX_URL_START_LENGTH) : "";
+        joined = tail + content.replace(DROPPED_CHARACTERS, "");
+        const firstUrl = tail && hasSplitUrlStart(joined, tail.length) ? 0 : firstUrlIndex(content);
         const lastAt = content.lastIndexOf("@");
         if (run.firstUrl < 0 && firstUrl >= 0) {
             run.firstUrl = word.index + firstUrl;
@@ -210,20 +230,19 @@ function runFinder(text: string): (index: number) => Run {
         end = word.index + content.length;
         next = words.next();
         const closing = content.lastIndexOf(">");
+        // ``joined``: a "<" ending the line before opens the URL too.
         return (isOpen && closing < 0)
-            || BRACKETED_URL_START.test(content.slice(closing + 1).replace(DROPPED_CHARACTERS, ""));
+            || BRACKETED_URL_START.test(joined.slice(joined.lastIndexOf(">") + 1));
     };
     return (index) => {
         while (index >= end && !next.done) {
             run = { firstUrl: -1, lastAt: -1 };
-            let word = next.value;
-            let isOpen = readWord(word, false);
+            let isOpen = readWord(next.value, false);
             while (!next.done && (
-                (isOpen && /^[\r\n]+$/.test(text.slice(end, next.value.index)))
-                || (next.value[0].includes("@") && endsWithUserName(word[0].replace(DROPPED_CHARACTERS, "")))
+                (isOpen && isRemovedBreak(text, end, text.slice(end, next.value.index)))
+                || (next.value[0].includes("@") && endsWithUserName(joined))
             )) {
-                word = next.value;
-                isOpen = readWord(word, isOpen);
+                isOpen = readWord(next.value, isOpen);
             }
         }
         return run;
@@ -232,15 +251,37 @@ function runFinder(text: string): (index: number) => Run {
 
 /**
  * Whether rspamd removes the "\n" at ``lineEnd`` of a plain text: when its line
- * has a "<" with no ">" after it. It keeps a space for "\r\n".
+ * has a "<" with no ">" or "\r" after it. It keeps a space for "\r\n".
  */
 function isJoinedToNextLine(text: string, lineEnd: number): boolean {
     if (lineEnd === 0 || text[lineEnd - 1] === "\r") {
         return false;
     }
     const line = text.slice(text.lastIndexOf("\n", lineEnd - 1) + 1, lineEnd);
-    // A "<" ending the line may still open the URL.
-    return line.lastIndexOf("<") > line.lastIndexOf(">") && !line.endsWith("<");
+    return line.lastIndexOf("<") > Math.max(line.lastIndexOf(">"), line.lastIndexOf("\r"));
+}
+
+/** Whether ``gap``, the white space at ``index`` of ``text``, is line breaks rspamd removes. */
+function isRemovedBreak(text: string, index: number, gap: string): boolean {
+    return /^\r+$/.test(gap) || (/^\n\r*$/.test(gap) && isJoinedToNextLine(text, index));
+}
+
+/** Whether a "<" opens the URL at ``index`` for rspamd, past what it removes between them. */
+function isAfterBracket(text: string, index: number): boolean {
+    let start = index;
+    while (start > 0 && /[\r\n\u00AD\u200B-\u200D\uFEFF]/.test(text[start - 1])) {
+        start -= 1;
+    }
+    return start > 0 && text[start - 1] === "<";
+}
+
+/** Whether rspamd reads what is before ``index`` as an email address. */
+function isAfterAddress(text: string, index: number): boolean {
+    let start = index;
+    while (start > 0 && ADDRESS_HOST_CHARACTER.test(text[start - 1])) {
+        start -= 1;
+    }
+    return start > 0 && text[start - 1] === "@";
 }
 
 /**
@@ -257,7 +298,8 @@ function isLinkable(text: string, index: number, raw: string, run: Run): boolean
     if (/^www\./i.test(raw) && (
         (previous && !BEFORE_WWW.test(previous))
         || !/^www\.[a-z\d]/i.test(raw)
-        || (previous === "\n" && isJoinedToNextLine(text, index - 1))
+        || (previous === "\n" && text[index - 2] !== "<" && isJoinedToNextLine(text, index - 1))
+        || (previous === "\u00A0" && isAfterAddress(text, index))
     )) {
         return false;
     }
@@ -272,8 +314,12 @@ function isLinkable(text: string, index: number, raw: string, run: Run): boolean
         return false;
     }
     // The next line is part of the host: "<https://a.example\n.b.example".
-    if (authority === rest && previous === "<" && /[\r\n]/.test(next)) {
-        return false;
+    if (authority === rest && /[\r\n]/.test(next) && isAfterBracket(text, index)) {
+        const end = index + raw.length;
+        LINE_BREAKS.lastIndex = end;
+        if (isRemovedBreak(text, end, LINE_BREAKS.exec(text)![0])) {
+            return false;
+        }
     }
     if (authority === rest && !authority.includes(":")) {
         let end = authority.length;
@@ -334,8 +380,9 @@ function markupEnd(html: string, start: number): number {
 
 function decodeEntities(html: string): string {
     const textarea = document.createElement("textarea");
-    textarea.innerHTML = html;
-    return textarea.value;
+    textarea.innerHTML = escapeUnreadEntities(html);
+    // Not its value, where "&#13;" is a "\n".
+    return textarea.textContent ?? "";
 }
 
 function isRegularMarkup(markup: string): boolean {
@@ -424,10 +471,15 @@ function gluedText(html: string, markups: readonly Markup[]): string {
             const closing = new RegExp(`</${dropped[1]}[ \\t\\r\\n\\f/>]`, "gi");
             closing.lastIndex = end;
             cursor = closing.exec(html)?.index ?? html.length;
-        } else if (end === html.length && !isRegularMarkup(markup)) {
-            // Left open: rspamd may read the end of it as text. An "@"
-            // follows no URL linked.
-            pieces.push("@");
+        } else if ((end === html.length || markup.indexOf(">") < markup.length - 1) && !isRegularMarkup(markup)) {
+            // "<b '>": browsers and rspamd end it at its first ">".
+            const firstEnd = markup.indexOf(">");
+            pieces.push(firstEnd < 0 ? "" : markup.slice(firstEnd + 1));
+            if (end === html.length) {
+                // Left open: rspamd may read the end of it as text. An "@"
+                // follows no URL linked.
+                pieces.push("@");
+            }
         }
     }
     pieces.push(html.slice(cursor));
@@ -441,10 +493,22 @@ export function htmlSource(html: string): LinkSource {
         const end = markupEnd(html, match.index);
         markups.push({ start: match.index, end });
         opening.lastIndex = end;
+        const raw = RAW_CONTENT_PATTERN.exec(html.slice(match.index, match.index + "<noembed>".length));
+        if (raw) {
+            const closing = new RegExp(`</${raw[1]}[\\s/>]`, "gi");
+            closing.lastIndex = end;
+            opening.lastIndex = closing.exec(html)?.index ?? html.length;
+        }
     }
-    // rspamd 4.3.4 reads no text in it.
-    if (html.startsWith("<") && markups.length === 0) {
-        return { text: "", joined: "" };
+    // After a "<" that starts no tag, rspamd 4.3.4 reads no text in a part
+    // without tags, and none before an <html> that is the first one.
+    if (html.startsWith("<") && markups[0]?.start !== 0) {
+        if (markups.length === 0 || (markups.length === 1 && markups[0].end === html.length && !html.endsWith(">"))) {
+            return { text: "", joined: "" };
+        }
+        if (/^<html[\s/>]/i.test(html.slice(markups[0].start, markups[0].start + "<html>".length))) {
+            return htmlSource(html.slice(markups[0].start));
+        }
     }
 
     const pieces: string[] = [];

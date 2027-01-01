@@ -44,6 +44,14 @@ describe("readInviteUrls", () => {
         expect(urls(`X-A:${"é".repeat(600_000)}`, description)).toEqual([]);
     });
 
+    it.each(["", "\r\n ", "\r "])("reads no URL cut short at the limit, before %j", (fold) => {
+        const url = "https://a.example";
+        for (let length = 249_850; length <= 250_050; length += 1) {
+            const read = urls(`X-A:${"x".repeat(length)}`, `DESCRIPTION:${url}${fold}.b.example`);
+            expect(read.filter((found) => found !== `${url}.b.example`)).toEqual([]);
+        }
+    });
+
     it("reads no URL of a file rspamd may take for another format", () => {
         const ics = invite("DESCRIPTION:https://a.example/x");
         expect(readInviteUrls(ics).size).toBe(1);
