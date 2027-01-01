@@ -320,6 +320,27 @@ class TestDraftWithAttachments:
         attachment.refresh_from_db()
         assert attachment.cid == str(blob.id)
 
+    @pytest.mark.parametrize("cid", ["a b@c", "a>b", "x" * 256])
+    def test_draft_create_with_blob_unusable_cid(
+        self, api_client, user_mailbox, blob, cid
+    ):
+        """The blob is then a regular attachment."""
+        client, _ = api_client
+        response = client.post(
+            reverse("draft-message"),
+            {
+                "senderId": str(user_mailbox.id),
+                "subject": "Draft with image",
+                "attachments": [
+                    {"blobId": str(blob.id), "name": "image.png", "cid": cid}
+                ],
+            },
+            format="json",
+        )
+        assert response.status_code == status.HTTP_201_CREATED
+        draft = models.Message.objects.get(id=response.data["id"])
+        assert draft.attachments.get().cid is None
+
     def test_draft_attachment_size_limit_exceeded(self, api_client, user_mailbox):
         """Test that adding attachments exceeding the size limit raises ValidationError."""
         client, _ = api_client

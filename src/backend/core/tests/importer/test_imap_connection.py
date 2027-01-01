@@ -225,6 +225,7 @@ class TestImapFolderHelpers:
             # Only the delimiter splits: a dot is part of the name elsewhere.
             ('() "/" "Archive/v1.2"', "Archive/v1.2"),
             ('() NIL "Archive.Label"', "Archive.Label"),
+            ('() "" "Archive.Label"', "Archive.Label"),
         ],
     )
     def test_create_folder_mapping_nests_on_the_server_delimiter(

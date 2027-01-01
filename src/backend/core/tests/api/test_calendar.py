@@ -7,6 +7,7 @@ import io
 import shutil
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -51,9 +52,13 @@ from core.services.calendar.service import (
     CalDAVTransientError,
 )
 from core.services.calendar.tasks import (
+    _APPLY_REPLY_LOCK_TTL,
     _apply_reply_lock_key,
+    _get_caldav_service,
     _lock_busy_delay,
+    calendar_add_event_task,
     calendar_apply_reply_task,
+    calendar_rsvp_task,
 )
 from core.services.dns.resolver import ServfailError
 
@@ -4714,6 +4719,32 @@ def test_enqueue_itip_reply_does_not_use_a_paused_caldav_channel(mailbox):
 
     assert [c.kwargs["channel_id"] for c in delay.call_args_list] == [None]
     assert delay.call_args.kwargs["user_email"] == user.email
+
+
+@pytest.mark.parametrize(
+    "task", [calendar_rsvp_task, calendar_add_event_task, calendar_apply_reply_task]
+)
+def test_calendar_tasks_stop_before_the_lock_ends(task):
+    assert 0 < task.soft_time_limit < task.time_limit < _APPLY_REPLY_LOCK_TTL
+
+
+@pytest.mark.django_db()
+@pytest.mark.parametrize("instance", [True, False])
+def test_calendar_tasks_give_their_time_limit_to_the_service(settings, instance):
+    settings.CALDAV_DEFAULT_URL = "https://cal.example/"
+    settings.CALDAV_DEFAULT_PASSWORD = "p"
+    channel_id = None
+    if not instance:
+        channel_id = factories.ChannelFactory(
+            mailbox=factories.MailboxFactory(),
+            type=ChannelTypes.CALDAV,
+            settings={"url": "https://cal.example/a/"},
+            encrypted_settings={"username": "u", "password": "p"},
+        ).id
+    service = _get_caldav_service(channel_id, "user@example.com")
+    assert service.deadline - time.monotonic() == pytest.approx(
+        calendar_rsvp_task.soft_time_limit, abs=10
+    )
 
 
 def _run_apply_reply_task(apply_reply_results, retries=0, **kwargs):

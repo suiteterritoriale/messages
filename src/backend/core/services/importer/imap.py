@@ -49,10 +49,11 @@ UID_FETCH_MAX_RETRIES = 3
 UNSELECTABLE_FOLDER_ATTRIBUTES = frozenset({"\\noselect", "\\nonexistent"})
 
 # A LIST response line (RFC 9051 §7.3.1): attributes, hierarchy delimiter, name.
-# The last two are captured as escaped in a quoted string.
+# The last two are captured as escaped in a quoted string. An empty delimiter is
+# not valid, and read as NIL.
 # https://www.rfc-editor.org/info/rfc9051/#section-7.3.1-13
 FOLDER_LINE_PATTERN = re.compile(
-    r'\s*\((?P<attributes>[^)]*)\)\s*(?:NIL|"(?P<delimiter>\\.|[^"])")\s*'
+    r'\s*\((?P<attributes>[^)]*)\)\s*(?:NIL|"(?P<delimiter>\\.|[^"])?")\s*'
     r'(?:"(?P<quoted>(?:[^"\\]|\\.)+)"|(?P<atom>[^"\s].*))',
     re.IGNORECASE | re.DOTALL,
 )

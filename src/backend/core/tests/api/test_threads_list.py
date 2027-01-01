@@ -138,7 +138,7 @@ def test_list_threads_draft_only_thread_not_first(api_client):
 @pytest.mark.parametrize("param", ["has_starred", "has_archived"])
 def test_list_threads_without_the_date_of_the_view_not_first(api_client, param):
     """A thread with no date for the view takes the place of its last message:
-    starred then archived, or archived with that message in the trash."""
+    starred with that message archived, or archived with another in the trash."""
     user = UserFactory()
     api_client.force_authenticate(user=user)
     mailbox = MailboxFactory(users_read=[user])
@@ -151,7 +151,7 @@ def test_list_threads_without_the_date_of_the_view_not_first(api_client, param):
     for thread, days, flags in (
         (old, 3, {"is_archived": not starred}),
         (middle, 2, {"is_archived": starred}),
-        (middle, 4, {"is_archived": True, "is_trashed": True}),
+        (middle, 4, {"is_archived": not starred, "is_trashed": not starred}),
         (recent, 1, {"is_archived": not starred}),
     ):
         message = MessageFactory(thread=thread, **flags)

@@ -2,6 +2,7 @@
 # pylint: disable=protected-access, missing-function-docstring
 
 import io
+from datetime import UTC, datetime
 from unittest import mock
 
 import pytest
@@ -941,6 +942,62 @@ def test_an_answer_too_large_is_refused_before_it_is_all_read():
     assert request.call_args.kwargs["stream"] is True
     assert body.tell() < 200_000
     response.raw.close.assert_called_once_with()
+
+
+def _xml_answer(text):
+    response = requests.Response()
+    response.status_code = 200
+    response._content = text.encode()
+    return response
+
+
+ENTITY = '<!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>'
+PRINCIPAL = (
+    '<a xmlns="DAV:"><current-user-principal><href>{}</href>'
+    "</current-user-principal></a>"
+)
+HOME_SET = (
+    '<a xmlns:d="DAV:"><calendar-home-set xmlns="urn:ietf:params:xml:ns:caldav">'
+    "<d:href>{}</d:href></calendar-home-set></a>"
+)
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        [ENTITY],
+        [PRINCIPAL.format("http://[x")],
+        [PRINCIPAL.format("/alice/"), ENTITY],
+        [PRINCIPAL.format("/alice/"), HOME_SET.format("http://[x")],
+    ],
+)
+def test_home_set_is_the_url_when_the_discovery_gives_an_invalid_answer(answers):
+    service = CalDAVService(url=CALENDAR)
+    with mock.patch.object(
+        service, "_request", side_effect=map(_xml_answer, answers)
+    ) as request:
+        assert service.home_set == CALENDAR
+    assert request.call_count == len(answers)
+
+
+def test_an_invalid_answer_to_a_search_is_a_caldav_error():
+    service = CalDAVService(url=CALENDAR)
+    bad_href = (
+        '<a xmlns="DAV:"><response><href>http://[x</href>'
+        '<calendar-data xmlns="urn:ietf:params:xml:ns:caldav">ICS</calendar-data>'
+        "</response></a>"
+    )
+    now = datetime.now(UTC)
+    for answer, search in (
+        (ENTITY, lambda: service._calendar_query(CALENDAR, now, now)),
+        (ENTITY, lambda: service._report_by_uid(CALENDAR, "uid")),
+        (bad_href, lambda: service._report_by_uid(CALENDAR, "uid")),
+    ):
+        with (
+            mock.patch.object(service, "_request", return_value=_xml_answer(answer)),
+            pytest.raises(CalDAVError, match="invalid"),
+        ):
+            search()
 
 
 def test_get_resource_reads_utf8_without_a_charset():

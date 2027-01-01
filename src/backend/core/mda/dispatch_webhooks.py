@@ -264,18 +264,15 @@ def _read_capped_body(response, deadline: Optional[float] = None) -> bytes:
     the rest. Network errors mid-stream get logged and the caller
     treats the partial body as if the receiver had returned no body.
 
-    ``deadline`` (a ``time.monotonic()`` value) bounds total read time:
-    a receiver dribbling bytes just under the per-read socket timeout
-    would otherwise hold the worker far past ``WEBHOOK_TIMEOUT``. When
-    the deadline is crossed we raise ``TimeoutError`` so the caller
-    treats it as a transport failure (RETRY), not an empty body.
+    The session bounds the total read time. ``deadline`` (a
+    ``time.monotonic()`` value) is when it stops: past it we raise
+    ``TimeoutError`` so the caller treats it as a transport failure
+    (RETRY), not an empty body.
     """
     chunks: List[bytes] = []
     received = 0
     try:
-        # By single bytes (from a buffer): a larger chunk is only returned once
-        # full, which a slow receiver can delay past any deadline.
-        for chunk in response.iter_content(chunk_size=1, decode_unicode=False):
+        for chunk in response.iter_content(chunk_size=8192, decode_unicode=False):
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError("webhook response read exceeded time budget")
             if not chunk:

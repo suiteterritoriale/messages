@@ -134,6 +134,14 @@ class TestExtractFromText:
         assert "Before" in result
         assert "After" in result
 
+    @pytest.mark.parametrize("alt", ["a" * 2000, "a! b", "a ![ b"])
+    def test_any_alt_text(self, alt):
+        text = f"![{alt}](data:image/png;base64,{_1PX_PNG_B64})"
+        result, images = extract_inline_images_text(text)
+
+        assert len(images) == 1
+        assert result == f"![{alt}](cid:{images[0]['cid']})"
+
     def test_multiple_markdown_images_get_distinct_cids(self):
         text = (
             f"Start\n![a](data:image/png;base64,{_1PX_PNG_B64})\n"

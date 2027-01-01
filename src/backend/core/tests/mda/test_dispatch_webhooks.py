@@ -57,6 +57,7 @@ from core.mda.inbound_tasks import (
     purge_abandoned_inbound_messages_task,
 )
 from core.services.ssrf import SSRFValidationError
+from core.services.total_timeout import TotalTimeoutAdapter
 
 
 @dataclass
@@ -2003,7 +2004,7 @@ class TestReadCappedBody:
 
     @pytest.mark.parametrize("header", [b"Content-Length: 1000", b"Connection: close"])
     def test_deadline_holds_on_a_slow_body(self, header):
-        """A real response: what counts is when Requests returns each chunk."""
+        """A real response, with the adapter of ``SSRFSafeSession``."""
         listener = socket.create_server(("127.0.0.1", 0))
 
         def serve():
@@ -2017,10 +2018,10 @@ class TestReadCappedBody:
 
         threading.Thread(target=serve, daemon=True).start()
         port = listener.getsockname()[1]
-        response = requests_lib.post(
-            f"http://127.0.0.1:{port}/", stream=True, timeout=5
-        )
+        session = requests_lib.Session()
+        session.mount("http://", TotalTimeoutAdapter())
         start = time.monotonic()
+        response = session.post(f"http://127.0.0.1:{port}/", stream=True, timeout=0.5)
         with contextlib.closing(response), pytest.raises(TimeoutError):
             _read_capped_body(response, deadline=start + 0.5)
         assert time.monotonic() - start < 1.5

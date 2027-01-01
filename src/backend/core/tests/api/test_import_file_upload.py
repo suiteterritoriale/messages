@@ -3,14 +3,16 @@
 
 from unittest import mock
 
+from django.core.files.storage import storages
 from django.urls import reverse
 
+import boto3
 import pytest
 from rest_framework import status
 from rest_framework.test import APIClient
 
 from core import enums, factories
-from core.api.utils import generate_file_key, validate_file_key
+from core.api.utils import generate_file_key, generate_presigned_url, validate_file_key
 from core.utils import register_task_owner
 
 pytestmark = pytest.mark.django_db
@@ -265,6 +267,20 @@ class TestMessagesArchiveUploadViewSet:
             assert call_args[1]["ClientMethod"] == "put_object"
             assert call_args[1]["Params"]["Key"] == response.data["file_key"]
             assert validate_file_key(user.id, response.data["file_key"])
+
+    def test_presigned_url_on_another_domain(self, settings, monkeypatch):
+        """The default session of boto3 is not thread-safe: it is not used."""
+        settings.AWS_S3_DOMAIN_REPLACE = "http://public.example:9000"
+        monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
+
+        url = generate_presigned_url(
+            storages["message-imports"],
+            ClientMethod="put_object",
+            Params={"Bucket": "bucket", "Key": "key"},
+        )
+
+        assert url.startswith("http://public.example:9000/")
+        assert boto3.DEFAULT_SESSION is None
 
     def test_api_messages_archive_upload_keys_are_unique_per_upload(
         self, api_client, user, mailbox

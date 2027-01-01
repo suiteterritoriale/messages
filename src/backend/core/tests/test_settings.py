@@ -13,6 +13,7 @@ import pytest
 from django_redis.cache import RedisCache
 
 from core.enums import ThreadingSenderAuth, TrashbinAllowEmpty
+from core.services.ai_service import AIService
 from core.utils import StrEnumValue
 
 from messages import settings as settings_module
@@ -32,8 +33,10 @@ def test_an_unknown_accepted_defect_fails_at_startup():
 def test_redis_and_s3_connections_have_timeouts():
     """A service that does not answer must not hold a thread for ever."""
     for environment in (settings_module.Development, settings_module.Production):
-        for cache in environment.CACHES.values():
-            pool = RedisCache("redis://localhost:1", cache).client.get_client()
+        for alias, cache in environment.CACHES.items():
+            # One URL each: django-redis shares the pool of a URL.
+            url = f"redis://{environment.__name__}-{alias}:1"
+            pool = RedisCache(url, cache).client.get_client()
             kwargs = pool.connection_pool.connection_kwargs
             assert kwargs["socket_connect_timeout"] == 5
             assert kwargs["socket_timeout"] == 10
@@ -67,6 +70,13 @@ assert "openai" not in sys.modules
         check=False,
     )
     assert process.returncode == 0, process.stderr
+
+
+def test_the_ai_service_loads_openai(settings):
+    settings.AI_API_KEY = "key"
+    settings.AI_BASE_URL = "https://ai.example/v1/"
+    settings.AI_MODEL = "model"
+    assert str(AIService().client.base_url) == "https://ai.example/v1/"
 
 
 def test_invalid_settings_oidc_email_configuration():

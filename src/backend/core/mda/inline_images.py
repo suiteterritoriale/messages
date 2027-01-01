@@ -32,10 +32,10 @@ _HTML_BASE64_IMG_RE = re.compile(
     rf'(<img\b{_IN_IMG_TAG}\bsrc=["\'])data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(["\']{_IN_IMG_TAG}>)'
 )
 
-# Matches ![alt](data:<mime>;base64,<data>) in markdown text. The alt text has
-# a limit for the same reason.
+# Matches ![alt](data:<mime>;base64,<data>) in markdown text. The alt text stops
+# at the next "![" for the same reason.
 _MD_BASE64_IMG_RE = re.compile(
-    r"(!\[[^\]]{0,1000}\]\()data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(\))"
+    r"(!\[[^\]!]*(?:!(?!\[)[^\]!]*)*\]\()data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(\))"
 )
 
 
