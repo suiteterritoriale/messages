@@ -12,6 +12,11 @@ from icalendar import vDDDTypes
 # this limit after 54 years.
 _MAX_OCCURRENCES = 20_000
 
+# dateutil walks a rule that matches nothing until the year 9999. That takes
+# seconds in steps of a day, and does not end in shorter steps.
+_UNSEARCHABLE_FREQUENCIES = frozenset({"MINUTELY", "SECONDLY"})
+_MAX_SET_POSITIONS = 10
+
 _RECURRENCE_PROPERTIES = ("RRULE", "RDATE", "EXDATE", "EXRULE")
 
 
@@ -69,6 +74,25 @@ def _widen(value):
     return value if isinstance(value, datetime) else datetime.combine(value, time.min)
 
 
+def _check_searchable(rrules):
+    """Raise ValueError if the search for a date in the rules can be endless.
+
+    RFC 5545 3.8.5.3 asks for at most one RRULE.
+    """
+    if len(rrules) > 1:
+        raise ValueError("More than one RRULE.")
+    for rrule in rrules:
+        frequency = str((rrule.get("FREQ") or [""])[0]).upper()
+        positions = rrule.get("BYSETPOS") or []
+        if (
+            frequency in _UNSEARCHABLE_FREQUENCIES
+            or (frequency == "HOURLY" and positions)
+            or len(positions) > _MAX_SET_POSITIONS
+            or any(interval < 1 for interval in rrule.get("INTERVAL") or [])
+        ):
+            raise ValueError("The search in this RRULE can be endless.")
+
+
 def _occurrences(master):
     """Yield the start of each occurrence of the series, in order."""
     start = master["DTSTART"].dt
@@ -77,7 +101,9 @@ def _occurrences(master):
     rules = rruleset()
     # DTSTART is always an occurrence, also when the rule does not match it.
     rules.rdate(_widen(start))
-    for rrule in _as_list(master.get("RRULE")):
+    rrules = _as_list(master.get("RRULE"))
+    _check_searchable(rrules)
+    for rrule in rrules:
         rules.rrule(rrulestr(rrule.to_ical().decode(), dtstart=_widen(start)))
     for name, add in (("RDATE", rules.rdate), ("EXDATE", rules.exdate)):
         for prop in _as_list(master.get(name)):

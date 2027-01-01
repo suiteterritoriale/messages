@@ -308,7 +308,9 @@ def normalize_txt_value(value: str) -> str:
     exact comparison. A repeated one is kept: it makes a DKIM tag-list
     invalid (RFC 6376 3.2) and must not normalize into a valid record.
     """
-    return re.sub(r"(?<!;);$", "", re.sub(r"\s*\;\s*", ";", value.strip('"')))
+    # The lookbehind keeps this linear on a record full of spaces.
+    value = re.sub(r"(?:(?<!\s)\s+)?;\s*", ";", value.strip('"'))
+    return re.sub(r"(?<!;);$", "", value)
 
 
 def parse_dkim_tags(value: str) -> Optional[Dict[str, str]]:

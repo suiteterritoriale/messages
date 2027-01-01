@@ -398,6 +398,59 @@ class TestSSRFSafeSessionRedirects:
         final.close.assert_not_called()
 
 
+class TestMalformedURLs:
+    """A malformed URL raises what callers catch, never a bare ValueError."""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://[x/",
+            "https://[::1]@a.test/",
+            "https://a..test/",
+            "https://" + "a" * 64 + ".test/",
+            "https://" + "é" * 64 + ".test/",
+        ],
+    )
+    def test_url(self, url):
+        with pytest.raises(SSRFValidationError) as excinfo:
+            SSRFSafeSession().get(url, timeout=1)
+        assert not isinstance(excinfo.value, SSRFResolutionError)
+
+    @pytest.mark.parametrize("location", ["https://[x/", "/\xe9"])
+    @patch("requests.adapters.HTTPAdapter.send")
+    @patch("core.services.ssrf.socket.getaddrinfo")
+    def test_location(self, mock_dns, mock_send, location):
+        """requests reads the Location of a redirect it does not follow."""
+        mock_dns.return_value = _addrinfo(PUBLIC_IP)
+
+        def send(request, **_kwargs):
+            response = requests.Response()
+            response.status_code = 302
+            response.headers["Location"] = location
+            response.request = request
+            response.url = request.url
+            response.raw = MagicMock()
+            return response
+
+        mock_send.side_effect = send
+        with pytest.raises(requests.exceptions.InvalidURL):
+            SSRFSafeSession().get("https://legit.com/", timeout=1)
+        assert mock_send.call_count == 1
+
+    @patch("requests.adapters.HTTPAdapter.send")
+    @patch("core.services.ssrf.socket.getaddrinfo")
+    def test_international_host_is_sent_in_ascii(self, mock_dns, mock_send):
+        mock_dns.return_value = _addrinfo(PUBLIC_IP)
+        mock_send.side_effect = requests.ConnectionError
+
+        with pytest.raises(requests.ConnectionError):
+            SSRFSafeSession().get("https://Bücher.test/a", timeout=1)
+
+        assert mock_dns.call_args.args[0] == "xn--bcher-kva.test"
+        request = mock_send.call_args.args[0]
+        assert request.headers["Host"] == "xn--bcher-kva.test"
+
+
 class TestSSRFSafeSessionPostRedirects:
     """Redirect-handling contract for SSRFSafeSession.post.
 

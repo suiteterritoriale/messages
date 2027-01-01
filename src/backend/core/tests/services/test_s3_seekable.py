@@ -8,6 +8,7 @@ import pytest
 from core.services.s3_seekable import (
     BUFFER_CENTERED,
     BUFFER_FORWARD,
+    BUFFER_NONE,
     S3SeekableReader,
 )
 
@@ -288,6 +289,20 @@ class TestS3SeekableReader:
         assert len(data) == 300
         assert data == test_data
         assert mock_s3.get_object.call_count == 3
+
+    @pytest.mark.parametrize("strategy", [BUFFER_FORWARD, BUFFER_CENTERED, BUFFER_NONE])
+    def test_an_object_replaced_by_a_shorter_one(self, strategy):
+        """The read fails, it does not wait for the missing bytes."""
+        mock_s3 = Mock()
+        mock_s3.head_object.return_value = {"ContentLength": 100}
+        mock_s3.get_object.side_effect = [{"Body": io.BytesIO(b"short")}]
+        reader = S3SeekableReader(
+            mock_s3, "test-bucket", "test-key", buffer_strategy=strategy
+        )
+        reader.seek(50)
+
+        with pytest.raises(OSError, match="shorter"):
+            reader.read(10)
 
     def test_read_all_default(self):
         """Test read() with no size argument reads entire file."""

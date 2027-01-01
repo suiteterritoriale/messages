@@ -38,8 +38,11 @@ _RSVP_FAILURE = "Failed to send the RSVP."
 _ADD_FAILURE = "Failed to add the event to the calendar."
 _APPLY_REPLY_FAILURE = "Failed to apply the inbound RSVP reply."
 
-# Seconds. The apply task stops then, before its lock ends.
-_APPLY_REPLY_TIME_LIMIT = 240
+# Seconds, before the end of the lock below. An email gives the calendar data,
+# and can make it slow to expand.
+# Dramatiq (#772) raises a BaseException at the limit: the ``except Exception``
+# of the tasks below will not catch it.
+_TASK_TIME_LIMIT = 240
 # Seconds. The lock of a worker that stops in the middle of a reply ends then.
 _APPLY_REPLY_LOCK_TTL = 300
 # Seconds. A task that finds the lock busy stops waiting for it then. The
@@ -64,12 +67,18 @@ def _get_caldav_service(channel_id: str | None, user_email: str):
         channel = Channel.objects.get(
             id=channel_id, type=ChannelTypes.CALDAV, is_active=True
         )
-        return CalDAVService.from_channel(channel)
+        service = CalDAVService.from_channel(channel)
+    else:
+        service = CalDAVService.from_instance_config(user_email)
+    service.deadline = time.monotonic() + _TASK_TIME_LIMIT
+    return service
 
-    return CalDAVService.from_instance_config(user_email)
 
-
-@celery_app.task(bind=True)
+@celery_app.task(
+    bind=True,
+    soft_time_limit=_TASK_TIME_LIMIT,
+    time_limit=_TASK_TIME_LIMIT + 30,
+)
 def calendar_rsvp_task(
     self,  # pylint: disable=unused-argument
     channel_id: str | None,
@@ -232,8 +241,8 @@ def _lock_busy_delay(waited: float) -> float:
     retry_backoff=30,
     retry_backoff_max=600,
     max_retries=5,
-    soft_time_limit=_APPLY_REPLY_TIME_LIMIT,
-    time_limit=_APPLY_REPLY_TIME_LIMIT + 30,
+    soft_time_limit=_TASK_TIME_LIMIT,
+    time_limit=_TASK_TIME_LIMIT + 30,
 )
 def calendar_apply_reply_task(
     self,
@@ -354,7 +363,11 @@ def calendar_apply_reply_task(
         }
 
 
-@celery_app.task(bind=True)
+@celery_app.task(
+    bind=True,
+    soft_time_limit=_TASK_TIME_LIMIT,
+    time_limit=_TASK_TIME_LIMIT + 30,
+)
 def calendar_add_event_task(
     self,  # pylint: disable=unused-argument
     channel_id: str | None,

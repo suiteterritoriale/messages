@@ -157,11 +157,7 @@ class S3SeekableReader:  # pylint: disable=too-many-instance-attributes
             block_end,
             (block_end - block_start + 1) // 1024,
         )
-        range_header = f"bytes={block_start}-{block_end}"
-        response = self._s3_client.get_object(
-            Bucket=self._bucket, Key=self._key, Range=range_header
-        )
-        data = response["Body"].read()
+        data = self._fetch(block_start, block_end)
 
         # Store in cache, evict oldest if full
         self._cache[block_index] = data
@@ -188,12 +184,19 @@ class S3SeekableReader:  # pylint: disable=too-many-instance-attributes
             (end - start + 1) // (1024 * 1024),
             position,
         )
-        range_header = f"bytes={start}-{end}"
-        response = self._s3_client.get_object(
-            Bucket=self._bucket, Key=self._key, Range=range_header
-        )
-        self._buffer = response["Body"].read()
+        self._buffer = self._fetch(start, end)
         self._buffer_start = start
+
+    def _fetch(self, start, end):
+        """The bytes from ``start`` to ``end``, included."""
+        response = self._s3_client.get_object(
+            Bucket=self._bucket, Key=self._key, Range=f"bytes={start}-{end}"
+        )
+        data = response["Body"].read()
+        # The user can upload a smaller file under the same key meanwhile.
+        if len(data) <= end - start:
+            raise OSError("The S3 object is shorter than when it was opened.")
+        return data
 
     def seek(self, offset, whence=io.SEEK_SET):
         """Seek to a position in the file."""

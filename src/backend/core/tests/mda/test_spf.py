@@ -1,5 +1,6 @@
 """Unit tests for ``core.mda.spf`` beyond the RFC 7208 conformance suite."""
 
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -234,6 +235,18 @@ def test_huge_digit_strings_are_permerror_not_crash(record):
         "192.0.2.1", "example.com", "a@example.com", lookup=lookup
     )
     assert result == "permerror"
+
+
+def test_a_huge_top_label_is_read_in_linear_time():
+    """One TXT record can hold 64 kB."""
+    record = "v=spf1 a:example." + "z" * 60000 + "_ -all"
+    lookup = FakeLookup({("example.com", "TXT"): [record]})
+    start = time.process_time()
+    result, _ = spf.check_host(
+        "192.0.2.1", "example.com", "a@example.com", lookup=lookup
+    )
+    assert result == "permerror"
+    assert time.process_time() - start < 2.0
 
 
 # --- limits ----------------------------------------------------------------

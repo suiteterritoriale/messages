@@ -4,10 +4,11 @@ import logging
 import socket
 import threading
 import time
+from unittest.mock import patch
 
 import pytest
 
-from core.mda.smtp import SmtpProxy, send_smtp_mail
+from core.mda.smtp import ProxySMTP, SmtpProxy, send_smtp_mail
 
 logger = logging.getLogger(__name__)
 
@@ -524,6 +525,81 @@ class TestSMTPClient:
 
         finally:
             smtp_handler.stop()
+
+
+class TestReplyBounds:
+    """The receiving server is anyone's: no answer of it may hold a worker or
+    fill its memory."""
+
+    @staticmethod
+    def _send(ehlo_reply, timeout):
+        """Send to a server that writes the chunks of ``ehlo_reply`` in answer
+        to EHLO. Returns the status, the seconds it took and the chunks read."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        written = []
+
+        def serve():
+            conn, _ = listener.accept()
+            with conn:
+                conn.sendall(b"220 hi\r\n")
+                conn.recv(1024)
+                try:
+                    for chunk in ehlo_reply:
+                        conn.sendall(chunk)
+                        written.append(chunk)
+                    while conn.recv(1024):
+                        conn.sendall(b"250 ok\r\n")
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        start = time.monotonic()
+        result = send_smtp_mail(
+            smtp_host="127.0.0.1",
+            smtp_port=listener.getsockname()[1],
+            envelope_from="sender@example.com",
+            recipient_emails={"user@example.com"},
+            message_content=b"Subject: Test\r\n\r\nHello",
+            timeout=timeout,
+        )
+        elapsed = time.monotonic() - start
+        thread.join(timeout=5)
+        listener.close()
+        return result["user@example.com"], elapsed, written
+
+    def test_a_reply_without_end_is_cut(self):
+        # Far more than allowed, and still finite if it were all read.
+        lines = [b"250-" + b"a" * 996 + b"\r\n"] * 20_000
+        status, _, written = self._send(iter(lines), timeout=10)
+        assert status["delivered"] is False
+        assert status["retry"] is True
+        assert "too long" in status["error"]
+        assert len(written) < len(lines)
+
+    def test_a_reply_sent_a_byte_at_a_time_is_cut_at_the_timeout(self):
+        def drip():
+            for _ in range(40):
+                time.sleep(0.1)
+                yield b"a"
+
+        status, elapsed, _ = self._send(drip(), timeout=1)
+        assert status["delivered"] is False
+        assert status["retry"] is True
+        assert elapsed < 2
+
+    def test_a_reply_split_anywhere_is_read_whole(self):
+        reply = b"250-a.example\r\n250-SIZE 1000\r\n250 SMTPUTF8\r\n"
+        extensions = {}
+
+        def sendmail(client, *_args):
+            extensions.update(client.esmtp_features)
+            return {}
+
+        with patch.object(ProxySMTP, "sendmail", sendmail):
+            status, _, _ = self._send([bytes([b]) for b in reply], timeout=10)
+        assert status["delivered"] is True
+        assert extensions == {"size": "1000", "smtputf8": ""}
 
 
 class TestSMTPUTF8Negotiation:

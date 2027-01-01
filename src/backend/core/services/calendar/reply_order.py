@@ -10,8 +10,6 @@ from dataclasses import asdict, dataclass, replace
 
 from django.conf import settings as django_settings
 
-from icalendar import Calendar as ICalendar
-
 from core.services.calendar.attendees import attendees_of
 from core.services.calendar.reply import (
     Answer,
@@ -20,6 +18,7 @@ from core.services.calendar.reply import (
     apply_answers,
     reply_events,
 )
+from core.services.calendar.untrusted_ics import parse_ics
 
 # Seconds. More than the time in which the apply task can still apply a
 # reply: up to one hour of waiting for a busy lock, then about 40 minutes of
@@ -222,7 +221,7 @@ class ReplyOrder:
         if len(kept) == len(replies):
             return state
         dropped = replies[: len(replies) - len(kept)]
-        copy = ICalendar.from_ical(self.stored.to_ical())
+        copy = parse_ics(self.stored.to_ical())
         self._fold(copy, state, dropped)
         return ReplyState(
             baseline=self._answer_params(copy),
@@ -232,7 +231,7 @@ class ReplyOrder:
 
     def _has_answers_of(self, state, replies):
         """Tell if the attendee has the answers of ``replies`` in the event."""
-        copy = ICalendar.from_ical(self.stored.to_ical())
+        copy = parse_ics(self.stored.to_ical())
         self._fold(copy, state, replies)
         expected = answers_by_key(copy, self.reply)
         current = answers_by_key(self.stored, self.reply)

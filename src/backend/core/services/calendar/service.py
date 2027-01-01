@@ -10,6 +10,7 @@ library's dependency surface.
 
 import logging
 import re
+import time
 import uuid
 from copy import deepcopy
 from dataclasses import replace
@@ -24,7 +25,6 @@ from django.core.cache import cache
 import defusedxml.ElementTree as ET
 import requests
 from defusedxml.ElementTree import ParseError as DefusedParseError
-from icalendar import Calendar as ICalendar
 from icalendar.parser import Contentlines
 
 from core.mda.addresses import ascii_lower
@@ -37,10 +37,7 @@ from core.services.calendar.answer import (
     set_schedule_agent_client,
 )
 from core.services.calendar.attendees import attendee_key
-from core.services.calendar.ics_rebuild import (
-    UnstorableCalendarError,
-    rebuild_for_storage,
-)
+from core.services.calendar.ics_rebuild import rebuild_for_storage
 from core.services.calendar.reply import ReplyOutcome, answers_by_key, parse_reply
 from core.services.calendar.reply_order import (
     ReplyOrder,
@@ -48,15 +45,23 @@ from core.services.calendar.reply_order import (
     reply_order_key,
     reply_order_ttl,
 )
+from core.services.calendar.untrusted_ics import UnsafeTimeZoneError, parse_ics
 from core.services.ssrf import (
     SSRFProtectedAdapter,
     SSRFValidationError,
     validate_hostname,
 )
+from core.services.total_timeout import TotalTimeoutAdapter
 
 logger = logging.getLogger(__name__)
 
+# Seconds, to connect.
 CALDAV_TIMEOUT = 20
+# Seconds, for one request with its answer, and for all the requests of a
+# service unless its caller sets another ``deadline``.
+CALDAV_TIME_LIMIT = 60
+# The server may be one a user configured.
+MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 
 DAV_NS = "DAV:"
 CALDAV_NS = "urn:ietf:params:xml:ns:caldav"
@@ -178,12 +183,55 @@ def _no_change_reason(outcomes):
     return outcomes[0]
 
 
-def _rebuild(cal):
-    """``rebuild_for_storage``, with a refusal as a CalDAVError."""
+def _parse_event(ics_data):
+    """``parse_ics``, with a refusal as a CalDAVError."""
     try:
-        return rebuild_for_storage(cal)
-    except UnstorableCalendarError as exc:
+        return parse_ics(ics_data)
+    except UnsafeTimeZoneError as exc:
         raise CalDAVError("This event cannot be stored: its data is invalid.") from exc
+
+
+def _rebuild(cal):
+    """``rebuild_for_storage``, with a refusal as a CalDAVError.
+
+    It also refuses an event that ``parse_ics`` cannot read back, such as one
+    with a broken VTIMEZONE: no later answer to it could be saved.
+    """
+    try:
+        rebuilt = rebuild_for_storage(cal)
+        parse_ics(rebuilt.to_ical().decode("utf-8"))
+    except ValueError as exc:
+        raise CalDAVError("This event cannot be stored: its data is invalid.") from exc
+    return rebuilt
+
+
+def _load_body(resp):
+    """Load the body of a streamed response, as Requests does without
+    ``stream``, but refuse one over ``MAX_RESPONSE_BYTES`` once decompressed."""
+    body = bytearray()
+    for chunk in resp.iter_content(chunk_size=65536):
+        body += chunk
+        if len(body) > MAX_RESPONSE_BYTES:
+            resp.close()
+            raise CalDAVError("The answer of the CalDAV server is too large.")
+    resp._content = bytes(body)  # noqa: SLF001  # pylint: disable=protected-access
+
+
+def _parse_xml(resp):
+    """The root element of an answer. A wrong URL often answers in HTML."""
+    try:
+        return ET.fromstring(resp.text)
+    # ValueError: an XML entity (defusedxml), or a charset with no text codec.
+    except (DefusedParseError, ValueError) as exc:
+        raise CalDAVError("The CalDAV server answered with invalid XML.") from exc
+
+
+def _resolve_href(base_url, href):
+    """The absolute URL of an ``href`` the server sent."""
+    try:
+        return urljoin(base_url, href.strip())
+    except ValueError as exc:
+        raise CalDAVError("The CalDAV server answered with an invalid URL.") from exc
 
 
 class CalDAVService:  # pylint: disable=too-many-instance-attributes
@@ -195,11 +243,12 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         self.password = password
         self.extra_headers = headers or {}
         self.ssrf_protect = ssrf_protect
+        # A ``time.monotonic()`` value: no request starts or goes on after it.
+        self.deadline = time.monotonic() + CALDAV_TIME_LIMIT
         self._session = None
         self._home_set = None
-        # Resolved-and-pinned destination, populated lazily on session
-        # creation when ``ssrf_protect`` is True.
-        self._ssrf_adapter = None
+        # Created with the session.
+        self._adapter = None
 
     @property
     def session(self):
@@ -219,15 +268,17 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             if self.username or self.password:
                 s.auth = (self.username, self.password)
             s.headers.update(self.extra_headers)
-            if self.ssrf_protect:
-                adapter = self._build_ssrf_adapter()
-                # Mount under the *scheme* prefix so every absolute URL
-                # we issue (PROPFIND/REPORT/PUT, possibly to the server's
-                # advertised href on the same origin) flows through the
-                # pinned adapter.
-                s.mount("https://", adapter)
-                s.mount("http://", adapter)
-                self._ssrf_adapter = adapter
+            self._adapter = (
+                self._build_ssrf_adapter()
+                if self.ssrf_protect
+                else TotalTimeoutAdapter()
+            )
+            # Mount under the *scheme* prefix so every absolute URL
+            # we issue (PROPFIND/REPORT/PUT, possibly to the server's
+            # advertised href on the same origin) flows through the
+            # adapter.
+            s.mount("https://", self._adapter)
+            s.mount("http://", self._adapter)
             self._session = s
         return self._session
 
@@ -281,7 +332,13 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         # us to an attacker-controlled host, bypassing the guard.
         kwargs.setdefault("allow_redirects", False)
         try:
-            resp = self.session.request(method, url, **kwargs)
+            session = self.session
+            if self._adapter is not None:
+                self._adapter.deadline = min(
+                    self.deadline, time.monotonic() + CALDAV_TIME_LIMIT
+                )
+            resp = session.request(method, url, stream=True, **kwargs)
+            _load_body(resp)
         except requests.exceptions.RequestException as exc:
             # Surface network-level failures (timeout, connection reset, DNS,
             # SSL) as CalDAVError so callers can handle them uniformly with
@@ -320,10 +377,10 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             self._home_set = self._discover_home_set() or self.url
         except CalDAVTransientError:
             raise
-        except (CalDAVError, DefusedParseError, AttributeError) as exc:
-            # CalDAVError: protocol/HTTP/network. DefusedParseError: malformed
-            # PROPFIND XML. AttributeError: a defusedxml node was None where
-            # we expected it (server returned partial body).
+        except (CalDAVError, AttributeError) as exc:
+            # CalDAVError: protocol/HTTP/network, malformed PROPFIND XML.
+            # AttributeError: a defusedxml node was None where we expected
+            # it (server returned partial body).
             # Anything else (programmer error) should NOT be swallowed —
             # let it bubble so a true bug surfaces instead of silently
             # falling back to the configured URL.
@@ -343,12 +400,12 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             "<d:prop><d:current-user-principal/></d:prop>"
             "</d:propfind>"
         )
-        root = ET.fromstring(self._propfind(self.url, body, depth="0").text)
+        root = _parse_xml(self._propfind(self.url, body, depth="0"))
         principal_href = root.findtext(
             f".//{_q(DAV_NS, 'current-user-principal')}/{_q(DAV_NS, 'href')}"
         )
         principal_url = (
-            urljoin(self.url, principal_href.strip()) if principal_href else self.url
+            _resolve_href(self.url, principal_href) if principal_href else self.url
         )
 
         body = (
@@ -357,13 +414,13 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             "<d:prop><c:calendar-home-set/></d:prop>"
             "</d:propfind>"
         )
-        root = ET.fromstring(self._propfind(principal_url, body, depth="0").text)
+        root = _parse_xml(self._propfind(principal_url, body, depth="0"))
         home_href = root.findtext(
             f".//{_q(CALDAV_NS, 'calendar-home-set')}/{_q(DAV_NS, 'href')}"
         )
         if not home_href:
             return principal_url
-        return urljoin(self.url, home_href.strip())
+        return _resolve_href(self.url, home_href)
 
     def list_calendars(self, writable_only=False):
         """List all calendars with a single PROPFIND depth=1 (no N+1).
@@ -390,7 +447,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             "</d:prop>"
             "</d:propfind>"
         )
-        root = ET.fromstring(self._propfind(self.home_set, body, depth="1").text)
+        root = _parse_xml(self._propfind(self.home_set, body, depth="1"))
         result = []
         for response in root.findall(_q(DAV_NS, "response")):
             href = response.findtext(_q(DAV_NS, "href"))
@@ -412,7 +469,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             owner_email, owner_type = self._parse_owner(response)
             result.append(
                 {
-                    "id": urljoin(self.url, href),
+                    "id": _resolve_href(self.url, href),
                     "name": displayname.strip(),
                     "color": color,
                     "order": order,
@@ -588,7 +645,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         is absent — callers should treat ``None`` as "no prior RSVP".
         """
         try:
-            cal = ICalendar.from_ical(ics_text)
+            cal = parse_ics(ics_text)
         except Exception:  # pylint: disable=broad-exception-caught
             return None
         for comp in cal.walk("VEVENT"):
@@ -626,7 +683,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                 "Content-Type": "application/xml; charset=utf-8",
             },
         )
-        root = ET.fromstring(resp.text)
+        root = _parse_xml(resp)
         data_key = f".//{_q(CALDAV_NS, 'calendar-data')}"
         return [
             data
@@ -698,7 +755,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                 "Content-Type": "application/xml; charset=utf-8",
             },
         )
-        root = ET.fromstring(resp.text)
+        root = _parse_xml(resp)
         data_key = f".//{_q(CALDAV_NS, 'calendar-data')}"
         etag_key = f".//{_q(DAV_NS, 'getetag')}"
         out = []
@@ -709,7 +766,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                 # REPORT hrefs are relative to the request URI; resolve against
                 # the queried calendar URL (absolute hrefs pass through unchanged)
                 # so the follow-up GET/PUT hits the right resource.
-                resource_url = urljoin(calendar_url, href.strip())
+                resource_url = _resolve_href(calendar_url, href)
                 out.append((resource_url, (r.findtext(etag_key) or "").strip(), data))
         return out
 
@@ -756,7 +813,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
     @staticmethod
     def _summarize_event(ics_text, calendar_name):
         try:
-            cal = ICalendar.from_ical(ics_text)
+            cal = parse_ics(ics_text)
         except Exception:  # pylint: disable=broad-exception-caught
             logger.warning("Could not parse conflicting event", exc_info=True)
             return None
@@ -791,7 +848,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         Raises CalDAVError for an iTIP REPLY or COUNTER. These hold an answer
         from an attendee, not a full event.
         """
-        cal = ICalendar.from_ical(ics_data)
+        cal = _parse_event(ics_data)
         method = str(cal.get("METHOD") or "").upper()
         if method in (ITIPMethod.REPLY, ITIPMethod.COUNTER):
             raise CalDAVError(
@@ -816,7 +873,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         Return True when the server accepts the write. The server controls
         delivery of the iTIP REPLY to the organizer.
         """
-        cal = ICalendar.from_ical(ics_data)
+        cal = _parse_event(ics_data)
         reason = check_invitation(cal)
         if reason:
             raise CalDAVError(f"{reason} The answer was not saved.")
@@ -852,14 +909,14 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         for resource_url, etag, stored in copies:
             # The filename alone cannot identify the event. An unrelated
             # resource needs no ETag or second read.
-            copy = ICalendar.from_ical(stored) if stored else None
+            copy = parse_ics(stored) if stored else None
             if copy is not None and not self._event_has_uid(copy, uid):
                 continue
             # A second read must supply both the event and its ETag.
             version = etag
             if not version:
                 data, version = self._get_resource(resource_url)
-                copy = ICalendar.from_ical(data) if data else None
+                copy = parse_ics(data) if data else None
                 if copy is not None and not self._event_has_uid(copy, uid):
                     continue
             if copy is None or not version:
@@ -896,7 +953,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             raise CalDAVError(
                 "The calendar gives no version of the event. The answer was not saved."
             )
-        current = ICalendar.from_ical(data)
+        current = parse_ics(data)
 
         if not finish_reply(current, held, answer, identity):
             raise CalDAVError(
@@ -982,7 +1039,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                 calendar["id"], reply.uid
             ):
                 try:
-                    stored = ICalendar.from_ical(stored_ics)
+                    stored = parse_ics(stored_ics)
                 except Exception:  # pylint: disable=broad-exception-caught
                     logger.debug("Skipping unparseable stored event", exc_info=True)
                     continue
@@ -1117,7 +1174,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             )
             return None, None, ReplyOutcome.NO_ETAG
         try:
-            stored = ICalendar.from_ical(ics)
+            stored = parse_ics(ics)
         except Exception:  # pylint: disable=broad-exception-caught
             return None, None, ReplyOutcome.CONCURRENT_MODIFICATION
         # The event can change after the REPORT.
@@ -1206,7 +1263,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
     def _put_event(self, calendar_url, ics_data):
         uid = ""
         try:
-            cal = ICalendar.from_ical(ics_data)
+            cal = parse_ics(ics_data)
             for comp in cal.walk("VEVENT"):
                 uid = str(comp.get("UID") or "")
                 break

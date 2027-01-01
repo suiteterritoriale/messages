@@ -7,12 +7,15 @@ session with IP pinning to defeat DNS-rebinding (TOCTOU) attacks.
 
 import ipaddress
 import socket
+import time
 from urllib.parse import urljoin, urlparse, urlunparse
 
 from django.conf import settings
 
+import idna
 import requests
-from requests.adapters import HTTPAdapter
+
+from core.services.total_timeout import TotalTimeoutAdapter
 
 CLOUD_METADATA_IPS = frozenset({"169.254.169.254", "fd00:ec2::254"})
 
@@ -133,6 +136,9 @@ def validate_hostname(hostname: str, *, allow_ip_literal: bool = False) -> list[
         )
     except socket.gaierror as exc:
         raise SSRFResolutionError("Unable to resolve hostname") from exc
+    except ValueError as exc:
+        # An empty or too long label.
+        raise SSRFValidationError("Invalid hostname") from exc
 
     valid_ips: list[str] = []
     for _, _, _, _, sockaddr in addr_info:
@@ -151,8 +157,8 @@ def validate_hostname(hostname: str, *, allow_ip_literal: bool = False) -> list[
     return valid_ips
 
 
-class SSRFProtectedAdapter(HTTPAdapter):
-    """HTTPAdapter that pins the connection to a pre-validated IP.
+class SSRFProtectedAdapter(TotalTimeoutAdapter):
+    """Adapter that pins the connection to a pre-validated IP.
 
     Prevents TOCTOU DNS rebinding by:
     1. Connecting to the IP address that was validated (no re-resolving DNS).
@@ -233,6 +239,9 @@ class SSRFSafeSession:
 
     ``allowed_ports``, when given, restricts the destination port of every
     hop, redirects included.
+
+    The read timeout is the limit of the whole exchange: redirects, sending,
+    headers and body.
     """
 
     def __init__(self, allowed_ports: frozenset[int] | None = None):
@@ -244,10 +253,17 @@ class SSRFSafeSession:
         Raises:
             SSRFValidationError: If the URL is unsafe.
         """
-        parsed = urlparse(url)
+        try:
+            parsed = urlparse(url)
+            hostname = parsed.hostname
+            if hostname and not hostname.isascii():
+                # As requests writes it in the URL.
+                hostname = idna.encode(hostname, uts46=True).decode("ascii")
+        except ValueError as exc:
+            raise SSRFValidationError("Invalid URL") from exc
         if parsed.scheme not in {"http", "https"}:
             raise SSRFValidationError("Invalid URL scheme (only http/https allowed)")
-        if not parsed.hostname:
+        if not hostname:
             raise SSRFValidationError("Invalid URL (missing hostname)")
 
         try:
@@ -263,11 +279,13 @@ class SSRFSafeSession:
         if self.allowed_ports is not None and port not in self.allowed_ports:
             raise SSRFValidationError(f"Port {port} is not allowed")
 
-        valid_ips = validate_hostname(parsed.hostname, allow_ip_literal=False)
+        valid_ips = validate_hostname(hostname, allow_ip_literal=False)
 
-        return valid_ips[0], parsed.hostname, parsed.scheme, port
+        return valid_ips[0], hostname, parsed.scheme, port
 
-    def _pinned_session(self, url: str) -> tuple[requests.Session, str]:
+    def _pinned_session(
+        self, url: str, deadline: float
+    ) -> tuple[requests.Session, str]:
         """Return an SSRF-pinned Session bound to ``url``'s validated IP."""
         validated_ip, hostname, scheme, port = self._validate_and_unpack(url)
         session = requests.Session()
@@ -277,6 +295,7 @@ class SSRFSafeSession:
             original_hostname=hostname,
             original_scheme=scheme,
         )
+        adapter.deadline = deadline
         session.mount("http://", adapter)
         session.mount("https://", adapter)
         return session, hostname
@@ -312,13 +331,21 @@ class SSRFSafeSession:
         # the underlying requests session never follows a redirect unchecked.
         kwargs.pop("allow_redirects", None)
 
+        read_timeout = timeout[1] if isinstance(timeout, tuple) else timeout
+        deadline = time.monotonic() + read_timeout
         current_url = url
         for _ in range(MAX_REDIRECTS + 1):
-            session, _ = self._pinned_session(current_url)
+            session, _ = self._pinned_session(current_url, deadline)
 
-            response = getattr(session, method)(
-                current_url, timeout=timeout, allow_redirects=False, **kwargs
-            )
+            try:
+                response = getattr(session, method)(
+                    current_url, timeout=timeout, allow_redirects=False, **kwargs
+                )
+            except ValueError as exc:
+                if isinstance(exc, requests.RequestException):
+                    raise
+                # requests reads a Location even when it does not follow it.
+                raise requests.exceptions.InvalidURL("Invalid redirect") from exc
 
             if response.status_code not in REDIRECT_STATUS_CODES:
                 return response
@@ -328,7 +355,10 @@ class SSRFSafeSession:
                 # Redirect without a Location — hand the response back unchanged.
                 return response
 
-            next_url = urljoin(current_url, location)
+            try:
+                next_url = urljoin(current_url, location)
+            except ValueError as exc:
+                raise SSRFValidationError("Invalid redirect URL") from exc
             # Refuse an HTTPS→HTTP downgrade: a redirect must not silently drop
             # the connection from TLS to cleartext. Same-scheme or an HTTP→HTTPS
             # upgrade is fine.

@@ -1,6 +1,7 @@
 """Tests for how an iTIP REPLY changes the VEVENTs of a recurring event."""
 # pylint: disable=protected-access, missing-function-docstring
 
+import io
 from unittest import mock
 
 import pytest
@@ -920,6 +921,23 @@ def test_has_uid_reads_the_uid_line(line, uid):
 def test_has_uid_does_not_read_another_property():
     ics = "BEGIN:VEVENT\r\nSUMMARY:UID:abc\r\nX-UID:abc\r\nEND:VEVENT\r\n"
     assert not _has_uid(ics, "abc")
+
+
+def test_an_answer_too_large_is_refused_before_it_is_all_read():
+    service = CalDAVService(url="http://caldav.example/")
+    raw = io.BytesIO(b"x" * 1_000_000)
+    response = requests.Response()
+    response.status_code = 200
+    response.raw = raw
+    with (
+        mock.patch("core.services.calendar.service.MAX_RESPONSE_BYTES", 100_000),
+        mock.patch("requests.Session.request", return_value=response) as request,
+        pytest.raises(CalDAVError, match="too large"),
+    ):
+        service._get_resource(CALENDAR + "event.ics")
+
+    # Without it, Requests reads the whole body itself.
+    assert request.call_args.kwargs["stream"] is True
 
 
 def test_get_resource_reads_utf8_without_a_charset():

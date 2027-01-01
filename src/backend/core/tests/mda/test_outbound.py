@@ -2276,6 +2276,30 @@ class TestOutboundDirectSSRF:
         assert statuses["victim@evil.test"]["delivered"] is False
 
 
+class TestOutboundDirectManyMx:
+    """The recipient's domain chooses how many mail servers it publishes."""
+
+    @patch("core.mda.outbound_direct.resolve_hostname_ip", return_value="192.0.2.1")
+    @patch("core.mda.outbound_direct.send_smtp_mail")
+    @patch("core.mda.outbound_direct.resolve_mx_records")
+    def test_only_the_first_hosts_are_tried(
+        self, mock_resolve_mx, mock_smtp_send, _mock_ip
+    ):
+        """An unreachable one may take minutes to fail."""
+        mock_resolve_mx.return_value = [(i, f"mx{i}.many.test") for i in range(200)]
+        failure = {"delivered": False, "error": "timed out", "retry": True}
+        mock_smtp_send.return_value = {"user@many.test": failure}
+
+        statuses = send_message_via_mx(
+            "from@ours.test", ["user@many.test"], b"raw mime"
+        )
+
+        assert [call.kwargs["smtp_host"] for call in mock_smtp_send.mock_calls] == [
+            f"mx{i}.many.test" for i in range(5)
+        ]
+        assert statuses == {"user@many.test": failure}
+
+
 class TestOutboundDirectAddressLiteral:
     """``user@[192.0.2.1]`` is a valid addr-spec, so it can be a correspondent. It
     has no MX and is not somewhere this path connects: a permanent failure,

@@ -4,8 +4,12 @@
 # pylint: disable=missing-class-docstring,too-many-lines,too-many-public-methods
 # pylint: disable=use-implicit-booleaness-not-comparison
 
+import contextlib
 import hashlib
 import json
+import socket
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -33,6 +37,7 @@ from core.mda.dispatch_webhooks import (
     _classify_response_body,
     _dispatch_webhook,
     _HttpResult,
+    _read_capped_body,
     build_jmap_email,
     dispatch_webhook_task,
     find_webhook_channels_for_mailbox,
@@ -1985,20 +1990,54 @@ class TestReadCappedBody:
             yield from self._chunks
 
     def test_size_cap(self):
-        from core.mda.dispatch_webhooks import MAX_RESPONSE_BODY, _read_capped_body
+        from core.mda.dispatch_webhooks import MAX_RESPONSE_BODY
 
         resp = self._FakeResponse([b"x" * (MAX_RESPONSE_BODY + 1000)])
         assert len(_read_capped_body(resp)) == MAX_RESPONSE_BODY
 
     def test_deadline_exceeded_raises(self):
-        import time
-
-        from core.mda.dispatch_webhooks import _read_capped_body
-
         resp = self._FakeResponse([b"a", b"b"])
         # Deadline already in the past → first chunk trips the guard.
         with pytest.raises(TimeoutError):
             _read_capped_body(resp, deadline=time.monotonic() - 1)
+
+    @pytest.mark.parametrize("header", [b"Content-Length: 1000", b"Connection: close"])
+    def test_deadline_holds_on_a_slow_body(self, header):
+        """A real response: what counts is when Requests returns each chunk."""
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def serve():
+            conn, _ = listener.accept()
+            with conn, contextlib.suppress(OSError):
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\n" + header + b"\r\n\r\n")
+                for _ in range(30):
+                    time.sleep(0.1)
+                    conn.sendall(b"a")
+
+        threading.Thread(target=serve, daemon=True).start()
+        port = listener.getsockname()[1]
+        response = requests_lib.post(
+            f"http://127.0.0.1:{port}/", stream=True, timeout=5
+        )
+        start = time.monotonic()
+        with contextlib.closing(response), pytest.raises(TimeoutError):
+            _read_capped_body(response, deadline=start + 0.5)
+        assert time.monotonic() - start < 1.5
+        listener.close()
+
+    def test_a_body_cut_by_the_limit_of_the_session_is_a_timeout(self):
+        """Not a body that the receiver ended, which lets the message through."""
+
+        def cut(**_kwargs):
+            yield b"a"
+            time.sleep(0.2)
+            raise requests_lib.ConnectionError("Read timed out.")
+
+        response = Mock(iter_content=cut)
+        with pytest.raises(TimeoutError):
+            _read_capped_body(response, deadline=time.monotonic() + 0.1)
+        assert _read_capped_body(response, deadline=time.monotonic() + 5) == b"a"
 
 
 class TestClassifyResponseBody:

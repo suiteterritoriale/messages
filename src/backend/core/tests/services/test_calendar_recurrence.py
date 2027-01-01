@@ -2,6 +2,7 @@
 # pylint: disable=missing-function-docstring
 
 from datetime import date, datetime, timezone
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -115,6 +116,41 @@ def test_no_override_when_the_rule_cannot_be_expanded():
     ics = WEEKLY.replace(";TZID=Europe/Paris", "")
 
     assert occurrence_override(_master(ics), datetime(2026, 3, 9, 10, 0)) is None
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "FREQ=DAILY;INTERVAL=0",
+        "FREQ=HOURLY;BYSETPOS=300",
+        "FREQ=MINUTELY;COUNT=5;BYSETPOS=300",
+        "freq=secondly;count=5;bymonth=2;bymonthday=30",
+        "FREQ=YEARLY;BYMONTH=2;BYSETPOS=" + ",".join(["366"] * 10_000),
+        "FREQ=WEEKLY\nRRULE:FREQ=WEEKLY;INTERVAL=2",
+    ],
+)
+def test_no_search_that_can_be_endless(rule):
+    ics = WEEKLY.replace("FREQ=WEEKLY;UNTIL=20260601T080000Z", rule)
+
+    with mock.patch(
+        "core.services.calendar.recurrence.rrulestr", side_effect=AssertionError
+    ):
+        assert (
+            occurrence_override(_master(ics), datetime(2026, 3, 9, 10, 0, tzinfo=PARIS))
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    "rule", ["FREQ=HOURLY", "FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=1,2,-1"]
+)
+def test_override_with_a_rule_that_ends(rule):
+    ics = WEEKLY.replace("FREQ=WEEKLY;UNTIL=20260601T080000Z", rule)
+
+    assert (
+        occurrence_override(_master(ics), datetime(2026, 3, 3, 10, 0, tzinfo=PARIS))
+        is not None
+    )
 
 
 @pytest.mark.parametrize(

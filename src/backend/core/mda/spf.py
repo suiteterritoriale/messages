@@ -73,6 +73,7 @@ MAX_PTR_RECORDS = 10
 DEFAULT_TIMEOUT = 20.0
 # 4.3 / 7.3: a name used in a query is at most 253 characters.
 _MAX_DOMAIN_LENGTH = 253
+_MAX_LABEL_LENGTH = 63
 
 _MECHANISMS = frozenset({"all", "include", "a", "mx", "ptr", "ip4", "ip6", "exists"})
 _MODIFIER_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*")
@@ -253,7 +254,8 @@ def _check_domain_spec(spec: str) -> None:
     if "." not in labels:
         raise SPFPermError(f"domain-spec {spec!r} has no top label")
     toplabel = labels.rsplit(".", 1)[1]
-    if not _TOPLABEL_RE.fullmatch(toplabel):
+    # Length first: the pattern takes quadratic time on a long label.
+    if len(toplabel) > _MAX_LABEL_LENGTH or not _TOPLABEL_RE.fullmatch(toplabel):
         raise SPFPermError(f"invalid top label in {spec!r}")
 
 
@@ -623,7 +625,7 @@ def _domain_is_valid(domain: str) -> bool:
         return False
     if name.startswith("["):
         return False
-    return all(0 < len(label) <= 63 for label in name.split("."))
+    return all(0 < len(label) <= _MAX_LABEL_LENGTH for label in name.split("."))
 
 
 def check_host(

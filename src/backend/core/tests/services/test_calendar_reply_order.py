@@ -11,8 +11,9 @@ from django_redis.exceptions import ConnectionInterrupted
 from icalendar import Calendar as ICalendar
 
 from core.services.calendar.reply import parse_reply
-from core.services.calendar.reply_order import reply_order_key
+from core.services.calendar.reply_order import ReplyOrder, reply_order_key
 from core.services.calendar.service import CalDAVService, CalDAVTransientError
+from core.services.calendar.untrusted_ics import parse_ics
 from core.tests.services.test_calendar_reply import (
     ATTENDEE,
     MOVED,
@@ -107,6 +108,36 @@ def test_old_answer_for_the_series_comes_before_a_newer_one():
     assert [_partstat(event) for event in stored.walk("VEVENT")] == [
         "ACCEPTED",
         "ACCEPTED",
+    ]
+
+
+def test_time_zone_of_another_calendar_does_not_change_the_order():
+    def with_zone(offset):
+        zone = (
+            "BEGIN:VTIMEZONE\nTZID:Office\nBEGIN:STANDARD\n"
+            f"DTSTART:19700101T000000\nTZOFFSETFROM:{offset}\nTZOFFSETTO:{offset}\n"
+            "END:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT\n"
+        )
+        return SERIES.replace("Europe/Paris", "Office").replace(
+            "BEGIN:VEVENT\n", zone, 1
+        )
+
+    newer, _reason = parse_reply(_reply((REGULAR, "DECLINED", 0)), ATTENDEE)
+    older, _reason = parse_reply(_reply((None, "ACCEPTED", 0)), ATTENDEE)
+    stored = parse_ics(with_zone("+0100"))
+    stored.walk("VEVENT")[1]["ATTENDEE"][0].params["PARTSTAT"] = "TENTATIVE"
+    state, _outcomes = ReplyOrder(stored, replace(newer, received_at=200.0)).apply(None)
+    parse_ics(with_zone("+0900"))
+
+    _state, outcomes = ReplyOrder(stored, replace(older, received_at=100.0)).apply(
+        state.written()
+    )
+
+    assert outcomes == ["applied"]
+    assert [_partstat(event) for event in stored.walk("VEVENT")] == [
+        "ACCEPTED",
+        "TENTATIVE",
+        "DECLINED",
     ]
 
 

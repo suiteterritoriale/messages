@@ -6,17 +6,42 @@ malformed record still has to be selected, or it drops out of the duplicate
 check that is the only thing that would report it.
 """
 
+import time
+
 import pytest
 
 from core.services.dns.records import (
     dmarc_policy,
     is_dmarc_record,
     is_spf_record,
+    normalize_txt_value,
     parse_dkim_tags,
     parse_dmarc_tags,
     parse_spf_terms,
     spf_syntax_is_valid,
 )
+
+
+class TestNormalizeTxtValue:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ('"v=DKIM1 ; k=rsa;\tp=abc ;"', "v=DKIM1;k=rsa;p=abc"),
+            ("a ; ; b", "a;;b"),
+            ("a;;", "a;;"),
+            (" a  b ", " a  b "),
+        ],
+    )
+    def test_white_space_around_semicolons(self, value, expected):
+        assert normalize_txt_value(value) == expected
+
+    def test_long_run_of_spaces(self):
+        """Any domain an SPF record includes can publish one."""
+        value = "v=spf1" + " " * 64000 + "-all"
+        start = time.process_time()
+
+        assert normalize_txt_value(value) == value
+        assert time.process_time() - start < 1
 
 
 class TestIsSpfRecord:

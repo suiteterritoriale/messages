@@ -3,6 +3,7 @@
 import logging
 import smtplib
 import ssl
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -23,6 +24,10 @@ class SmtpProxy:
 
 
 logger = logging.getLogger(__name__)
+
+# A whole reply, all its lines included. The longest are EHLO's, of a few
+# hundred bytes.
+MAX_REPLY_BYTES = 100_000
 
 
 def create_proxied_socket(
@@ -51,6 +56,53 @@ def create_proxied_socket(
     return proxy
 
 
+class _ReplyReader:
+    """What smtplib reads replies from.
+
+    smtplib bounds each line of a reply and the wait for each read only: a
+    server could send lines without end, or a byte at a time. Here a whole
+    reply is bounded, and must come within the socket's timeout.
+    """
+
+    def __init__(self, sock):
+        self._sock = sock
+        self._buffer = b""
+        self._left = 0
+        self._deadline = None
+
+    def start_reply(self):
+        """Called before the first line of each reply."""
+        self._left = MAX_REPLY_BYTES
+        timeout = self._sock.gettimeout()
+        self._deadline = None if timeout is None else time.monotonic() + timeout
+
+    def readline(self, limit):
+        """A line, or its first ``limit`` bytes. ``OSError`` past the bounds."""
+        timeout = self._sock.gettimeout()
+        try:
+            while b"\n" not in self._buffer and len(self._buffer) < limit:
+                if self._deadline is not None:
+                    left = self._deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError("timed out")
+                    self._sock.settimeout(left)
+                data = self._sock.recv(limit)
+                if not data:
+                    break
+                self._left -= len(data)
+                if self._left < 0:
+                    raise OSError("reply too long")
+                self._buffer += data
+        finally:
+            self._sock.settimeout(timeout)
+        end = min(self._buffer.find(b"\n") + 1 or limit, limit)
+        line, self._buffer = self._buffer[:end], self._buffer[end:]
+        return line
+
+    def close(self):
+        """Nothing to close: smtplib closes the socket itself."""
+
+
 class ProxySMTP(smtplib.SMTP):
     """SMTP client that connects through a SOCKS5 proxy with support for nested SSL."""
 
@@ -61,6 +113,14 @@ class ProxySMTP(smtplib.SMTP):
         self.proxy_password = kwargs.pop("proxy_password", None)
 
         super().__init__(host, port, *args, **kwargs)
+
+    def getreply(self):
+        """Read a reply, within the bounds of `_ReplyReader`."""
+        # None on a new connection, and again once STARTTLS wrapped the socket.
+        if self.file is None:
+            self.file = _ReplyReader(self.sock)
+        self.file.start_reply()
+        return super().getreply()
 
     def _get_socket(self, host, port, timeout):
         """

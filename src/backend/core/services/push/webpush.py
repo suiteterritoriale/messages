@@ -241,7 +241,11 @@ def send_webpush(
                 timeout=int(PUSH_HTTP_TIMEOUT),
                 data=encrypted,
                 headers=headers,
+                stream=True,
             )
+            # Only the status matters. The endpoint is the client's choice:
+            # its body, of any length, is not read.
+            resp.close()
         except SSRFValidationError as exc:
             # Endpoint resolves to an internal/blocked address — never deliver,
             # but don't delete (could be transient DNS) and don't retry (the

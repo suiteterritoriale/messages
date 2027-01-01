@@ -273,7 +273,9 @@ def _read_capped_body(response, deadline: Optional[float] = None) -> bytes:
     chunks: List[bytes] = []
     received = 0
     try:
-        for chunk in response.iter_content(chunk_size=8192, decode_unicode=False):
+        # By single bytes (from a buffer): a larger chunk is only returned once
+        # full, which a slow receiver can delay past any deadline.
+        for chunk in response.iter_content(chunk_size=1, decode_unicode=False):
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError("webhook response read exceeded time budget")
             if not chunk:
@@ -294,6 +296,9 @@ def _read_capped_body(response, deadline: Optional[float] = None) -> bytes:
         # caller classifies it as a benign empty-body CONTINUE.
         if isinstance(exc, TimeoutError):
             raise
+        # The session stops at its own time limit with an error of requests.
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("webhook response read exceeded time budget") from exc
         # Don't interpolate ``exc`` — its text can echo the request URL or
         # body and leak receiver secrets into logs. The type name is enough.
         logger.warning("Truncated response body read failed (%s)", type(exc).__name__)
@@ -887,8 +892,8 @@ def _deliver_signed_webhook(
     # ``stream=True`` lets us cap the response body we actually read — a
     # misconfigured receiver returning a multi-GB error page must not OOM
     # the worker. The ``(connect, read)`` tuple bounds the connect phase
-    # tightly and each socket read; the ``deadline`` below bounds the
-    # *total* exchange against slow drip.
+    # tightly and the whole exchange; ``deadline`` tells a body cut short by
+    # that limit from one the receiver ended.
     deadline = time.monotonic() + WEBHOOK_TIMEOUT
     try:
         response = SSRFSafeSession().post(

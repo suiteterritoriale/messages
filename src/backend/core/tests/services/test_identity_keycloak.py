@@ -1,5 +1,5 @@
 """Tests for the Keycloak identity service helpers."""
-# pylint: disable=unused-argument
+# pylint: disable=unused-argument, protected-access
 
 import json
 from unittest.mock import MagicMock, patch
@@ -19,6 +19,36 @@ def fixture_keycloak_admin_mock():
         client = MagicMock()
         factory.return_value = client
         yield client
+
+
+def test_the_client_and_its_expiry_change_together():
+    """A thread that reads the cache during a refresh gets no expired client."""
+    now = [1000.0]
+    seen = []
+
+    class Cache(dict):
+        """A cache read by another thread after each write."""
+
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            seen.append(keycloak_service.get_keycloak_admin_client())
+
+    cache = Cache(keycloak_service._admin_client_cache)
+    with (
+        patch.object(keycloak_service, "_admin_client_cache", cache),
+        patch.object(keycloak_service, "KeycloakOpenID") as openid,
+        patch.object(keycloak_service, "KeycloakAdmin", side_effect=MagicMock) as admin,
+        patch.object(keycloak_service.time, "monotonic", side_effect=lambda: now[0]),
+    ):
+        openid.return_value.token.return_value = {"expires_in": 300}
+        first = keycloak_service.get_keycloak_admin_client()
+        now[0] += 1000
+        second = keycloak_service.get_keycloak_admin_client()
+
+    assert first is not second
+    assert seen == [first, second]
+    for constructor in (openid, admin):
+        assert constructor.call_args.kwargs["timeout"] == 10
 
 
 def test_reset_password_re_enables_disabled_user(keycloak_admin_mock):

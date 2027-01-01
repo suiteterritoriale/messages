@@ -3,6 +3,7 @@
 
 import datetime as _dt
 import hashlib
+import io
 import shutil
 import tempfile
 import threading
@@ -362,6 +363,49 @@ class TestCalendarListView:
         resp = api_client.get(f"/api/v1.0/mailboxes/{mailbox.id}/calendar/calendars/")
         assert resp.status_code == 200
         assert resp.json()["calendars"] == []
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"<!DOCTYPE html><html><p>Please log in<br></html>",
+            b'<!DOCTYPE a [<!ENTITY b "c">]><a>&b;</a>',
+            b'<d:multistatus xmlns:d="DAV:"><d:response><d:href>http://[x</d:href>'
+            b"<d:propstat><d:prop><d:resourcetype>"
+            b'<c:calendar xmlns:c="urn:ietf:params:xml:ns:caldav"/>'
+            b"</d:resourcetype></d:prop></d:propstat></d:response></d:multistatus>",
+        ],
+        ids=["html", "entity", "href"],
+    )
+    @pytest.mark.parametrize(
+        ("method", "endpoint"), [("get", "calendars"), ("post", "conflicts")]
+    )
+    def test_an_invalid_answer_is_an_upstream_error(
+        self,
+        api_client,
+        mailbox,
+        caldav_channel,
+        user_with_mailbox,
+        method,
+        endpoint,
+        body,
+    ):
+        """A wrong URL often gives a 200 with a web page."""
+        api_client.force_authenticate(user=user_with_mailbox)
+
+        def answer(*_args, **_kwargs):
+            response = requests.Response()
+            response.status_code = 200
+            response.raw = io.BytesIO(body)
+            response.encoding = "utf-8"
+            return response
+
+        with mock.patch("requests.Session.request", side_effect=answer):
+            resp = getattr(api_client, method)(
+                f"/api/v1.0/mailboxes/{mailbox.id}/calendar/{endpoint}/",
+                {"start": "2026-01-01T00:00:00Z", "end": "2026-01-02T00:00:00Z"},
+            )
+
+        assert resp.status_code == 502
 
     def test_list_calendars_requests_writable_only(
         self,
@@ -1430,6 +1474,20 @@ class TestCalendarRsvpRules:
 
         assert str(error.value).startswith(reason)
         pick.assert_not_called()
+
+    def test_time_zone_that_repeats_each_second_is_refused(self):
+        """Its dates would take forever to read."""
+        ics = _rsvp_ics(self.series, offset="+0100").replace(
+            "END:STANDARD", "RRULE:FREQ=SECONDLY\r\nEND:STANDARD"
+        )
+        service = CalDAVService(url="https://caldav.example.com/")
+        with mock.patch.object(service, "_request") as request:
+            with pytest.raises(CalDAVError, match="its data is invalid"):
+                service.respond_to_event(ics, "ACCEPTED", _GUEST)
+            with pytest.raises(CalDAVError, match="its data is invalid"):
+                service.add_event(ics)
+
+        request.assert_not_called()
 
     @staticmethod
     def _merge(stored, email_ics, response="ACCEPTED"):
@@ -2740,6 +2798,26 @@ class TestRebuildForStorage:
             service.add_event(ics, calendar_id="https://caldav.example.com/cal/")
         request.assert_not_called()
 
+    def test_add_event_refuses_a_time_zone_it_cannot_read_back(self):
+        """The parser skips the VTIMEZONE of a Windows name after the event.
+
+        The stored event has it first, where the parser reads it.
+        """
+        service = CalDAVService(url="https://caldav.example.com/home/")
+        ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20260101T000000Z\r\n"
+            "DTSTART;TZID=Romance Standard Time:20260601T100000\r\nEND:VEVENT\r\n"
+            "BEGIN:VTIMEZONE\r\nTZID:Romance Standard Time\r\nEND:VTIMEZONE\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        with (
+            mock.patch.object(service, "_request") as request,
+            pytest.raises(CalDAVError, match="cannot be stored"),
+        ):
+            service.add_event(ics, calendar_id="https://caldav.example.com/cal/")
+        request.assert_not_called()
+
     def test_drops_unreadable_and_repeated_dates(self):
         """An unreadable DTEND/DTSTAMP is dropped, a second DTSTART is
         ignored, and the output reads back."""
@@ -2966,12 +3044,9 @@ class TestRequestSameOriginGuard:
         class _StubSession:
             def request(self, method, url, **kwargs):
                 captured["allow_redirects"] = kwargs.get("allow_redirects")
-
-                class _Resp:
-                    status_code = 200
-                    text = ""
-
-                return _Resp()
+                return mock.Mock(
+                    status_code=200, iter_content=mock.Mock(return_value=[])
+                )
 
         service._session = _StubSession()  # type: ignore[assignment]
         service._request("GET", "https://caldav.example.com/cal/")
@@ -4872,7 +4947,9 @@ def test_lock_busy_delay_grows_and_is_never_zero(waited):
 )
 def test_request_marks_transient_http_errors(status_code, transient):
     service = CalDAVService(url="http://caldav.example/")
-    response = mock.Mock(status_code=status_code)
+    response = mock.Mock(
+        status_code=status_code, iter_content=mock.Mock(return_value=[])
+    )
     with mock.patch.object(service.session, "request", return_value=response):
         with pytest.raises(CalDAVError) as excinfo:
             service._request("GET", "http://caldav.example/event.ics")

@@ -18,6 +18,7 @@ from socket import gethostbyname, gethostname
 
 import dj_database_url
 import sentry_sdk
+from botocore.config import Config as BotoConfig
 from configurations import Configuration, values
 from lasuite.configuration.values import SecretFileValue
 from sentry_sdk.integrations.django import DjangoIntegration
@@ -41,6 +42,14 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Every recorded refusal clears up to this many past days of its entry.
 MAX_REFUSED_RECIPIENTS_RETENTION_DAYS = 366
+
+# Without the timeouts (seconds), a Redis that stops answering holds a request
+# or a task for ever.
+REDIS_CACHE_OPTIONS = {
+    "CLIENT_CLASS": "django_redis.client.DefaultClient",
+    "SOCKET_CONNECT_TIMEOUT": 5,
+    "SOCKET_TIMEOUT": 10,
+}
 
 
 def get_release():
@@ -1976,6 +1985,19 @@ class Base(Configuration):
 
     # pylint: disable=invalid-name
     @property
+    def AWS_S3_CLIENT_CONFIG(self):
+        """Options of the S3 client of every storage.
+
+        It replaces what django-storages derives from its other settings, and
+        only the signature is one we set. The default connect timeout is 60 s,
+        for each of 5 attempts.
+        """
+        return BotoConfig(
+            signature_version=self.AWS_S3_SIGNATURE_VERSION, connect_timeout=5
+        )
+
+    # pylint: disable=invalid-name
+    @property
     def ENVIRONMENT(self):
         """Environment in which the application is launched."""
         return self.__class__.__name__.lower()
@@ -2167,9 +2189,7 @@ class Development(Base):
                 environ_name="CACHES_DEFAULT_TIMEOUT",
                 environ_prefix=None,
             ),
-            "OPTIONS": {
-                "CLIENT_CLASS": "django_redis.client.DefaultClient",
-            },
+            "OPTIONS": REDIS_CACHE_OPTIONS,
         },
         "session": {
             "BACKEND": "django_redis.cache.RedisCache",
@@ -2183,9 +2203,7 @@ class Development(Base):
                 environ_name="CACHES_DEFAULT_TIMEOUT",
                 environ_prefix=None,
             ),
-            "OPTIONS": {
-                "CLIENT_CLASS": "django_redis.client.DefaultClient",
-            },
+            "OPTIONS": REDIS_CACHE_OPTIONS,
         },
     }
 
@@ -2358,9 +2376,7 @@ class Production(Base):
                 environ_name="CACHES_DEFAULT_TIMEOUT",
                 environ_prefix=None,
             ),
-            "OPTIONS": {
-                "CLIENT_CLASS": "django_redis.client.DefaultClient",
-            },
+            "OPTIONS": REDIS_CACHE_OPTIONS,
         },
     }
 

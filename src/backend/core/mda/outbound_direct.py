@@ -28,6 +28,10 @@ from core.services.ssrf import SSRFValidationError, assert_public_ip
 
 logger = logging.getLogger(__name__)
 
+# Hosts tried in one attempt. The recipient's domain chooses how many it
+# publishes, and each may take minutes to fail.
+MAX_MX_HOSTS = 5
+
 
 class RecipientDomainError(Exception):
     """The recipient domain takes no mail, settled by DNS: retrying cannot help."""
@@ -217,7 +221,7 @@ def send_message_via_mx(envelope_from, recipient_emails, mime_data) -> Dict[str,
         smtp_statuses = None
 
         # Try each MX record in priority order
-        for priority, mx_hostname in mx_records:
+        for priority, mx_hostname in mx_records[:MAX_MX_HOSTS]:
             if not remaining_recipients:
                 logger.info("All recipients for domain %s have been delivered", domain)
                 break

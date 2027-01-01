@@ -23,7 +23,10 @@ logger = logging.getLogger(__name__)
 # token issuance.
 _TOKEN_EXPIRY_SAFETY_MARGIN = 30  # seconds shaved off advertised expires_in
 _TOKEN_MIN_TTL = 10  # floor so a near-zero expires_in still caches briefly
-_admin_client_cache: dict = {"client": None, "expires_at": 0.0}
+# Seconds, for each request to Keycloak.
+_TIMEOUT = 10
+# One tuple: a thread never sees a client with the expiry of another.
+_admin_client_cache: dict = {"entry": (None, 0.0)}
 
 
 def get_keycloak_admin_client():
@@ -34,8 +37,8 @@ def get_keycloak_admin_client():
     may each fetch a token, which is harmless.
     """
     now = time.monotonic()
-    cached = _admin_client_cache["client"]
-    if cached is not None and _admin_client_cache["expires_at"] > now:
+    cached, expires_at = _admin_client_cache["entry"]
+    if cached is not None and expires_at > now:
         return cached
 
     keycloak_openid = KeycloakOpenID(
@@ -43,6 +46,7 @@ def get_keycloak_admin_client():
         realm_name=settings.KEYCLOAK_REALM,
         client_id=settings.KEYCLOAK_CLIENT_ID,
         client_secret_key=settings.KEYCLOAK_CLIENT_SECRET,
+        timeout=_TIMEOUT,
     )
     token = keycloak_openid.token(grant_type="client_credentials")
 
@@ -51,12 +55,12 @@ def get_keycloak_admin_client():
         realm_name=settings.KEYCLOAK_REALM,
         verify=True,
         token=token,
+        timeout=_TIMEOUT,
     )
 
     expires_in = int(token.get("expires_in", 60))
     ttl = max(expires_in - _TOKEN_EXPIRY_SAFETY_MARGIN, _TOKEN_MIN_TTL)
-    _admin_client_cache["client"] = keycloak_admin
-    _admin_client_cache["expires_at"] = now + ttl
+    _admin_client_cache["entry"] = (keycloak_admin, now + ttl)
     return keycloak_admin
 
 

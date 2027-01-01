@@ -5,7 +5,10 @@ Unit tests for the User model
 import os
 from unittest.mock import patch
 
+from django.core.files.storage import storages
+
 import pytest
+from django_redis.cache import RedisCache
 
 from core.enums import ThreadingSenderAuth, TrashbinAllowEmpty
 from core.utils import StrEnumValue
@@ -22,6 +25,22 @@ def test_an_unknown_accepted_defect_fails_at_startup():
 
     with pytest.raises(ValueError, match="never refused: NoSuchDefect"):
         TestSettings().post_setup()
+
+
+def test_redis_and_s3_connections_have_timeouts():
+    """A service that does not answer must not hold a thread for ever."""
+    for environment in (settings_module.Development, settings_module.Production):
+        for cache in environment.CACHES.values():
+            pool = RedisCache("redis://localhost:1", cache).client.get_client()
+            kwargs = pool.connection_pool.connection_kwargs
+            assert kwargs["socket_connect_timeout"] == 5
+            assert kwargs["socket_timeout"] == 10
+
+    for alias in storages.backends:
+        if hasattr(storages[alias], "bucket_name"):
+            config = storages[alias].connection.meta.client.meta.config
+            assert config.connect_timeout == 5
+            assert config.signature_version == "s3v4"
 
 
 def test_invalid_settings_oidc_email_configuration():
