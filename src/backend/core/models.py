@@ -2646,17 +2646,20 @@ class Message(BaseModel):
         )
 
     def discard_parsed_data(self) -> None:
-        """Drop the cached parse so a bulk reader can reclaim its memory.
+        """Drop the cached parse and the loaded blobs to reclaim their memory.
 
         ``get_parsed_data`` inlines body content on each part, so a cached
-        parse is roughly the size of the decoded message. Code that walks far
-        more messages than it can afford to hold at once (backfills, exporters,
-        reindexers) calls this once done with a message; the next
-        ``get_parsed_data`` simply re-reads and re-parses.
+        parse is roughly the size of the decoded message. Code that reads many
+        messages, such as the list of a thread, calls this once done with each;
+        the next ``get_parsed_data`` simply re-reads and re-parses.
         """
         self._parsed_email_cache = None
         self._parse_failed = False
         self._structure_withheld = False
+        for name in ("blob", "draft_blob"):
+            field = self._meta.get_field(name)
+            if field.is_cached(self):
+                field.delete_cached_value(self)
 
     def get_parsed_field(self, field_name: str) -> Any:
         """Get a parsed field from the parsed JMAP Email object."""

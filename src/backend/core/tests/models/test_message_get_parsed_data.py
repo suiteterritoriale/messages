@@ -11,7 +11,8 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
-from core import models
+from core import factories, models
+from core.api.serializers import MessageSerializer
 
 
 @pytest.mark.django_db
@@ -84,6 +85,29 @@ class TestMessageGetParsedData:
             # Re-derived from scratch rather than served from the dropped cache.
             assert message.get_parsed_data()["preview"] == "Hello"
             assert fake_blob.get_content.call_count == 2
+
+    def test_a_serialized_thread_holds_no_content(self):
+        """Else a list of large messages keeps them all until its end."""
+        thread = factories.ThreadFactory()
+        for text in ("One", "Two"):
+            factories.MessageFactory(
+                thread=thread,
+                raw_mime=f"From: s@example.com\r\n\r\n{text}".encode(),
+                draft_blob=factories.BlobFactory(content=text.encode()),
+            )
+        messages = list(thread.messages.order_by("created_at"))
+
+        data = MessageSerializer(messages, many=True).data
+
+        assert [item["textBody"][0]["content"] for item in data] == ["One", "Two"]
+        assert [item["draftBody"] for item in data] == ["One", "Two"]
+        for message in messages:
+            # pylint: disable-next=protected-access
+            assert message._parsed_email_cache is None
+            for name in ("blob", "draft_blob"):
+                assert not models.Message._meta.get_field(name).is_cached(message)
+            # Read again when asked for
+            assert message.get_parsed_data()["preview"] in ("One", "Two")
 
 
 @pytest.mark.django_db

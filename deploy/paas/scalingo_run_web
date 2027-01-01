@@ -5,6 +5,10 @@ export MESSAGES_FRONTEND_ROOT="${MESSAGES_FRONTEND_ROOT:-/app/build/frontend-out
 export MESSAGES_FRONTEND_BACKEND_SERVER="${MESSAGES_FRONTEND_BACKEND_SERVER:-localhost:8000}"
 export DJANGO_ADMIN_URL="${DJANGO_ADMIN_URL:-admin}"
 
+# Give the memory of large requests back to the system
+export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
+export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}"
+
 # Start the Django backend server
 gunicorn -b :8000 messages.wsgi:application --log-file - &
 

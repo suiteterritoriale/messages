@@ -227,6 +227,8 @@ For production deployment, create your own Docker Compose configuration based on
 
 **Web processes:** `WEB_CONCURRENCY` sets their number, 3 by default. Some platforms, such as Heroku and Scalingo, set it from the size of the container: set it yourself to keep another number.
 
+They share the memory of the application, loaded once before they start. So a `HUP` signal does not load new code: restart the container instead.
+
 **Web threads (experimental):** by default, each web process answers one request at a time. To try 4 at a time, set `WEB_THREADS=4`, and remove it to go back. Before you do it, know that:
 - Gunicorn no longer stops a request that takes more than 90 seconds. Requests to other servers keep their own timeouts.
 - Each busy thread uses a database connection. Compare processes x threads with `max_connections` in PostgreSQL.

@@ -21,7 +21,11 @@ import sentry_sdk
 from botocore.config import Config as BotoConfig
 from configurations import Configuration, values
 from lasuite.configuration.values import SecretFileValue
+from sentry_sdk.integrations.boto3 import Boto3Integration
+from sentry_sdk.integrations.celery import CeleryIntegration
 from sentry_sdk.integrations.django import DjangoIntegration
+from sentry_sdk.integrations.httpx import HttpxIntegration
+from sentry_sdk.integrations.redis import RedisIntegration
 
 from core.enums import ThreadingSenderAuth, TrashbinAllowEmpty
 from core.mda.refusal import REFUSABLE_DEFECTS
@@ -2026,7 +2030,17 @@ class Base(Configuration):
                 dsn=cls.SENTRY_DSN,
                 environment=cls.__name__.lower(),
                 release=get_release(),
-                integrations=[DjangoIntegration()],
+                # Listed by hand: to enable them by itself, Sentry imports all it
+                # knows, openai included (50 MB), even with
+                # `disabled_integrations`.
+                auto_enabling_integrations=False,
+                integrations=[
+                    Boto3Integration(),
+                    CeleryIntegration(),
+                    DjangoIntegration(),
+                    HttpxIntegration(),
+                    RedisIntegration(),
+                ],
             )
             sentry_sdk.set_tag("application", "backend")
 

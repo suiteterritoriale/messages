@@ -3,6 +3,8 @@ Unit tests for the User model
 """
 
 import os
+import subprocess
+import sys
 from unittest.mock import patch
 
 from django.core.files.storage import storages
@@ -41,6 +43,30 @@ def test_redis_and_s3_connections_have_timeouts():
             config = storages[alias].connection.meta.client.meta.config
             assert config.connect_timeout == 5
             assert config.signature_version == "s3v4"
+
+
+def test_the_web_application_does_not_load_openai():
+    """It takes 50 MB with Sentry's integration, which Sentry enables by itself."""
+    code = """
+import sys
+import sentry_sdk
+import messages.wsgi
+from django.urls import get_resolver
+assert get_resolver().url_patterns
+assert {"boto3", "celery", "django", "httpx", "redis"} <= set(
+    sentry_sdk.get_client().integrations
+)
+assert "openai" not in sys.modules
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "SENTRY_DSN": "http://key@127.0.0.1:9/1"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert process.returncode == 0, process.stderr
 
 
 def test_invalid_settings_oidc_email_configuration():

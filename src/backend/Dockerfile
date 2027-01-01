@@ -136,6 +136,10 @@ COPY --from=base-with-deps /venv /venv
 COPY --from=link-collector ${MESSAGES_STATIC_ROOT} ${MESSAGES_STATIC_ROOT}
 COPY --from=app-prod /app/ /app/
 
+# Give the memory of large requests back to the system
+ENV MALLOC_TRIM_THRESHOLD_=131072
+ENV MALLOC_MMAP_THRESHOLD_=131072
+
 # The default command runs gunicorn WSGI server in messages's main module
 CMD ["gunicorn", "-c", "/app/gunicorn.conf.py", "messages.wsgi:application"]
 
@@ -186,6 +190,9 @@ ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 # Distroless has no ldconfig — tell the dynamic linker where to find libmagic
 ENV LD_LIBRARY_PATH=/usr/lib
+# Give the memory of large requests back to the system
+ENV MALLOC_TRIM_THRESHOLD_=131072
+ENV MALLOC_MMAP_THRESHOLD_=131072
 
 CMD ["gunicorn", "-c", "/app/gunicorn.conf.py", "messages.wsgi:application"]
 

@@ -93,6 +93,12 @@ and this project adheres to
 - Keycloak 26.8.2 rejects Admin REST API tokens without the `kc-admin-api`
   client scope: add it as a default scope to the service account client. The
   dev realm adds it to `rest-api`; an existing dev database needs a reset
+- The web and task processes use about half the memory: they share the loaded
+  application, and the memory of large messages is given back. A `HUP` signal
+  to gunicorn no longer loads new code, restart the container instead.
+  `docs/self-hosting.md` tells how to run more web processes
+- Sentry no longer traces the OpenAI client, which took 50 MB per process.
+  Failed AI calls are still reported
 - With `MESSAGES_DKIM_VERIFY_OUTGOING`, the outgoing self-check also requires
   the verified signature to come from the sending mailbox's domain: a raw
   MIME submission could carry another domain's valid one. A composed message

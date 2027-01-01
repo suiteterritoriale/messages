@@ -19,6 +19,7 @@ Queue priority order (highest to lowest):
 """
 
 import argparse
+import gc
 import logging
 import os
 import sys
@@ -34,11 +35,26 @@ from configurations.importer import install  # pylint: disable=wrong-import-posi
 
 install(check_options=True)
 
+from celery.signals import (  # pylint: disable=wrong-import-position
+    worker_before_create_process,
+)
+
 from messages.celery_app import app  # pylint: disable=wrong-import-position
 
 # Queue definitions in priority order
 ALL_QUEUES = ["management", "inbound", "outbound", "default", "imports", "reindex"]
 DEFAULT_QUEUES = ALL_QUEUES  # By default, process all queues
+
+
+@worker_before_create_process.connect
+def share_memory(**_kwargs):
+    """Hide what is loaded from the garbage collector, before the first fork.
+
+    It writes to the objects it visits, which copies them into each process.
+    """
+    if not gc.get_freeze_count():
+        gc.collect()
+        gc.freeze()
 
 
 # Dramatiq (#772) adds WORKER_THREADS, the threads of each process. Before it goes

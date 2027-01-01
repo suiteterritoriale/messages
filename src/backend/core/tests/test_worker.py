@@ -322,6 +322,32 @@ class TestWorkerE2E:
                     process.kill()
                     process.wait()
 
+    def test_the_processes_share_what_is_loaded(self):
+        """It is hidden from the garbage collector once, before the first fork."""
+        import subprocess
+        import sys
+
+        code = """
+import gc
+import worker
+from celery.signals import worker_before_create_process
+assert gc.get_freeze_count() == 0
+worker_before_create_process.send(sender=None)
+frozen = gc.get_freeze_count()
+assert frozen > 100_000, frozen
+later = [[] for _ in range(1000)]
+worker_before_create_process.send(sender=None)
+assert gc.get_freeze_count() <= frozen
+"""
+        process = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert process.returncode == 0, process.stderr
+
     def test_worker_rejects_invalid_queues(self):
         """Test that the worker rejects invalid queue names."""
         import subprocess

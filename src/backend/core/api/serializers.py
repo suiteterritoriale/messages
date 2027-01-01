@@ -1486,6 +1486,13 @@ class MessageSerializer(serializers.ModelSerializer):
     stmsg_headers = serializers.SerializerMethodField(read_only=True)
     snippet = serializers.SerializerMethodField(read_only=True)
 
+    def to_representation(self, instance):
+        """Release the content of each message once it is serialized, or the
+        list of a thread would hold all of them at once."""
+        data = super().to_representation(instance)
+        instance.discard_parsed_data()
+        return data
+
     @extend_schema_field(ReadMessageTemplateSerializer(allow_null=True))
     def get_signature(self, instance):
         """Return the signature template with only html_body included."""

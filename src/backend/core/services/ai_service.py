@@ -5,8 +5,6 @@ import logging
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
-from openai import OpenAI
-
 from core.ai.utils import is_ai_enabled
 
 logger = logging.getLogger(__name__)
@@ -19,6 +17,9 @@ class AIService:
         """Ensure that the AI configuration is set properly."""
         if not is_ai_enabled():
             raise ImproperlyConfigured("AI configuration not set")
+        # Imported on use: it takes about 25 MB.
+        from openai import OpenAI  # pylint: disable=import-outside-toplevel
+
         self.client = OpenAI(
             base_url=settings.AI_BASE_URL,
             api_key=settings.AI_API_KEY,
