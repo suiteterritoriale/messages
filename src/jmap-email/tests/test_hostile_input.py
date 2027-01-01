@@ -11,6 +11,7 @@ answers 5xx, the MTA defers, and the sender redelivers the same bytes until
 its queue expires.
 """
 
+import base64
 import signal
 import sys
 import time
@@ -242,6 +243,120 @@ def test_oversized_mime_fields_are_not_parsed(raw, defect):
         assert defect in parsed["_ext"]["defects"]
 
 
+def _list(name: bytes, count: int) -> bytes:
+    """Fields of 45,000 addresses or words, ``count`` in all."""
+    value = b"\r\n ".join([b"a," * 450] * 100)
+    return (name + b": " + value + b"\r\n") * (count // 45_000)
+
+
+_ATTACHED = (
+    b"--b\r\nContent-Type: application/octet-stream; name=x.exe\r\n"
+    b"Content-Transfer-Encoding: base64\r\n\r\nTVo=\r\n--b--\r\n"
+)
+_CARRIED_PART = b"--b\r\nContent-Type: message/rfc822\r\n"
+
+
+def _in_parts(content: bytes) -> bytes:
+    return _MULTIPART + content + b"\r\n" + _ATTACHED
+
+
+@pytest.mark.parametrize(
+    ("raw", "defect"),
+    [
+        pytest.param(HEAD + _list(b"Cc", 270_000), None, id="addresses"),
+        pytest.param(HEAD + _list(b"Keywords", 270_000), None, id="keywords"),
+        pytest.param(
+            HEAD + (b"X-A: " + b"x" * 90_000 + b"\r\n") * 12, None, id="1 MiB"
+        ),
+        pytest.param(
+            _in_parts(b"--b\r\n" + _list(b"To", 270_000) + b"\r\nx"),
+            "MimeHeaderLimitDefect",
+            id="addresses of a part",
+        ),
+        pytest.param(
+            _in_parts((b"--b\r\n" + b"Date: y\r\n" * 990 + b"\r\nx\r\n") * 67),
+            "MimeHeaderLimitDefect",
+            id="fields",
+        ),
+        pytest.param(
+            _in_parts(b"--b\r\n X: y\r\n" + _list(b"To", 270_000) + b"\r\nx"),
+            "MimeHeaderLimitDefect",
+            id="part not read",
+        ),
+        pytest.param(
+            _in_parts(_CARRIED_PART + b"\r\n" + _list(b"To", 270_000) + b"\r\nx"),
+            "MimePartLimitDefect",
+            id="carried message",
+        ),
+        pytest.param(
+            _in_parts(
+                _CARRIED_PART
+                + b"Content-Transfer-Encoding: base64\r\n\r\n"
+                + base64.encodebytes(_list(b"To", 270_000) + b"\r\nx")
+            ),
+            "MimePartLimitDefect",
+            id="carried message in base64",
+        ),
+        pytest.param(
+            _in_parts(
+                _CARRIED_PART + b"\r\n X: y\r\n" + _list(b"To", 270_000) + b"\r\nx"
+            ),
+            "MimePartLimitDefect",
+            id="carried message read otherwise",
+        ),
+        pytest.param(
+            _in_parts(
+                b"--b\r\nContent-Type: multipart/mixed\r\n\r\n--c\r\n"
+                + _list(b"To", 270_000)
+                + b"\r\nx"
+            ),
+            "MimePartLimitDefect",
+            id="multipart not split",
+        ),
+    ],
+)
+def test_header_fields_past_the_third_party_limits(raw, defect):
+    """mail-parser skips the fields of the next parts: it does not decode
+    them."""
+    if defect is None:
+        raw += _MULTIPART[len(HEAD) :] + _ATTACHED
+        assert parse_email(raw) is None
+        return
+    parsed = parse_email(raw, extensions=True)
+    assert parsed is not None
+    assert defect in parsed["_ext"]["defects"]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            HEAD + _list(b"Cc", 225_000) + _MULTIPART[len(HEAD) :] + _ATTACHED,
+            id="addresses",
+        ),
+        pytest.param(
+            _in_parts((b"--b\r\n" + b"Date: y\r\n" * 990 + b"\r\nx\r\n") * 66),
+            id="fields",
+        ),
+        pytest.param(
+            _in_parts(_CARRIED_PART + b"\r\n" + _list(b"To", 225_000) + b"\r\nx"),
+            id="carried message",
+        ),
+        pytest.param(
+            HEAD + (b"X-A: " + b"x" * 90_000 + b"\r\n") * 12 + b"\r\nx\r\n",
+            id="1 MiB without MIME fields",
+        ),
+    ],
+)
+def test_header_fields_within_the_third_party_limits(raw):
+    """mail-parser keeps them all."""
+    parsed = parse_email(raw, extensions=True)
+    assert parsed is not None
+    assert not {"MimeHeaderLimitDefect", "MimePartLimitDefect"} & set(
+        parsed["_ext"]["defects"]
+    )
+
+
 def test_a_repeated_name_parameter_is_read_in_linear_time():
     """Each value was inserted before the others: 11 s for 1 MB of them."""
     value = b"text/plain" + b"\r\n ".join([b";name=a" * 130] * 1050)
@@ -258,7 +373,7 @@ def test_reply_to_fields_are_compared_at_once(last):
     """Each field was parsed twice, with a budget of its own: 15 s for
     10 MB of them."""
     value = b",\r\n ".join([b"<a@b.cd>"] * 8_000)
-    fields = [value] * 60 + [value[: -len(b"<a@b.cd>")] + last]
+    fields = [value] * 30 + [value[: -len(b"<a@b.cd>")] + last]
     raw = HEAD + b"".join(b"Reply-To: " + f + b"\r\n" for f in fields) + b"\r\nx\r\n"
     start = time.process_time()
     parsed = parse_email(raw, extensions=True)

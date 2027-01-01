@@ -24,6 +24,11 @@ local function handler(args)
   if not ok then rspamd_logger.errx('load: %s', err); os.exit(1) end
   ok, err = rspamd_config:parse_rcl({ 'logging', 'worker' })
   if not ok then rspamd_logger.errx('rcl: %s', err); os.exit(1) end
+  if os.getenv('MPA_IMAGE') and
+      not rspamd_util.load_rspamd_config('/usr/share/rspamd/config/rspamd.conf') then
+    -- It sets fallback_charset, which parse_rcl does not.
+    rspamd_logger.errx('cannot set fallback_charset'); os.exit(1)
+  end
 
   for _, fname in ipairs(args) do
     local out = { file = fname }

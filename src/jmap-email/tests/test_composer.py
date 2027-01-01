@@ -20,6 +20,7 @@ from jmap_email import (
     DEFAULT_COMPOSE_OPTIONS,
     ComposeOptions,
     is_valid_addr_spec,
+    is_valid_content_id,
     is_valid_msg_id,
     parse_address,
     parse_email,
@@ -1463,6 +1464,9 @@ class TestComposerSecurityAndHardening:
         assert _split_content_type("garbage") == ("application", "octet-stream")
         assert _split_content_type("/jpeg") == ("application", "octet-stream")
         assert _split_content_type("image/") == ("application", "octet-stream")
+        # No media type is written that a reader would not read.
+        for bad in ("image/png\r\nX: y", "a b/c", "a/b/c", "é/x", "a/b\x00"):
+            assert _split_content_type(bad) == ("application", "octet-stream")
 
     # --- T5: _normalize_date with malformed inputs ----------------------
 
@@ -2090,6 +2094,147 @@ class TestComposerRFCAudit:  # pylint: disable=too-many-public-methods
         refs = parsed["References"]
         for i in range(40):
             assert f"<id-{i:04}@example.com>" in refs
+
+    def test_long_message_ids_are_not_encoded(self):
+        """An encoded-word is not allowed in a message id (RFC 2047 §5):
+        other clients would not find the thread."""
+        exchange = (
+            "AM0PR0102MB35217F1B2C3D4E5F60718293A4B5C"
+            "@AM0PR0102MB3521.eurprd01.prod.exchangelabs.com"
+        )
+        raw = compose_email(
+            self._minimal(references=["a@x.com", exchange, "b@x.com", "c@x.com"]),
+            in_reply_to=exchange,
+        )
+        assert f"\r\nIn-Reply-To: <{exchange}>\r\n".encode() in raw
+        assert (
+            "\r\nReferences: <a@x.com>\r\n"
+            f" <{exchange}>\r\n"
+            " <b@x.com> <c@x.com>\r\n"
+            f" <{exchange}>\r\n"
+        ).encode() in raw
+
+    def test_a_long_content_id_is_not_encoded(self):
+        """The body names it as it is: ``cid:`` and the id."""
+        cid = "x" * 60 + "@" + "y" * 60
+        image = {
+            "content": b"\x89PNG",
+            "type": "image/png",
+            "disposition": "inline",
+            "cid": cid,
+        }
+        raw = compose_email(self._minimal(attachments=[image]))
+        assert f"\r\nContent-ID: <{cid}>\r\n".encode() in raw
+
+    @pytest.mark.parametrize(
+        ("cid", "valid"),
+        [
+            ("a@b", True),
+            ("<a@b>", True),
+            ("image001.png", True),
+            ("a" * 898, True),
+            ("a" * 899, False),
+            ("a b@c", False),
+            ("<a@b> x", False),
+            ("a>b", False),
+            ("<>", False),
+            ("", False),
+            (None, False),
+            (1, False),
+        ],
+    )
+    def test_is_valid_content_id(self, cid, valid):
+        assert is_valid_content_id(cid) is valid
+        if not cid:
+            return
+        image = {"content": b"x", "type": "image/png", "disposition": "inline"}
+        data = self._minimal(attachments=[{**image, "cid": cid}])
+        if valid:
+            compose_email(data)
+        else:
+            with pytest.raises(ComposeError):
+                compose_email(data)
+
+    def test_no_empty_encoded_word(self):
+        """The stdlib writes one where a line has no room for the first
+        character: readers then show no word of the header."""
+        subject = (
+            "de Bureau l'enseignement recherche, Bureau Direction été où de "
+            "supérieur recherche, des élèves élèves"
+        )
+        raw = compose_email(self._minimal(subject=subject))
+        assert b"Direction\r\n =?utf-8?b?" in raw
+        assert b"?q??=" not in raw
+        assert parse_email(raw)["subject"] == subject
+
+    @pytest.mark.parametrize(
+        ("text", "read"),
+        [
+            # A line break, in a charset the parser does not decode.
+            ("=?x?b?YQ0KYg==?=", "ab"),
+            ("=?utf-8?q?a=00=7Fb?= c", "ab c"),
+            # An encoded-word in an encoded-word.
+            ("=?utf-8?q?=3D=3Fx=3Fb=3FDQo=3D=3F=3D?=", "= ?x?b?DQo= ?="),
+            # "=?" is text.
+            ("why =? caf\N{LATIN SMALL LETTER E WITH ACUTE}", "why = ? café"),
+        ],
+    )
+    def test_an_encoded_word_in_a_name_or_subject(self, text, read):
+        """The parser leaves those it does not decode as written, so a name
+        given back to compose_email may hold any."""
+        raw = compose_email(
+            self._minimal(subject=text, to=[{"name": text, "email": "b@x.com"}])
+        )
+        headers = raw.split(b"\r\n\r\n")[0]
+        assert not re.search(rb"[\x00\x7f]|=(0D|0A|00)", headers)
+        parsed = parse_email(raw)
+        assert parsed["subject"] == read
+        assert parsed["to"] == [{"name": read, "email": "b@x.com"}]
+
+    @pytest.mark.parametrize("smtputf8", [False, True])
+    def test_a_utf8_message_id_is_kept(self, smtputf8):
+        raw = compose_email(
+            self._minimal(references=["é@x.com"]),
+            options=ComposeOptions(allow_smtputf8=smtputf8),
+        )
+        assert ("<é@x.com>".encode() in raw) is smtputf8
+        assert raw.isascii() is not smtputf8
+        assert parse_email(raw)["references"] == ["é@x.com"]
+
+    @pytest.mark.parametrize("name", ["\N{NO-BREAK SPACE}", "\u3000", " ", "\t"])
+    def test_a_blank_name_does_not_lose_the_address(self, name):
+        address = f"a|b@{'x' * 60}.test"
+        raw = compose_email(
+            self._minimal(
+                to=[
+                    {"name": "Ann Bee", "email": "ann@x.com"},
+                    {"name": name, "email": address},
+                    {"name": "", "email": "c@x.com"},
+                ]
+            )
+        )
+        parsed = email.message_from_bytes(raw)
+        assert f"<{address}>" in parsed["To"] or f" {address}" in parsed["To"]
+        assert [a["email"] for a in parse_email(raw)["to"]] == [
+            "ann@x.com",
+            address,
+            "c@x.com",
+        ]
+
+    @pytest.mark.parametrize("char", ["\x00", "\x01", "\x08", "\x1f", "\x7f"])
+    def test_a_control_character_does_not_hide_the_body(self, char):
+        """Readers take a text with one as binary data, an attachment."""
+        raw = compose_email(
+            self._minimal(
+                textBody=[{"content": f"a{char}b\tc"}],
+                htmlBody=[{"content": f"<p>a{char}b</p>"}],
+            )
+        )
+        parsed = parse_email(raw, body_values=False, extensions=True)
+        assert parsed["textBody"][0]["content"] == "ab\tc\r\n"
+        assert parsed["htmlBody"][0]["content"] == "<p>ab</p>\r\n"
+        assert parsed["attachments"] == []
+        assert parsed["_ext"]["defects"] == []
 
     # --- R. Long unbroken token in Subject ---------------------------------
 

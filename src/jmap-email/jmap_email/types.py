@@ -97,8 +97,8 @@ class EmailBodyPart(TypedDict, total=False):
     - ``sha256`` — hex digest of the part's decoded bytes. Present on
       attachment-class parts only. Useful for dedup / blob storage.
     - ``isEncodingProblem``: ``True`` on a part of ``textBody``,
-      ``htmlBody`` or ``attachments`` whose content is not shown as the
-      spam filter read it: withheld (empty), or text whose charset does
+      ``htmlBody`` or ``attachments`` whose content other parsers may
+      read otherwise: withheld (empty), or text whose charset does
       not read it. Absent otherwise. A text part has the same flag in
       ``bodyValues``.
     - ``_ext``: ``{"defects": [...]}``, the defects of the part itself

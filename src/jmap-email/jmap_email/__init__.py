@@ -39,6 +39,7 @@ from .composer import (
     compose_email,
     format_address,
     format_address_list,
+    is_valid_content_id,
     is_valid_msg_id,
 )
 from .filenames import sanitize_filename
@@ -92,6 +93,7 @@ __all__ = [
     "format_address_list",
     # Validators
     "is_valid_msg_id",
+    "is_valid_content_id",
     "is_valid_addr_spec",
     # Address lookup keys
     "ascii_lower",

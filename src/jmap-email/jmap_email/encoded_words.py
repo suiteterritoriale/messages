@@ -3,8 +3,8 @@
 Only words written as RFC 2047 writes them are decoded:
 ``=?charset?B?base64?=`` with complete base64 groups, or
 ``=?charset?Q?text?=`` with the characters §4.2 allows, and spaces, which
-it forbids: some senders write them, and rspamd 4.3.4, mail-parser 1.0.6,
-SpamAssassin and the stdlib all decode them as spaces. A Q word with a tab
+it forbids: some senders write them, and the reference parsers (see the
+README) all decode them as spaces. A Q word with a tab
 is not read: rspamd leaves it as written. A line break in a word is unfolded
 into a space before (``parser.decode_rfc2047_header``), as rspamd does.
 If a ``=?`` appears anywhere outside such words, readers
@@ -37,7 +37,7 @@ _SPACE = re.compile(rb"[ \t\r\n]*")
 _Q_ESCAPE = re.compile(rb"=([0-9A-Fa-f]{2})|_")
 # rspamd turns the C0 controls other than white space, and DEL, into "?" and
 # keeps the C1 controls. Removing them would show "invoice" for
-# "inv\x01oice", which rspamd scanned as "inv?oice", so they become "?" here
+# "inv\x01oice", which rspamd reads as "inv?oice", so they become "?" here
 # too. White space and NEL stay: the parser makes them a space.
 _CONTROL = re.compile("[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f]")
 
@@ -53,7 +53,7 @@ def decode(value: bytes) -> str:
 
 
 def controls_as_question_marks(text: str) -> str:
-    """``text`` with the controls rspamd shows as "?" replaced so."""
+    """``text`` with its controls other than white space as "?"."""
     return _CONTROL.sub("?", text)
 
 

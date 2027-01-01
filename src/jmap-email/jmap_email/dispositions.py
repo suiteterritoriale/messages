@@ -1,8 +1,8 @@
 """Content-Disposition and attachment names.
 
 We take an attachment's name only from headers that follow RFC 2045, 2183
-and 2231 strictly, because those are the only ones every parser (rspamd
-included) reads the same way. That means: at most one
+and 2231 strictly, because those are the only ones every parser reads the
+same way. That means: at most one
 ``Content-Disposition`` and one ``Content-Type`` field, each a type then
 ``; attribute=value`` parameters with a token or quoted-string value; the
 name given as a plain value, as a ``*=`` value, or as ``*0``, ``*1``...

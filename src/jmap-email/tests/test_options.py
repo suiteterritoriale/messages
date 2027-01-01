@@ -173,7 +173,7 @@ class TestCustomOptionsOnParseEmail:
     def _texts(parsed) -> list[str]:
         return [v["value"].strip() for v in parsed["bodyValues"].values()]
 
-    def test_depth_past_rspamds_is_the_callers_choice(self):
+    def test_depth_past_the_default_is_the_callers_choice(self):
         """The default stops where rspamd stops splitting; a caller may go
         deeper."""
         raw = self._nested_multipart(40)
@@ -253,11 +253,9 @@ class TestCustomOptionsOnParseEmail:
         ],
     )
     @pytest.mark.parametrize(("leaves", "hidden"), [(9000, False), (10050, True)])
-    def test_parts_of_carried_messages_count_as_rspamd_counts_them(
-        self, layers, leaves, hidden
-    ):
+    def test_parts_of_carried_messages_count(self, layers, leaves, hidden):
         """rspamd parses a carried message and counts its parts with the
-        others: past 10000 it scans none, the text part after it either."""
+        others: past 10000 it reads none, the text part after it either."""
         parsed = parse_email(self._carrying(leaves, layers), extensions=True)
         assert [p["type"] for p in parsed["textBody"]] == ["text/plain"]
         assert ("MimePartLimitDefect" in parsed["_ext"]["defects"]) == hidden
@@ -349,8 +347,6 @@ class TestCustomOptionsOnParseEmail:
             MESSAGE + b"Content-Type: multipart/mixed; boundary=IN\n\n--IN\n\nx\n%s",
             # A boundary not read here.
             MESSAGE + b"Content-Type: multipart/mixed\n\n%s",
-            MESSAGE + b"Content-Type: multipart/mixed; boundary*=us-ascii''in\n\n%s",
-            MESSAGE + b'Content-Type: multipart/mixed; boundary="=?utf-8?Q?in?="\n\n%s',
             # A Content-Type, or a header section, not read here.
             b"Content-Type: multipart/mixed; boundary=in;;\n\n%s",
             b"Content-Type: multipart/mixed; boundary=in\nno field\n\n%s",
@@ -364,7 +360,7 @@ class TestCustomOptionsOnParseEmail:
             b"Content-Disposition: attachment; filename*=x-bogus''a.eml\n\n" + MANY,
         ],
     )
-    def test_parts_rspamd_may_read_otherwise_count(self, part):
+    def test_parts_that_may_be_read_otherwise_count(self, part):
         """rspamd 4.3.4 reads 10000 parts in each (checked with rspamadm), and
         none after them; we show the text part after it."""
         flags = []

@@ -649,7 +649,6 @@ class TestNamesBoundaryOf:
             (b"Content-Type: multipart/mixed; boundary=a", (b"ab",), True),
             (b"Content-Type: multipart/mixed; boundary=b", (b"a",), False),
             (b'Content-Type: multipart/mixed; boundary=""', (b"a",), False),
-            (b"Content-Type: text/plain; boundary=a", (b"a",), False),
             # In its body: a multipart in it.
             (
                 b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n"
@@ -657,17 +656,33 @@ class TestNamesBoundaryOf:
                 (b"a",),
                 True,
             ),
-            # Only its body names a multipart: it is not split.
-            (
-                b"Content-Type: text/plain\r\n\r\n"
-                b"Content-Type: multipart/mixed; boundary=a",
-                (b"a",),
-                False,
-            ),
+            # Forms mail-parser reads.
+            (b"BOUNDARY\t=\r\n a", (b"a",), True),
+            (b'boundary="a', (b"a",), True),
+            (b'boundary="\\a\\b"', (b"ab",), True),
+            (b"boundary*=us-ascii''%61", (b"a",), True),
+            (b"boundary*0=x; boundary*1=y", (b"a",), True),
+            (b"boundary=(b)a", (b"a",), True),
+            (b'boundary="=?us-ascii?q?a?="', (b"a",), True),
+            # Text on another multipart.
+            (b'"multipart/mixed; boundary=\\"b\\""', (b"a",), False),
         ],
     )
     def test_names_boundary_of(self, part, boundaries, expected):
         assert multipart.names_boundary_of(part, 0, len(part), boundaries) is expected
+
+    @pytest.mark.parametrize(
+        ("part", "expected"),
+        [
+            (b"Content-Type: Multipart/mixed (c)\r\n\r\nx", True),
+            (b"Content-Type: message/rfc822;\r\n\r\nx", True),
+            (b"Content-Type: multipart", True),
+            # Only its body names a multipart: it is not split.
+            (b"Content-Type: text/plain\r\n\r\nmultipart/mixed", False),
+        ],
+    )
+    def test_names_composite(self, part, expected):
+        assert multipart.names_composite(part, 0, len(part)) is expected
 
 
 class TestTransferEncoding:

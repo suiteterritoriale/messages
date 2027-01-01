@@ -74,9 +74,13 @@ def read_header_section(
             content = _LONE_CR_RE.sub(b" ", content)
             line = content + line_end
         if content[:1] in b" \t":
-            if fields and not skipping:
+            if skipping:
+                # mail-parser ends the section at a blank one, and reads a
+                # field in another. Under an mbox line, no other defect says so.
+                defects.append("MissingHeaderBodySeparatorDefect")
+            elif fields:
                 fields[-1][1].append(line)
-            elif not skipping:
+            else:
                 # rspamd reads it as a field; the stdlib and dkimpy do not.
                 defects.append("FirstHeaderLineIsContinuationDefect")
         elif (field := _FIELD_RE.match(content)) is not None:

@@ -774,6 +774,16 @@ This is a test email body.
         assert parsed["textBody"] == []
         assert len(parsed["attachments"]) == 1
 
+    def test_no_nul_in_the_fields_of_a_part(self):
+        parsed = parse_email(
+            b"From: a@b.c\nContent-ID: <a\x00b@c>\nContent-Language: f\x00r, \x00\n"
+            b"Content-Location: http://a.test/\x00b\n\nbody"
+        )
+        part = parsed["textBody"][0]
+        assert part["cid"] == "ab@c"
+        assert part["language"] == ["fr"]
+        assert part["location"] == "http://a.test/b"
+
     @pytest.mark.parametrize("charset", [b"", b"; charset=utf-8", b"; charset=utf-7"])
     def test_a_utf16_body_labelled_otherwise_shows_no_link(self, charset):
         """rspamd finds no link in it (checked with rspamadm). It is
@@ -1821,9 +1831,7 @@ class TestBodyCharsetDecoding:
             (b"; charset=x-bogus", b"caf\xe9", "", True),
         ],
     )
-    def test_text_is_read_with_rspamds_fallback_charset(
-        self, params, body, value, problem
-    ):
+    def test_text_is_read_in_the_fallback_charset(self, params, body, value, problem):
         options = ParseOptions(fallback_charset="windows-1252")
         parsed = _parse(_plain(body, params), options=options)
         assert parsed["bodyValues"]["1"]["value"] == value
@@ -2243,8 +2251,7 @@ class TestParserSecurityRegressions:
     def test_gh_137687_base64_past_double_equals_is_dropped(self):
         """gh-137687: the stdlib's base64 body decoder stopped at the first
         padded group, other decoders go on (gh-145264 made Python go on),
-        each its own way. The file served stops at the first ``=``, as the
-        MPA's rspamd reads it.
+        each its own way. The file served stops at the first ``=``.
 
         Source: https://github.com/python/cpython/issues/137687
         """
@@ -4899,7 +4906,7 @@ class TestPartType:
 
     def test_folded_alternative_is_routed_as_one(self):
         parsed = _parse(
-            b"Content-Type: multipart/\r\n alternative; boundary=b\r\n\r\n"
+            b"Content-Type:\r\n multipart/alternative\r\n ;\r\n boundary=b\r\n\r\n"
             b"--b\r\n"
             + _plain(b"plain\r\n")
             + b"--b\r\n"
@@ -5125,6 +5132,19 @@ class TestHeaderSection:
         )
         assert [h["name"] for h in parsed["headers"]] == ["From", "Subject"]
         assert parsed["_ext"]["defects"] == ["MisplacedEnvelopeHeaderDefect"]
+
+    @pytest.mark.parametrize("folded", [b" ", b"\t", b" \x0c", b" Content-Type: a/b"])
+    def test_a_folded_mbox_line_is_reported(self, folded):
+        """mail-parser ends the section at a blank one, and reads a field in
+        another: the attachments are then text to it."""
+        parsed = self._parse(
+            b"X-A: b\r\nFrom b@x.example Fri Jul  8 12:08:34 2011\r\n"
+            + folded
+            + b"\r\n"
+            b"From: a@x.example\r\nSubject: s\r\n\r\nb\r\n"
+        )
+        assert [h["name"] for h in parsed["headers"]] == ["X-A", "From", "Subject"]
+        assert "MissingHeaderBodySeparatorDefect" in parsed["_ext"]["defects"]
 
     @pytest.mark.parametrize(
         "raw,split,fields",
@@ -5448,9 +5468,73 @@ class TestFilenames:
             ),
         ],
     )
-    def test_names_as_rspamd_reads_them(self, headers, name):
+    def test_attachment_names(self, headers, name):
+        """As rspamd reads them."""
         parsed = _parse(headers + b"\r\nPDF\r\n")
         assert [a["name"] for a in parsed["attachments"]] == [name]
+
+    @pytest.mark.parametrize(
+        "content_type",
+        [
+            b"\x0cmultipart/mixed; boundary=B",
+            b" \x0c multipart/mixed; boundary=B",
+            b"\r\n \x0cmultipart/mixed; boundary=B",
+            b" multipart/mixed;\r\n \x0cboundary=B",
+            b' multipart/mixed; boundary="B\r\n \x0cB"',
+            b" multipart/mixed; boundary\r\n =B",
+            b' multipart/mixed; a="\\"b"; boundary \r\n\t="B"',
+            b" multipart\r\n /mixed; boundary=B",
+            b" multipart/ \r\n mixed; boundary=B",
+            b' multipart/mixed; a*=""; boundary=B',
+            b" multipart/mixed; a*0*=utf-8''; boundary=B",
+            b' multipart/mixed; *="boundary=x"; boundary=B',
+            b" multipart/mixed" + b"; a=b" * 1000 + b"; boundary=B",
+        ],
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_multipart_that_may_be_read_as_one_part(self, content_type, nested):
+        """rspamd splits the multipart, mail-parser does not: it would not
+        decode the attachment in it."""
+        boundary = b"B B" if b'\x0cB"' in content_type else b"B"
+        raw = (
+            b"Content-Type:" + content_type + b"\r\n"
+            b"\r\n"
+            b"--" + boundary + b"\r\n"
+            b"Content-Disposition: attachment; filename=a.exe\r\n"
+            b"Content-Transfer-Encoding: base64\r\n"
+            b"\r\n"
+            b"TVo=\r\n"
+            b"--" + boundary + b"--\r\n"
+        )
+        if nested:
+            raw = (
+                b"Content-Type: multipart/mixed; boundary=out\r\n\r\n"
+                b"--out\r\n" + raw + b"--out--\r\n"
+            )
+        parsed = _parse(raw, extensions=True)
+        assert [(a["type"], a["name"], a["size"]) for a in parsed["attachments"]] == [
+            ("application/octet-stream", None, 0)
+        ]
+        assert "MalformedContentTypeDefect" in parsed["_ext"]["defects"]
+
+    @pytest.mark.parametrize(
+        "content_type",
+        [
+            b" multipart/mixed;\r\n boundary=B",
+            b"\r\n multipart/mixed\r\n ;\r\n boundary=\r\n B",
+            b' multipart/mixed; a="b\r\n =/c"; boundary = B',
+            b" multipart/mixed; name*=utf-8''x; boundary=B",
+        ],
+    )
+    def test_folds_every_reader_skips(self, content_type):
+        parsed = _parse(
+            b"Content-Type:" + content_type + b"\r\n\r\n"
+            b"--B\r\n"
+            b"Content-Disposition: attachment; filename=a.exe\r\n\r\n"
+            b"MZ\r\n"
+            b"--B--\r\n"
+        )
+        assert [a["name"] for a in parsed["attachments"]] == ["a.exe"]
 
     def test_several_dispositions_are_an_attachment(self):
         """rspamd takes the ``inline`` of the second, other readers may take

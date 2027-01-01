@@ -287,7 +287,7 @@ def repeated_once_only_headers(parsed_email: dict[str, Any]) -> list[str]:
     ``DuplicateFromDefect`` and ``DuplicateScalarHeaderDefect``. To, Cc and
     Bcc are read as one list, Reply-To fields shown only when they agree.
 
-    Readers disagree on which occurrence counts: a filter can check one
+    Readers disagree on which occurrence counts: one program can check one
     ``From`` while the reader is shown the other (RFC 6376 §8.15)."""
     counts = Counter(
         entry["name"].lower()

@@ -1,7 +1,7 @@
 [project]
 name = "jmap-email"
 version = "0.4.0"
-description = "A strict-JMAP RFC 8621 Email object library for Python 3.14+ with MIME parsing that shows only what the spam filter reads alike, strict address parsing and strict-by-design composition. One runtime dependency: idna (UTS 46 domain encoding)."
+description = "A strict-JMAP RFC 8621 Email object library for Python 3.14+ with MIME parsing that shows only what other parsers read alike, strict address parsing and strict-by-design composition. One runtime dependency: idna (UTS 46 domain encoding)."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "ANCT", email = "contact@suite.anct.gouv.fr" }]

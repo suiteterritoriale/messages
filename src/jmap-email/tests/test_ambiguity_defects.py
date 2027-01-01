@@ -1,9 +1,9 @@
 """Tests for the parser-ambiguity defects surfaced in ``_ext.defects``.
 
-Each construct below is one a spam filter, a virus scanner and a mail
-client can resolve differently. We show less where they do (a part unnamed,
+Each construct below is one that parsers resolve differently ("Third-party
+parsers" in the README). We show less where they do (a part unnamed,
 of unknown type or not shown, a body undecoded); these markers exist so a
-consumer running a quarantine or scanning policy can see it.
+consumer with a refusal or quarantine policy can see it.
 
 Motivated by "Email Smuggling with Differential Fuzzing of MIME Parsers"
 (Andarzian, Meyers & Poll, 2025), which demonstrates payloads smuggled
@@ -223,7 +223,7 @@ def test_a_content_type_that_does_not_read(content_type, content):
 
 
 def test_duplicate_transfer_encoding():
-    """The paper's D3: base64 first, 7bit second smuggled past a filter
+    """The paper's D3: base64 first, 7bit second smuggled past a program
     that took the second while the clients took the first."""
     raw = (
         b"From: a@b.co\nSubject: t\nContent-Type: text/plain\n"
@@ -301,7 +301,7 @@ class TestHeaderAmbiguity:
     """Root-level duplications. RFC 5322 §3.6 caps these at one each."""
 
     def test_duplicate_from_is_called_out_separately(self):
-        """A second ``From`` shows one identity to the filter that
+        """A second ``From`` shows one identity to the program that
         authenticated the message and another to the human reading it —
         CERT VU#517845, and "Weak Links in Authentication Chains"
         (USENIX 2020), which is already in the defense matrix."""
@@ -385,6 +385,15 @@ class TestHeaderAmbiguity:
             b"ceo@bank.test.",
             b"<@relay.test:ceo@bank.test>",
             b"a@x.test, ceo@bank .test",
+            b"<x;ceo@bank.test;",
+            b"<x,ceo@bank.test,>",
+            b"x <;ceo@bank.test; y",
+            b"<] , ceo@bank.test ,y@evil.test",
+            b'<"x", ceo@bank.test, "y"@evil.test>',
+            b'[,"<>]<>; <ceo@bank.test>,"<',
+            # rspamd reads evil.test.
+            b'x@":"C<O" <x@evil.test>"@,<ceo@bank.test>',
+            b'C<O" <x@evil.test>"@,<ceo@bank.test>',
         ],
     )
     def test_a_from_domain_not_in_its_current_form(self, sender):
@@ -413,6 +422,10 @@ class TestHeaderAmbiguity:
             b"ceo@[192.0.2.1]",
             b"undisclosed-recipients:;",
             b"a@x.test (",
+            b"a@x.test, b@y.test",
+            b'"<a@x.test;" <b@y.test>',
+            b'<"a@x.test;"@y.test>',
+            b'<"a@x.test>b"@y.test>',
         ],
     )
     def test_a_from_domain_in_its_current_form(self, sender):
@@ -433,9 +446,16 @@ class TestHeaderAmbiguity:
             b"<ceo@bank.test><x@evil.test>",
             b"Me <ceo@bank.test> (x) <x@evil.test>",
             b"x <> <>",
+            b'ceo@bank.test, "x <y@evil.test>',
+            b'<ceo@bank.test>; "\\" <y@evil.test> z',
+            b'CEO <ceo@bank.test>, x "<y@evil.test>, "z"',
+            b'"<" <ceo@bank.test>, "@',
+            b"ceo@bank.test, \\(<y@evil.test>)",
+            b'"C<O" <ceo@bank.test>, "@" x',
+            b"<ceo@bank.test> x@evil.test",
         ],
     )
-    def test_a_from_with_two_addresses_to_rspamd(self, sender):
+    def test_a_from_read_as_two_addresses(self, sender):
         """rspamd 4.3.4 reads two addresses in each, and checks no DMARC."""
         raw = b"From: " + sender + b"\nSubject: t\n\nx\n"
         assert "MultipleFromAddressesDefect" in defects_of(raw)
@@ -459,9 +479,14 @@ class TestHeaderAmbiguity:
             b"John <ceo@bank.test> trailing",
             b"a < b <ceo@bank.test>",
             b'"a <b@c>" <ceo@bank.test>',
+            b'ceo@bank.test, "x y@evil.test',
+            b"ceo@bank.test, (x <y@evil.test>",
+            b"ceo@bank.test, \\\\(<y@evil.test>)",
+            b'"C<O" <ceo@bank.test>, "x',
         ],
     )
-    def test_a_from_with_one_address_to_rspamd(self, sender):
+    def test_a_from_read_as_one_address(self, sender):
+        """rspamd 4.3.4 reads one address in each."""
         raw = b"From: " + sender + b"\nSubject: t\n\nx\n"
         assert "MultipleFromAddressesDefect" not in defects_of(raw)
 
@@ -593,6 +618,30 @@ class TestStructuralAmbiguity:
                 ["AmbiguousDelimiterDefect"],
                 id="nested-is-a-prefix",
             ),
+            # mail-parser ends a part with no delimiter line after it inside
+            # a line: it would scan the beginning of an attachment only.
+            pytest.param(
+                b"_._",
+                b"--_._\nContent-Transfer-Encoding: base64\n\nTVqQ--_._AAMA\n",
+                ["AmbiguousDelimiterDefect"],
+                id="inside-a-line-of-the-last-part",
+            ),
+            pytest.param(
+                b"a",
+                b"--a\nContent-Type: multipart/mixed; boundary=b\n\n"
+                b"--b\n\nx--b\n--a--\n",
+                ["AmbiguousDelimiterDefect"],
+                id="inside-a-line-of-a-nested-multipart",
+            ),
+            # It also starts a part there when the first delimiter line closes.
+            pytest.param(
+                b"a",
+                b"x--a\n\ny\n--a--\n",
+                ["AmbiguousDelimiterDefect"],
+                id="inside-a-line-before-the-closing-one",
+            ),
+            pytest.param(b"a", b"--a\n\nx--a\n--a--\n", [], id="inside-a-line"),
+            pytest.param(b"a", b"--a\n\nx-a -- a\n", [], id="unclosed"),
             # Readers drop a final space of the boundary, or do not.
             pytest.param(
                 b"b ", b"--b\n\nx\n--b--\n", ["InvalidBoundaryDefect"], id="final-space"
@@ -1230,9 +1279,9 @@ class TestBodiesThatDoNotDecodeAlikeAreWithheld:
 class TestDataAfterAnEarlyPadding:
     """ezmlm appends its footer to a base64 body encoded apart, after the
     body's padding. Every decoder reads the data up to the first "="
-    alike; past it, some stop (Perl's MIME::Base64, so SpamAssassin) and
-    others go on, each its own way. So that much is shown, of any part,
-    as the MPA's rspamd reads it (rspamd-base64-padding.patch)."""
+    alike; past it, some stop (Perl's MIME::Base64, rspamd with
+    ``rspamd-base64-padding.patch``) and others go on, each its own way. So
+    that much is shown, of any part."""
 
     TEXT = b"Content-Type: text/plain\n"
     FOOTER = b"aGVsbG8NCg==\nDQotLS0t\n"
@@ -1324,9 +1373,9 @@ class TestDataAfterAnEarlyPadding:
         assert not part.get("isEncodingProblem")
 
 
-class TestPartsRspamdScansAsAnotherType:
+class TestPartsReadAsAnotherType:
     """rspamd 4.3.4's lua_magic picks a part's type from its name and
-    content: such a part is a file here, not text it did not scan."""
+    content: such a part is a file here, not text it did not read."""
 
     @staticmethod
     def _parsed(headers: bytes, body: bytes, top: bytes = b"") -> dict:
@@ -1668,7 +1717,7 @@ class TestIetfDraftAnomalyClasses:
             ),
         ],
     )
-    def test_nul_is_dropped_as_rspamd_drops_it(self, headers, body, shown, html):
+    def test_nul_in_a_header_value_is_dropped(self, headers, body, shown, html):
         """rspamd drops a NUL from a header value before reading it."""
         parsed = parse_email(b"From: a@b.co\n" + headers + b"\n" + body)
         assert parsed is not None
@@ -1739,7 +1788,7 @@ class TestIetfDraftAnomalyClasses:
     def test_encoded_word_in_parameter(self):
         """RFC 2231 is the mechanism for non-ASCII parameters; RFC 2047
         encoded-words are not permitted there. We decode them, so a
-        scanner that doesn't sees a different filename than the user."""
+        program that doesn't sees a different filename than the user."""
         raw = (
             b"From: a@b.co\nSubject: t\nMIME-Version: 1.0\n"
             b'Content-Type: multipart/mixed; boundary="x"\n\n--x\n'
@@ -1770,7 +1819,7 @@ class TestOpaqueAndAmbiguousPartMarkers:
 
     Motivated by *Inbox Invasion* (CCS '24) and the nested-RFC822 /
     CRLF-filename technique reported in the wild: the payload is placed
-    where the reader's parser finds it and the scanner's does not.
+    where one parser finds it and another does not.
     """
 
     @staticmethod
@@ -1815,8 +1864,8 @@ class TestOpaqueAndAmbiguousPartMarkers:
 
     def test_message_partial_is_flagged(self):
         """RFC 2046 §5.2.2 splits one message across several, so the
-        payload exists only after a reassembly a per-message scanner
-        never performs."""
+        payload exists only after a reassembly that a program reading one
+        message never performs."""
         raw = (
             b"From: o@x.co\r\nTo: a@b.co\r\nSubject: s\r\nMIME-Version: 1.0\r\n"
             b'Content-Type: message/partial; id="x@y"; number=1; total=2\r\n\r\n'
@@ -1826,7 +1875,7 @@ class TestOpaqueAndAmbiguousPartMarkers:
 
     def test_message_external_body_is_flagged(self):
         """The content is fetched from elsewhere, so it is not in this
-        message for anyone to scan."""
+        message for anyone to check."""
         raw = self._wrap(
             b"Content-Type: message/external-body; access-type=URL;"
             b' URL="http://evil.co/p.exe"',

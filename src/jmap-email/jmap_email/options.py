@@ -53,9 +53,10 @@ class ParseOptions:
 
     Attributes
     ----------
-    The two MIME limits below default to the lower of rspamd's limit and
-    a resource cap. Above rspamd's limit, the reader is shown parts the
-    filter never scanned; below it, fewer parts than it scanned.
+    The two MIME limits below default to the lower of rspamd's limit (a
+    reference parser, see the README) and a resource cap. Above rspamd's
+    limit, the reader is shown parts it never read; below it, fewer parts
+    than it read.
 
     max_mime_nesting_depth : int
         Maximum depth of nested ``multipart/*`` containers, the message
@@ -97,7 +98,8 @@ class ParseOptions:
         those of its parts and those of the messages it carries. A message
         whose own are longer is **rejected** (``parse_email`` returns
         ``None``); a part past it, and the parts after it, are not read
-        (``MimeHeaderLimitDefect`` and ``MalformedPartHeaderDefect``). In a
+        (``MimeHeaderLimitDefect`` and ``MalformedPartHeaderDefect``), as
+        past the header limits of mail-parser, which are not options. In a
         carried message it is ``MimePartLimitDefect``: its parts can no
         longer be counted. Parsing these values costs up to about 2 s
         and 200 MB per megabyte. Real mail holds a few hundred per part.
@@ -127,12 +129,12 @@ class ParseOptions:
     fallback_charset : str | None
         The charset to decode a text part with when it claims UTF-8 (or
         has no charset, or says us-ascii) but its bytes are not valid
-        UTF-8. Must match the ``fallback_charset`` setting of the rspamd
-        that scanned the message (added by the MPA's
-        ``rspamd-fallback-charset.patch``), so both read the same text.
-        None: rspamd without the patch, which guesses the charset; we do
-        not guess, so such text is not shown. Must be a label of
-        ``charsets.CHARSETS`` not read as UTF-8, else ``ValueError``.
+        UTF-8. If rspamd reads the mail before, it must fall back to the
+        same charset (``rspamd-fallback-charset.patch`` adds the setting),
+        so both read the same text. None for a stock rspamd, which guesses
+        the charset: we do not guess, so such text is not shown. Must be a
+        label of ``charsets.CHARSETS`` not read as UTF-8, else
+        ``ValueError``.
         Default: ``"windows-1252"``.
     """
 

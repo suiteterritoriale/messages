@@ -60,15 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer than `max_header_value_bytes` are cut, no longer rejected.
 - `ParseOptions.max_mime_header_bytes` (1 000 000): a message with more
   octets of `Content-*` values is rejected; the parts past it show no
-  header (`MimeHeaderLimitDefect`).
-- `ParseOptions.fallback_charset`: `windows-1252` by default, as the MPA's
-  patched rspamd reads text that is not valid UTF-8; `None` for a stock
-  rspamd, and such text is not shown.
-- `isEncodingProblem: true` on a part whose content is not shown as the
-  spam filter read it.
+  header (`MimeHeaderLimitDefect`). So are those with more header fields or
+  values than mail-parser keeps: it does not decode the parts after them.
+- `ParseOptions.fallback_charset`: the charset of text that is not valid
+  UTF-8, `windows-1252` by default; `None` for a stock rspamd, which guesses
+  one, and such text is not shown.
+- `isEncodingProblem: true` on a part whose content other parsers may read
+  otherwise, so it is not shown, or whose charset does not read it.
 - `single_from_address`, `repeated_once_only_headers`,
   `clean_display_name`, `UNSAFE_NAME_CHARACTERS`, `ascii_lower`,
-  `normalize_address` and `normalize_domain`.
+  `normalize_address`, `normalize_domain` and `is_valid_content_id`.
 - A defect for each case readers may read otherwise, on the message and on
   each part (`EmailBodyPart._ext.defects`): see "Project extensions" in
   the README.
@@ -84,15 +85,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A display name loses single quotes only when they enclose it
   (`O'Brien` is kept).
 - An address field of quotes ending in a backslash is read in linear time.
+- The `cid`, `language` and `location` of a part hold no NUL.
+- `compose_email` writes the ids of `In-Reply-To`, `References` and
+  `Content-ID` as they are: the stdlib wrote those of 78 characters or more
+  (Exchange's) as encoded-words, and other clients lost the thread or the
+  inline image. A `cid` longer than 900 octets is refused.
+- An attachment whose `type` is no media type (a line break in it, for
+  instance) is sent as `application/octet-stream`.
+- `compose_email` no longer loses the end of a long accented subject or
+  display name, where the stdlib writes an empty encoded-word, nor a
+  recipient whose name is only a no-break space.
+- `compose_email` leaves control characters out of the text and HTML bodies:
+  one made readers show the body as an attachment.
+- `compose_email` decodes an encoded-word in a subject or a name before it
+  removes the control characters: a line break in one, in a name the parser
+  had left as written, made any reply to that sender fail, and a NUL was
+  written raw. A `=?` that is text is written `= ?`.
 
 ### Testing
 
 - 100% line and branch coverage, enforced.
 - `tools/rspamd-diff` and `tools/mailparser-diff` compare what is shown
-  with what rspamd 4.3.4 and mail-parser 1.0.6 scanned. On the
-  SpamAssassin public corpus, Apache mailing lists and 30000 generated
-  hostile messages, no accepted message shows a part, a word or an
-  attachment name rspamd did not scan.
+  with what rspamd 4.3.4 and mail-parser 1.0.6 read (see "Third-party
+  parsers" in the README). On the SpamAssassin public corpus, Apache
+  mailing lists and 30000 generated hostile messages, no accepted message
+  shows a part, a word or an attachment name rspamd did not read.
 
 ## [0.3.1] - 2026-09-11
 

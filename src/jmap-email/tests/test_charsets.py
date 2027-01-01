@@ -149,10 +149,26 @@ class TestDecode:
             b"\x1b$(Da\x1b(B",
             b"\x1b(Ia",
             b"\x1b$B\x1b(Ba",
+            # Kanji after a line break, a space or half a character.
+            b'\x1b$B$"\n$"\x1b(B',
+            b'\x1b$@$"\r\n$"\x1b(B',
+            b'\x1b$B$" $"\x1b(B',
+            b'\x1b$B$"$\x1b(Ba',
         ],
     )
     def test_iso_2022_jp_not_read_alike(self, data):
         assert charsets.decode(data, "iso2022_jp") is None
+
+    @pytest.mark.parametrize(
+        ("data", "text"),
+        [
+            (b'\x1b$B$"\x1b(B\r\n\x1b$B$"$"\x1b(J a', "あ\r\nああ a"),
+            # Not back in ASCII at the end.
+            (b'a\x1b$B$"\r\n', "aあ\r\n"),
+        ],
+    )
+    def test_iso_2022_jp_read_alike(self, data, text):
+        assert charsets.decode(data, "iso2022_jp") == text
 
     def test_single_byte(self):
         assert charsets.decode(b"caf\xe9", "cp1252") == "caf\xe9"

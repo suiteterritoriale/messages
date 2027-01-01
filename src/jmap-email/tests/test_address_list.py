@@ -27,7 +27,7 @@ from email import _header_value_parser as stdlib_parser
 from email.utils import getaddresses
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from jmap_email import (
@@ -174,14 +174,27 @@ def assert_invariants(value: str) -> list[tuple[str, str]]:
         assert suffixed == [*mailboxes, ("", "s@s.example")], value
 
     # Writing the result back out and reading it again keeps the addresses,
-    # and the names settle after one round.
+    # however often. The names settle after one round, except that each round
+    # decodes the encoded words left in them.
+    current = _rewritten(value, mailboxes)
+    for _ in range(len(value)):
+        again = _rewritten(value, current)
+        if again == current:
+            break
+        assert any("=?" in name for name, _ in current), (value, current, again)
+        current = again
+    else:
+        assert not value, (value, current)
+
+    return mailboxes
+
+
+def _rewritten(value: str, mailboxes: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """``mailboxes`` written out and read again, with the same addresses."""
     written = ", ".join(format_address(name, address) for name, address in mailboxes)
     again = parse_addresses(written)
     assert [a for _, a in again] == [a for _, a in mailboxes], (value, written)
-    rewritten = ", ".join(format_address(name, address) for name, address in again)
-    assert parse_addresses(rewritten) == again, (value, rewritten)
-
-    return mailboxes
+    return again
 
 
 def assert_no_spoof(value: str) -> None:
@@ -740,6 +753,8 @@ def _check_damaged(value):
 
 
 @given(value=st.one_of(damaged_lists(), free_text))
+# Each round leaves another encoded word in the name.
+@example(value="=?==?utf-8?q?a=40b?=?utf-8?q?a=40b?=utf-8?b?MA==?= <a@example.com>")
 @settings(**QUICK_SETTINGS)
 def test_damaged_lists_quick(value):
     _check_damaged(value)

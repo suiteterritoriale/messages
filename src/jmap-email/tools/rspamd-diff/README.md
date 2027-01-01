@@ -8,8 +8,8 @@ Docker and is not part of the test suite.
 - `jmapdiff.lua`: an `rspamadm` command, mounted into the
   `rspamd/rspamd:4.3.4` image, that writes what rspamd parsed as one JSON
   line per message.
-- `gen.py`: writes hostile messages (damaged encodings, boundaries, names,
-  charsets, subjects, From fields).
+- `gen.py`: writes hostile messages (damaged encodings, boundaries,
+  parameters, names, charsets, subjects, From fields, too many headers).
 - `compare.py`: reads both and reports what jmap_email shows that rspamd
   did not scan (the kinds are listed in its docstring).
 - `run.sh MSGDIR`: runs both on the `.eml` files of a directory.
@@ -17,6 +17,11 @@ Docker and is not part of the test suite.
 The stock image is built from the commit the MPA builds (`src/mpa/rspamd`),
 without its patches, so `compare.py` parses with `fallback_charset=None`
 and counts base64 with data after its first `=` apart.
+
+To compare with the rspamd of the MPA, as production runs it, build
+`src/mpa/rspamd` and name the image: `MPA_IMAGE=my-mpa ./run.sh MSGDIR`.
+`compare.py` then parses with the defaults, and `mpa.conf` gives rspamd the
+options of the MPA that change how a message is read.
 
 ## Hostile messages
 
@@ -39,8 +44,8 @@ Expected since 0.4.0, among accepted messages: no `LEAF_NOT_SCANNED_*`
 but `LEAF_NOT_SCANNED_BASE64_AFTER_PADDING` (the stock image, which also
 gives `LEAF_NOT_SCANNED_OPAQUE` and `NAME_ON_OTHER_CONTENT` on parts with
 data after padding: check each has `Base64DataAfterPaddingDefect`), no
-`TEXT_READABLE_UNSEEN`, `TEXT_WORDS_UNSEEN`, `TEXT_READ_AS_HTML`,
-`PART_LIMIT` or `NAME_*`. Expected otherwise:
+`FROM_NO_DMARC`, `TEXT_READABLE_UNSEEN`, `TEXT_WORDS_UNSEEN`,
+`TEXT_READ_AS_HTML`, `PART_LIMIT` or `NAME_*`. Expected otherwise:
 
 - `TEXT_SCANNED_WITH_MORE`: text rspamd read starts with ours, as with
   base64 decoded past its first `=`;

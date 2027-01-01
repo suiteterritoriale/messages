@@ -38,6 +38,15 @@ FUZZ_SETTINGS = {
     # container, so compose mounts it.
 }
 
+# Words a user writes, one space apart, and addresses up to the length of
+# the message ids of Exchange.
+_prose = st.lists(
+    st.text(alphabet="abcdefgh(),.:-éàçœÉ日本", min_size=1, max_size=20), max_size=16
+).map(" ".join)
+_long_address = st.from_regex(
+    r"[a-z0-9]{1,50}@([a-z0-9]{1,12}\.){1,3}test", fullmatch=True
+)
+
 # Text biased toward characters that mean something structural in a
 # header: the separators, the delimiters, the line terminators, and the
 # encoded-word syntax that smuggles all of them past a naive check.
@@ -228,6 +237,32 @@ class TestRoundTripContainment:
         # fall back to the decoded display name as the recipient.
         recovered = {a["email"] for a in (reparsed.get("to") or [])}
         assert recovered <= supplied or not supplied
+
+    @settings(**FUZZ_SETTINGS)
+    @given(
+        subject=_prose,
+        recipients=st.lists(st.tuples(_prose, _long_address), min_size=1, max_size=6),
+        references=st.lists(_long_address, max_size=6),
+    )
+    def test_nothing_written_is_lost(self, subject, recipients, references):
+        """Whatever the lengths, which decide where the header folds."""
+        raw = compose_email(
+            {
+                "from": [{"name": "", "email": "a@x.co"}],
+                "to": [{"name": name, "email": mail} for name, mail in recipients],
+                "subject": subject,
+                "references": references,
+                "sentAt": "2026-01-01T00:00:00Z",
+                "textBody": [{"content": "x"}],
+            }
+        )
+        parsed = parse_email(raw)
+        assert (parsed["subject"] or "") == subject
+        assert [(a["name"] or "", a["email"]) for a in parsed["to"]] == recipients
+        assert (parsed["references"] or []) == references
+        # As a reader that decodes no encoded-word there sees them.
+        folded = email.message_from_bytes(raw)["References"] or ""
+        assert folded.split() == [f"<{reference}>" for reference in references]
 
     @settings(**FUZZ_SETTINGS)
     @given(jmap=jmap_email_dict)

@@ -1,11 +1,11 @@
 """Compare what jmap_email shows with what rspamd scanned.
 
-Usage: python compare.py RSPAMD.jsonl MSGDIR
+Usage: python compare.py [--mpa] RSPAMD.jsonl MSGDIR
 
 RSPAMD.jsonl holds one line per message of MSGDIR, written by
 ``rspamadm jmapdiff`` (jmapdiff.lua), or by ``mailparser-diff`` for
-mail-parser, the parser of exav. Reports, per kind, how many messages show
-something the reader did not scan:
+mail-parser. Reports, per kind, how many messages show something the reader
+did not scan:
 
 - LEAF_NOT_SCANNED_*: a part's content (text, or served for download) that
   is the content of no part read. Base64 with data after its first ``=``
@@ -29,11 +29,14 @@ something the reader did not scan:
 - NAME_EXT_UNSEEN / NAME_ON_OTHER_CONTENT: an attachment name whose
   extension rspamd did not check, or checked on another part;
 - SUBJECT_LEFT_ENCODED / SUBJECT_DIFFERS, FROM_NOT_READ, REPLY_TO_DIFFERS;
+- FROM_NO_DMARC: a sender shown where rspamd read several, so checked no
+  DMARC;
 - NO_RECORD: a message of MSGDIR the reader wrote no line for.
 
 A message the backend refuses (``core/mda/refusal.py``) is counted apart.
 The stock rspamd image has none of the MPA's patches (src/mpa/rspamd), so
-text is read with ``fallback_charset=None``.
+text is read with ``fallback_charset=None``. With ``--mpa``, RSPAMD.jsonl
+comes from the MPA's image, and text is read with the default options.
 """
 
 import base64
@@ -56,7 +59,8 @@ from jmap_email import (
     parser,
 )
 
-OPTIONS = ParseOptions(fallback_charset=None)
+MPA = "--mpa" in sys.argv[1:]
+OPTIONS = ParseOptions() if MPA else ParseOptions(fallback_charset=None)
 
 
 def _refusable_defects():
@@ -178,8 +182,8 @@ def shown_hosts(body):
     if body["type"] != "text/html":
         found = set(linkified(content))
     else:
-        found = {html.unescape("".join(m)) for m in LINKED.findall(content)}
         text = UNSHOWN.sub(" ", content)
+        found = {html.unescape("".join(m)) for m in LINKED.findall(text)}
         # linkify.ts reads the text of elements next to a URL as glued.
         found |= set(linkified(html.unescape(TAG.sub("", text))))
     hosts = {host(url) for url in found}
@@ -354,6 +358,8 @@ def compare(record, path, report):
     for sender in parsed["from"] or []:
         if sender["email"].lower() not in addresses:
             report.add("FROM_NOT_READ", refused, path, (sender["email"], addresses))
+    if parsed["from"] and len(record.get("from", [])) > 1:
+        report.add("FROM_NO_DMARC", refused, path, (parsed["from"], addresses))
     # rspamd checks the first Reply-To, falling back to From.
     reply_to = unb64(record.get("reply_to"))
     if parsed["replyTo"] and reply_to is not None:
@@ -366,11 +372,12 @@ def compare(record, path, report):
 
 def main():
     logging.disable(logging.CRITICAL)
-    jsonl, msgdir = sys.argv[1], sys.argv[2]
+    jsonl, msgdir = [arg for arg in sys.argv[1:] if arg != "--mpa"]
     counted = collections.Counter()
     report = Report()
     read = set()
-    with open(jsonl, encoding="utf-8") as lines:
+    # rspamd writes a type as sent, UTF-8 or not.
+    with open(jsonl, encoding="utf-8", errors="replace") as lines:
         for line in lines:
             if not line.startswith("{"):
                 continue

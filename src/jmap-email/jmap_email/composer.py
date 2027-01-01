@@ -16,10 +16,9 @@ import re
 import secrets
 from email.errors import MessageError
 from email.generator import BytesGenerator
-from email.headerregistry import HeaderRegistry, UnstructuredHeader
-from email.message import EmailMessage, MIMEPart
-from email.policy import SMTP as email_policy_smtp
-from email.policy import EmailPolicy
+from email.headerregistry import BaseHeader, HeaderRegistry, UnstructuredHeader
+from email.message import MIMEPart
+from email.policy import EmailPolicy, Policy
 from email.utils import format_datetime, parsedate_to_datetime
 from functools import lru_cache
 from io import BytesIO
@@ -31,7 +30,9 @@ from .addresses import (
     _is_terminated_quoted_string,
     is_valid_addr_spec,
 )
+from .multipart import TOKEN
 from .options import DEFAULT_COMPOSE_OPTIONS, ComposeOptions
+from .parser import _BINARY_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -47,22 +48,51 @@ def _attach_utc_if_naive(dt: datetime.datetime) -> datetime.datetime:
     return dt
 
 
+class _MessageIdsHeader(UnstructuredHeader, BaseHeader):
+    """In-Reply-To, References or Content-ID, folded between ids only.
+
+    The stdlib writes an id too long for a line of 78 characters (those of
+    Exchange are) as encoded-words, which RFC 2047 §5 does not allow there:
+    other clients do not decode them and lose the thread, or the image.
+    """
+
+    def fold(self, *, policy: Policy) -> str:
+        if not (self.isascii() or cast(EmailPolicy, policy).utf8):
+            return super().fold(policy=policy)
+        lines = [f"{self.name}:"]
+        for index, msg_id in enumerate(self.split()):
+            if index and len(lines[-1]) + 1 + len(msg_id) > 78:
+                lines.append("")
+            lines[-1] += f" {msg_id}"
+        return policy.linesep.join(lines) + policy.linesep
+
+
 # Python 3.14 routes In-Reply-To and References through MsgIDListHeader, which
 # parses the value as a list of strict RFC 5322 msg-ids and re-emits them on
 # fold. Real-world Outlook/MAPI mail carries obs-id-left ids with multiple
 # '@' (e.g. <foo$@local@domain>); MsgIDListHeader truncates these at the first
-# '@' on serialize ⇒ silent thread corruption. We route both headers to
-# UnstructuredHeader instead, which emits the raw header bytes verbatim and
-# preserves threading on any payload. The registry must be a dedicated
-# instance: policy.clone() shares header_factory by reference with
+# '@' on serialize ⇒ silent thread corruption. The registry must be a
+# dedicated instance: policy.clone() shares header_factory by reference with
 # policy.SMTP and policy.default, so mutating it in place would silently
 # change parsing behavior process-wide.
 _HEADER_FACTORY = HeaderRegistry()
-# ``UnstructuredHeader`` is a ``BaseHeader`` subclass at runtime but
-# the stdlib stubs annotate it as a stand-alone helper class; the
-# ``map_to_type(name, cls)`` registration is the canonical use.
-_HEADER_FACTORY.map_to_type("in-reply-to", UnstructuredHeader)  # ty: ignore[invalid-argument-type]
-_HEADER_FACTORY.map_to_type("references", UnstructuredHeader)  # ty: ignore[invalid-argument-type]
+_HEADER_FACTORY.map_to_type("in-reply-to", _MessageIdsHeader)
+_HEADER_FACTORY.map_to_type("references", _MessageIdsHeader)
+_HEADER_FACTORY.map_to_type("content-id", _MessageIdsHeader)
+
+# An empty encoded-word and the white space before it, unless it ends the
+# header.
+_EMPTY_ENCODED_WORD_RE = re.compile(rb"(?:\r\n)?[ \t]+=\?utf-8\?q\?\?=(?=\r\n[ \t])")
+
+
+class _ComposePolicy(EmailPolicy):
+    """The stdlib's policy, without the empty encoded-words it writes where a
+    line has no room for the first character. RFC 2047 §2 has none, and
+    readers (rspamd, our parser) then show no word of the header."""
+
+    def fold_binary(self, name: str, value: Any) -> bytes:
+        return _EMPTY_ENCODED_WORD_RE.sub(b"", super().fold_binary(name, value))
+
 
 # Stdlib's SMTP policy folds headers at 78 octets (RFC 5322 §2.1.1 SHOULD)
 # and uses CRLF line separators. We override cte_type from the stdlib default
@@ -71,11 +101,13 @@ _HEADER_FACTORY.map_to_type("references", UnstructuredHeader)  # ty: ignore[inva
 # Under cte_type='7bit', stdlib promotes any non-ASCII text/* body to QP or
 # base64 instead of emitting raw 8-bit octets that a non-8BITMIME relay would
 # either reject or silently mangle.
-_POLICY = email_policy_smtp.clone(cte_type="7bit", header_factory=_HEADER_FACTORY)
+_POLICY = _ComposePolicy(
+    linesep="\r\n", cte_type="7bit", header_factory=_HEADER_FACTORY
+)
 
 
 @lru_cache(maxsize=4)
-def _policy_for(cte_type: str, utf8: bool) -> EmailPolicy[EmailMessage]:
+def _policy_for(cte_type: str, utf8: bool) -> _ComposePolicy:
     """Return the serialization policy for one (8BITMIME, SMTPUTF8) pair.
 
     Four combinations exist and each is a small immutable object, so they
@@ -85,12 +117,10 @@ def _policy_for(cte_type: str, utf8: bool) -> EmailPolicy[EmailMessage]:
     """
     if cte_type == "7bit" and not utf8:
         return _POLICY
-    return email_policy_smtp.clone(
-        cte_type=cte_type, utf8=utf8, header_factory=_HEADER_FACTORY
-    )
+    return _POLICY.clone(cte_type=cte_type, utf8=utf8)
 
 
-def _policy_for_options(options: ComposeOptions) -> EmailPolicy[EmailMessage]:
+def _policy_for_options(options: ComposeOptions) -> _ComposePolicy:
     """Pick the policy an options bundle asks for."""
     return _policy_for("8bit" if options.emits_8bit else "7bit", options.allow_smtputf8)
 
@@ -285,19 +315,16 @@ def format_address(name: str, email: str) -> str:
     # not be the thing that mints a second mailbox.
     if not is_valid_addr_spec(email):
         return ""
-    name = _sanitize_header_value(name or "")
-    if not name:
+    name = _header_text(name or "")
+    # The stdlib may fold a name of white space only (a no-break space) and
+    # the address after it into one encoded-word: the recipient is lost.
+    if not name.strip():
         return email.strip()
 
-    # The header machinery decodes RFC 2047 encoded-words *after* this
-    # decision, so the quoting question has to be asked about the text
-    # that will actually be emitted, not the literal we were handed.
-    # ``=?utf-8?B?ZXZpbEB4LmNv?=`` carries none of the specials below,
-    # so it went out unquoted — and decoded to ``evil@x.co``, giving
-    # ``To: evil@x.co <a@b.co>``, which is two mailboxes. A display name
-    # an attacker chose thereby became a recipient.
-    looks_encoded = "=?" in name and "?=" in name
-    needs_quoting = looks_encoded or any(c in name for c in ',.;:@<>()[]"\\')
+    # Asked about the decoded name (``_header_text``):
+    # ``=?utf-8?B?ZXZpbEB4LmNv?=`` holds none of these, but unquoted it gave
+    # ``To: evil@x.co <a@b.co>``, which is two mailboxes.
+    needs_quoting = any(c in name for c in ',.;:@<>()[]"\\')
     # "Already quoted" has to mean a *complete* quoted-string, not merely
     # a leading and a trailing DQUOTE. A lone ``"`` satisfies both
     # ``startswith`` and ``endswith`` at once, ``"a"b"`` closes early, and
@@ -367,15 +394,31 @@ def _sanitize_header_value(value: str) -> str:
     return value.translate(_HEADER_INJECTION_TABLE)
 
 
+def _header_text(value: str) -> str:
+    """A subject or display name without control characters or encoded-words.
+
+    The stdlib decodes the encoded-words of a value it is given (a received
+    name may hold one the parser left as written). Decoded here first, their
+    control characters are removed too: a NUL would be written raw, a line
+    break in a name refused. A ``=?`` left would hide the words of the header
+    from readers.
+    """
+    text = _sanitize_header_value(value)
+    if "=?" not in text:
+        return text
+    decoded = str(_HEADER_FACTORY("Subject", text))
+    return _sanitize_header_value(decoded).replace("=?", "= ?")
+
+
 # Permissive msg-id shape: <local@domain> with no internal whitespace
 # and no nested angle brackets; at least one '@'. Multiple '@' are
 # accepted because real-world Outlook/MAPI clients emit obs-id-left ids
 # like <foo$@local@domain>. We can't route those through stdlib's
 # _MessageIDHeader (it truncates them at the first '@' on 3.14), so the
-# composer policy maps In-Reply-To/References to UnstructuredHeader —
-# which just emits the value verbatim. The whitespace ban stays
-# critical: UnstructuredHeader would fold at a space mid-id, and
-# downstream MID parsers truncate folded ids.
+# composer policy maps In-Reply-To/References to _MessageIdsHeader,
+# which emits each id verbatim. The whitespace ban stays critical: it
+# would fold at a space mid-id, and downstream MID parsers truncate
+# folded ids.
 _MSG_ID_RE = re.compile(r"^<[^\s<>]+@[^\s<>]+>$")
 
 # Hard ceiling on the serialized ``<local@domain>``. RFC 5321 \u00a74.5.3.1.6 caps
@@ -712,7 +755,7 @@ def _set_basic_headers(  # pylint: disable=too-many-branches
 
     subject = jmap_data.get("subject")
     if subject:
-        message_part["Subject"] = _sanitize_header_value(subject)
+        message_part["Subject"] = _header_text(subject)
 
     # ``from``: JMAP ``EmailAddress[]``, of exactly one entry
     # (``compose_email`` refuses any other). Every address list reaching
@@ -841,9 +884,18 @@ def _set_basic_headers(  # pylint: disable=too-many-branches
         message_part[name] = value
 
 
+# Controls that make a text binary data for a reader (``BinaryTextDefect``):
+# it would show the body as an attachment.
+_BINARY_CHARS = dict.fromkeys(_BINARY_BYTES)
+
+
 def _body_content(part: dict[str, Any]) -> str:
-    """Read the ``content`` of a JMAP ``EmailBodyPart``."""
-    return part.get("content", "") if isinstance(part, dict) else ""
+    """The ``content`` of a JMAP ``EmailBodyPart``, without control characters."""
+    content = part.get("content", "") if isinstance(part, dict) else ""
+    return content.translate(_BINARY_CHARS) if isinstance(content, str) else content
+
+
+_TOKEN_RE = re.compile(TOKEN.decode("ascii"))
 
 
 def _split_content_type(content_type: str) -> tuple[str, str]:
@@ -853,7 +905,7 @@ def _split_content_type(content_type: str) -> tuple[str, str]:
     # are passed separately.
     subtype = raw_subtype.partition(";")[0].strip()
     maintype = maintype.strip()
-    if not maintype or not subtype:
+    if not _TOKEN_RE.fullmatch(maintype) or not _TOKEN_RE.fullmatch(subtype):
         return "application", "octet-stream"
     return maintype, subtype
 
@@ -868,16 +920,32 @@ def _normalize_cid(cid: str) -> str:
     # Enforcing strict msg-id shape would break that interop. The risks we
     # do block are the security ones — embedded ``<`` ``>`` (would smuggle
     # a second header field or break ``cid:`` resolution) and whitespace
-    # (would fold mid-id through ``UnstructuredHeader``).
-    cleaned = _ensure_angle_brackets(_sanitize_header_value(cid))
-    if not _CID_STRUCTURAL_RE.match(cleaned):
+    # (another reader would take a part of the id for the id).
+    if not is_valid_content_id(cid):
         raise InvalidMessageIdError(
-            f"Invalid Content-ID value: {cid!r} contains structural characters"
+            f"Invalid Content-ID value: {cid!r} contains structural characters "
+            "or is too long"
         )
-    return cleaned
+    return _ensure_angle_brackets(_sanitize_header_value(cid))
 
 
 _CID_STRUCTURAL_RE = re.compile(r"^<[^\s<>]+>$")
+
+
+def is_valid_content_id(value: str | None) -> bool:
+    """Return True when :func:`compose_email` accepts ``value`` as a ``cid``.
+
+    The shape is ``<id>``, the angle brackets optional: no white space or
+    other angle bracket in the id, nor more than ``_MSG_ID_MAX_OCTETS``. A
+    received message may hold any other: check it before reusing it.
+    """
+    if not value or not isinstance(value, str):
+        return False
+    cleaned = _ensure_angle_brackets(_sanitize_header_value(value))
+    return (
+        len(cleaned.encode("utf-8", errors="replace")) <= _MSG_ID_MAX_OCTETS
+        and _CID_STRUCTURAL_RE.match(cleaned) is not None
+    )
 
 
 def _create_attachment_part(
@@ -1245,9 +1313,7 @@ def compose_email(
             msg._headers[0:0] = new_entries  # type: ignore[union-attr]  # noqa: SLF001  # pylint: disable=protected-access  # ty: ignore[unresolved-attribute]
 
         out = BytesIO()
-        # ``BytesGenerator.flatten`` accepts any ``Message`` subclass at
-        # runtime; the stub narrows to ``EmailMessage``.
-        BytesGenerator(out, policy=_policy_for_options(options)).flatten(msg)  # ty: ignore[invalid-argument-type]
+        BytesGenerator(out, policy=_policy_for_options(options)).flatten(msg)
         return out.getvalue()
 
     except ComposeError:  # pylint: disable=try-except-raise

@@ -10,6 +10,7 @@ import base64
 
 import pytest
 
+from jmap_email import parse_email
 from jmap_email.parser import (
     _is_inline_media_type,
     _parse_message_content,
@@ -691,8 +692,6 @@ class TestRfc8621Conformance:
     """
 
     def test_partid_consistent_across_bodystructure_and_bodyvalues(self):
-        from jmap_email import parse_email
-
         raw = (
             b"From: a@b.c\r\nTo: d@e.f\r\nSubject: s\r\n"
             b'Content-Type: multipart/mixed; boundary="X"\r\n'
@@ -722,8 +721,6 @@ class TestRfc8621Conformance:
         assert bv_ids == ["1", "2"]
 
     def test_bodyvalues_excludes_non_text_parts(self):
-        from jmap_email import parse_email
-
         raw = (
             b"From: a@b.c\r\nTo: d@e.f\r\nSubject: s\r\n"
             b'Content-Type: multipart/mixed; boundary="X"\r\n'
@@ -752,8 +749,6 @@ class TestRfc8621Conformance:
         assert image_ids.isdisjoint(bv_ids)
 
     def test_bodyvalues_line_endings_normalised_to_lf(self):
-        from jmap_email import parse_email
-
         raw = (
             b"From: a@b.c\r\nTo: d@e.f\r\nSubject: s\r\n"
             b"Content-Type: text/plain\r\n"
@@ -767,8 +762,6 @@ class TestRfc8621Conformance:
         assert value.count("\n") == 4
 
     def test_hasattachment_true_for_non_inline_dispositions(self):
-        from jmap_email import parse_email
-
         # ``form-data`` (or any other non-``inline``) must still flip
         # hasAttachment per RFC 8621 §4.1.4. A type not known is an
         # attachment (RFC 2183 §2.8), as rspamd reads it.
@@ -979,6 +972,52 @@ class TestBoundaryReuseDefence:
         assert not content["textBody"]
         assert not content["htmlBody"]
         assert not content["attachments"]
+
+    @pytest.mark.parametrize(
+        ("subtype", "part_type"),
+        [
+            ("mixed", b"Content-Type: message/rfc822\r\n"),
+            ("mixed", b"Content-Type: message/global\r\n"),
+            ("mixed", b"Content-Type: message/rfc822;\r\n"),
+            ("digest", b""),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("boundary", "reused"),
+        [
+            (b"X", True),
+            (b'"\\X"', True),
+            (b'"=?us-ascii?q?X?="', True),
+            (b"in2; boundary*=us-ascii''X", True),
+            (b"other", False),
+        ],
+    )
+    def test_reuse_in_a_carried_message(self, subtype, part_type, boundary, reused):
+        """mail-parser splits the attachment at ``--in``, the delimiter of a
+        multipart it takes for still open."""
+        raw_email = (
+            b"From: a@b.co\r\n"
+            b"Content-Type: multipart/" + subtype.encode() + b"; boundary=X\r\n"
+            b"\r\n"
+            b"--X\r\n" + part_type + b"\r\n"
+            b"Content-Type: multipart/mixed; boundary=in\r\n"
+            b"\r\n"
+            b"--in\r\n"
+            b"Content-Type: multipart/mixed; boundary=" + boundary + b"\r\n"
+            b"\r\n"
+            b"--X\r\n"
+            b"Content-Type: application/x\r\n"
+            b"\r\n"
+            b"start\r\n"
+            b"--in--\r\n"
+            b"not scanned\r\n"
+            b"--X--\r\n"
+        )
+        parsed = parse_email(raw_email, extensions=True)
+        assert parsed is not None
+        defects = parsed["_ext"]["defects"]
+        assert ("BoundaryReuseAmbiguousStructure" in defects) is reused
+        assert bool(parsed["attachments"]) is not reused
 
     def test_defects_records_the_signal_when_caller_asks(self):
         """``BoundaryReuseAmbiguousStructure`` is emitted into the

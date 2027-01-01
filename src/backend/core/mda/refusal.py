@@ -21,12 +21,12 @@ _MALFORMED_HEADER_SECTION_DETAILS = {
 # pieces differently. Readers also differ on a boundary that ends in a space,
 # or holds a quote, a backslash, a ";" or a non-ASCII character, and on
 # delimiter lines in another case, after the closing one or after a lone CR,
-# and on a nested multipart that reuses an enclosing boundary. A multipart
-# with no delimiter line, which RFC 2046 §5.1.1 forbids, rspamd splits at
-# the next line of its boundary anywhere in the message: another
-# multipart's closing ``--Y--`` reads as a delimiter of ``Y--``. jmap_email
-# shows that multipart without its parts, and for ambiguous delimiters and
-# a reused boundary no part of the message.
+# on a delimiter inside a line, and on a nested multipart that reuses an
+# enclosing boundary. A multipart with no delimiter line, which RFC 2046
+# §5.1.1 forbids, rspamd splits at the next line of its boundary anywhere
+# in the message: another multipart's closing ``--Y--`` reads as a delimiter
+# of ``Y--``. jmap_email shows that multipart without its parts, and for
+# ambiguous delimiters and a reused boundary no part of the message.
 _BOUNDARY_DETAILS = {
     "NoBoundaryInMultipartDefect": "A multipart has no boundary",
     "EncodedWordInBoundaryDefect": "A boundary holds an encoded word",
@@ -49,9 +49,10 @@ _AMBIGUOUS_MIME_DETAILS = {
 # rspamd reads the From domain of ``ceo@bank .test`` as ``bank .test``, whose
 # DMARC check cannot fail, where the reader is shown ``bank.test``. RFC 5322
 # §4 forbids sending this obsolete syntax, and RFC 9989 §4.4 leaves DMARC
-# undefined for a malformed From. With more than one address in From
-# (``ceo@bank.test, <>`` included), rspamd checks no DMARC at all, the
-# bypass RFC 9989 §11.5 describes.
+# undefined for a malformed From. ``<x;ceo@bank.test;`` is ``bank.test;``
+# to it. With more than one address in From (``ceo@bank.test, <>``
+# included), rspamd checks no DMARC at all, the bypass RFC 9989 §11.5
+# describes.
 _FROM_DETAILS = {
     "MalformedFromAddressDefect": "The From domain is not in its current form",
     "MultipleFromAddressesDefect": "The From field holds more than one address",
@@ -74,11 +75,12 @@ _REPEATED_MIME_HEADER_DETAILS = {
 # Parts past jmap_email's ``max_mime_nesting_depth`` or ``max_mime_parts``
 # are not shown, nor those past its ``max_mime_header_bytes``; past rspamd's
 # 10000 parts, carried messages included, the next ones were not scanned. No
-# real mail comes near any of them.
+# real mail comes near any of them. The first found is reported: headers too
+# long can set ``MimePartLimitDefect`` too.
 _MIME_LIMIT_DETAILS = {
     "MimeNestingLimitDefect": "Multiparts are nested too deep",
-    "MimePartLimitDefect": "The message has too many MIME parts",
     "MimeHeaderLimitDefect": "The MIME headers are too long",
+    "MimePartLimitDefect": "The message has too many MIME parts",
 }
 
 # A header allowed once, repeated: From, or any other.

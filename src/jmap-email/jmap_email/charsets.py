@@ -3,7 +3,7 @@
 rspamd 4.3.4 decodes text with ICU 76, we decode it with Python's codecs.
 The two can disagree on some bytes. ``CHARSETS`` maps a lowercased charset
 label to a Python codec that never produces an ASCII character where ICU
-does not, so a filter keyword or a file extension cannot appear in our
+does not, so a word, a link or a file extension cannot appear in our
 text without rspamd having seen it. ``tests/test_charsets.py`` pins ICU's
 output for the tricky cases. Text in a charset not listed is not shown.
 """
@@ -149,7 +149,9 @@ def decode(data: bytes, codec_name: str) -> str | None:
     swallows the byte after it, as ICU does: otherwise that byte could
     come out as an ASCII character ICU never produced. ISO-2022-JP is not
     shown if it holds a non-ASCII byte, an escape RFC 1468 does not define,
-    two escapes in a row, SO or SI: ICU decodes those differently.
+    two escapes in a row, SO, SI, or anything but pairs of printable bytes
+    in kanji (ICU is back in ASCII after a line break): ICU decodes those
+    differently.
     """
     if _iso_2022_jp_unsafe(data, codec_name):
         return None
@@ -160,6 +162,7 @@ def decode(data: bytes, codec_name: str) -> str | None:
 
 _ISO_2022_JP_UNSAFE = re.compile(
     rb"[\x0e\x0f\x80-\xff]|\x1b(?!\(B|\(J|\$@|\$B)|\x1b(?:\(B|\(J|\$@|\$B)\x1b"
+    rb"|\x1b\$[@B](?!(?:[\x21-\x7e]{2})*+(?:\x1b|[\r\n]*\Z))"
 )
 
 

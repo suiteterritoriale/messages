@@ -1,7 +1,7 @@
 """MIME structure, parsed strictly by RFC 2045 and RFC 2046.
 
-We only accept the MIME syntax that every parser, the spam filter
-included, interprets the same way: a part's ``Content-Type`` and transfer
+We only accept the MIME syntax that every parser interprets the same way
+("Third-party parsers" in the README): a part's ``Content-Type`` and transfer
 encoding, how a multipart splits into parts, and each part's header
 section. Anything else is shown in a safe, reduced form: a part with a
 malformed header section or ``Content-Type`` becomes an attachment of
@@ -46,8 +46,9 @@ def _params(space: bytes) -> tuple[re.Pattern[bytes], bytes]:
 # Spaces only: rspamd parses a Content-Disposition holding a tab
 # differently.
 PARAM, PARAMS = _params(rb" *")
-# Spaces or tabs, which every parser treats alike in a Content-Type. Outlook
-# writes ``multipart/alternative;<tab>boundary=``.
+# Spaces or tabs, which every parser treats alike in a Content-Type, unless
+# they come from a fold (``parser._media_type``). Outlook writes
+# ``multipart/alternative;<tab>boundary=``.
 _CT_PARAM, _CT_PARAMS = _params(rb"[ \t]*")
 _CONTENT_TYPE = re.compile(
     rb"[ \t]*(?P<type>%s)[ \t]*/[ \t]*(?P<subtype>%s)[ \t]*%s"
@@ -226,7 +227,7 @@ class Split(NamedTuple):
     before the first delimiter and after the closing one, and whether a
     lenient reader could split it otherwise: at a line we did not take, in
     another case, after the closing delimiter, at a line that only begins
-    with the boundary, or past ``MAX_DELIMITERS``."""
+    with the boundary, inside a line, or past ``MAX_DELIMITERS``."""
 
     parts: list[tuple[int, int]]
     preamble: tuple[int, int]
@@ -271,10 +272,19 @@ def split(lines: Lines, start: int, end: int, written: str) -> Split:
             closed = True
             epilogue = (line.end(), end)
             break
+    # Where no delimiter line ends a part, or only a closing one starts them,
+    # mail-parser takes the first delimiter inside a line.
+    if part_start is not None and closed and not parts:
+        inside = body.find(delimiter, start, preamble_end)
+    elif part_start is not None and not closed:
+        inside = body.find(delimiter, part_start, end)
+    else:
+        inside = -1
     ambiguous = (
         lines.overflow
         or taken < len(candidates)
         or lines.prefixed(delimiter[2:].lower(), start, end)
+        or inside != -1
     )
     if part_start is None:
         return Split([], (start, end), (end, end), False, False, ambiguous)
@@ -300,7 +310,11 @@ _HEADER_LINE = re.compile(rb"[\x21-\x39\x3b-\x7e]+:.*|[ \t]+[^ \t].*")
 _FIELD_START = re.compile(rb"[\x21-\x39\x3b-\x7e]+:")
 # A line that is no continuation, so may start a field.
 _UNFOLDED_LINE = re.compile(rb"(?:^|\n)[^ \t]")
-_BOUNDARY_VALUE = re.compile(rb'boundary\s*=\s*(?:"([^"]*)"|([^";\s]+))')
+# A ``boundary`` parameter: the mark of its RFC 2231 form, then its value,
+# quoted (the quote may be left open) or not, or the comment before it.
+_BOUNDARY_VALUE = re.compile(
+    rb'boundary(\*[0-9*]*)?\s*=\s*(?:"([^"\r\n]*)|(\(|[^";(\s]+))'
+)
 
 
 class PartSection(NamedTuple):
@@ -374,19 +388,33 @@ def part_section(
     )
 
 
+def first_lines(body: bytes, start: int, end: int) -> bytes:
+    """The lines of the part ``body[start:end]`` up to its first empty one,
+    which a lenient reader takes for its header section."""
+    empty = _EMPTY_LINE.search(body, start, end)
+    return body[start : empty.start() if empty else end]
+
+
+def names_composite(body: bytes, start: int, end: int) -> bool:
+    """Whether ``first_lines`` name a multipart or a message."""
+    section = first_lines(body, start, end).lower()
+    return b"multipart" in section or b"message" in section
+
+
 def names_boundary_of(
     body: bytes, start: int, end: int, boundaries: tuple[bytes, ...]
 ) -> bool:
-    """Whether the lines of the part ``body[start:end]`` up to its first
-    empty one, which a lenient reader takes for its header section, name a
-    multipart, and the part holds a boundary that is, begins or begins
-    with one of ``boundaries`` (lowercased): its own, or one of a multipart
-    in it, which that reader splits too."""
-    empty = _EMPTY_LINE.search(body, start, end)
-    if b"multipart" not in body[start : empty.start() if empty else end].lower():
-        return False
+    """Whether the part ``body[start:end]`` holds a boundary that is,
+    begins or begins with one of ``boundaries`` (lowercased): its own, or
+    one of a multipart in it. Or whether it may: a boundary is in RFC 2231
+    form, holds an encoded word, or follows a comment."""
     part = body[start:end].lower()
-    values = {quoted or token for quoted, token in _BOUNDARY_VALUE.findall(part)}
+    values = set()
+    for extended, quoted, token in _BOUNDARY_VALUE.findall(part):
+        value = quoted or token
+        if extended or value == b"(" or b"=?" in value:
+            return True
+        values.add(value.replace(b"\\", b""))
     return any(
         value.startswith(other) or other.startswith(value)
         for value in values - {b""}
@@ -420,9 +448,9 @@ _BAD_QP = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r?\n)|\r(?!\n)")
 def decode_base64(data: bytes, partial: bool = False) -> bytes | None:
     """A decoded base64 body, up to its first ``=`` (RFC 2045 §6.8: the
     end of the data), what is not of the alphabet skipped. Every decoder
-    reads that much alike; past it, some stop (Perl's MIME::Base64, so
-    SpamAssassin), others go on, each its own way. The MPA's rspamd stops
-    there too (rspamd-base64-padding.patch). None when the data before it
+    reads that much alike; past it, some stop (Perl's MIME::Base64,
+    rspamd with ``rspamd-base64-padding.patch``), others go on (a stock
+    rspamd, mail-parser), each its own way. None when the data before it
     ends in a group of one character, or of two or three with no ``=``
     after: decoders read the bits left otherwise. With ``partial``, the
     bytes before that group instead."""

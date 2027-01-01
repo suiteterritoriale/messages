@@ -274,6 +274,10 @@ and this project adheres to
 - An API key whose `expires_at` cannot be read (anything but a date, absent,
   `null` or `""`) is refused as expired instead of never expiring, and
   `expires_at` is validated on write
+- Replies to messages with a long message id (Exchange's) stay in their thread
+  in other mail clients
+- The end of a long accented subject or display name is no longer lost for some
+  readers, nor the text of a sent message holding a control character
 - Migration `0042` clamps the dates already stored to the range above
 
   _⚠️ Run `search_reindex --all --from-date <day before the upgrade>` after
