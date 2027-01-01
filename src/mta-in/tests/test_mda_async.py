@@ -664,6 +664,22 @@ async def test_breaker_reads_closed_once_the_cooldown_lapses_without_traffic():
 
 
 @pytest.mark.asyncio
+async def test_breaker_read_while_a_success_closes_it():
+    """A scrape runs in its own thread, so the breaker can close during a read."""
+    client, clock = _new_client(threshold=1, cooldown=30)
+    client._client = _StubAsyncClient([_resp(503, b"{}")])
+    await client.check_recipient("a@example.com")
+
+    def close_meanwhile():
+        client._open_until = None
+        return clock.now
+
+    client._clock = close_meanwhile
+    assert client.breaker_is_open() is True
+    assert client.breaker_is_open() is False
+
+
+@pytest.mark.asyncio
 async def test_an_error_page_that_is_not_utf8_is_an_ordinary_failure():
     """A proxy's latin-1 502 page used to raise out of the call: the session
     got 421 and a traceback, and the breaker never saw the failure."""

@@ -270,9 +270,11 @@ class MDAClient:
         a stored value would keep reading 1 after the cooldown of an idle
         process, with no call to clear it.
         """
-        if self._open_until is None:
+        # Read once: scrapes run in another thread.
+        open_until = self._open_until
+        if open_until is None:
             return False
-        return self._clock() < self._open_until or self._probing
+        return self._clock() < open_until or self._probing
 
     def _record_failure(self, probe: bool, generation: int) -> None:
         """Count a failed call.

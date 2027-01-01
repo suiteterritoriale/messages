@@ -251,7 +251,9 @@ def test_an_accepted_address_is_one_mailbox_to_the_backend(address, options):
         except AddressError:
             continue
         # "" is the null sender: no mailbox at all, and never a recipient.
-        assert clean == "" or is_valid_addr_spec(clean), clean
+        # "=?" and "?=" are refused in a header, where they may start or end
+        # an encoded-word. An envelope has none.
+        assert clean == "" or is_valid_addr_spec(clean.replace("?", "_")), clean
 
 
 @settings(**fuzz_settings())
