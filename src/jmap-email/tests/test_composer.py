@@ -3356,6 +3356,16 @@ class TestAddressInjectionViaCompose:
         reparsed = parse_email(raw)
         assert [a["email"] for a in reparsed["to"]] == ["a@b.co"]
 
+    @pytest.mark.parametrize(
+        ("name", "written"),
+        [
+            ("=?utf-8?b?IkFsaWNlIg==?=", r'"\"Alice\"" <a@b.co>'),
+            ('"Alice"', '"Alice" <a@b.co>'),
+        ],
+    )
+    def test_a_quote_in_an_encoded_word_is_part_of_the_name(self, name, written):
+        assert format_address(name, "a@b.co") == written
+
     def test_comma_in_addr_spec_is_refused(self):
         """One ``email`` value, one mailbox — never two."""
         with pytest.raises(InvalidAddressError):
@@ -4185,6 +4195,33 @@ class TestAdversarialComplexityAndShapes:
         ).encode()
         start = time.perf_counter()
         parse_email(raw)
+        assert time.perf_counter() - start < 5.0
+
+    def test_folds_in_a_multipart_content_type_are_not_quadratic(self):
+        """Looking for a fold before a "=" or "/" started over at each line:
+        one header took over 20 s."""
+        raw = (
+            b"From: a@b.co\r\nContent-Type: multipart/mixed; boundary=b;"
+            + b"\r\n " * 33_000
+            + b"x=y\r\n\r\n--b\r\n\r\nx\r\n--b--\r\n"
+        )
+        start = time.perf_counter()
+        parsed = parse_email(raw)
+        assert time.perf_counter() - start < 5.0
+        assert [v["value"].strip() for v in parsed["bodyValues"].values()] == ["x"]
+
+    def test_spaces_in_a_display_name_are_not_quadratic(self):
+        """Looking for an empty encoded-word started over at each space."""
+        start = time.perf_counter()
+        compose_email(
+            {
+                "from": [{"email": "a@b.co"}],
+                "to": [{"name": "a" + " " * 120_000 + "b", "email": "a@b.co"}],
+                "sentAt": "2026-01-01T00:00:00Z",
+                "subject": "s",
+                "textBody": [{"partId": "1", "type": "text/plain", "content": "x"}],
+            }
+        )
         assert time.perf_counter() - start < 5.0
 
     @pytest.mark.parametrize(

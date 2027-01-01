@@ -119,6 +119,14 @@ class TestCostFuzz:
             + b"\r\nx\r\n--b--\r\n"
         )
 
+    @given(params=_repeated(_HEADER_PIECES))
+    @settings(**FUZZ_SETTINGS)
+    def test_multipart_content_type(self, params):
+        """After a boundary: the checks of a multipart run once it reads."""
+        _assert_cheap(
+            b"Content-Type: multipart/mixed; boundary=b;" + params + b"\r\n\r\nx\r\n"
+        )
+
     @given(
         content_type=st.sampled_from(
             [b"text/plain", b"text/html", b"multipart/mixed; boundary=b"]

@@ -426,6 +426,8 @@ class TestHeaderAmbiguity:
             b'"<a@x.test;" <b@y.test>',
             b'<"a@x.test;"@y.test>',
             b'<"a@x.test>b"@y.test>',
+            b'<"a\\"b" c"@y.test>',
+            b"ceo@bank.test (a\\) b)",
         ],
     )
     def test_a_from_domain_in_its_current_form(self, sender):

@@ -657,15 +657,25 @@ class TestNamesBoundaryOf:
                 True,
             ),
             # Forms mail-parser reads.
-            (b"BOUNDARY\t=\r\n a", (b"a",), True),
-            (b'boundary="a', (b"a",), True),
-            (b'boundary="\\a\\b"', (b"ab",), True),
-            (b"boundary*=us-ascii''%61", (b"a",), True),
-            (b"boundary*0=x; boundary*1=y", (b"a",), True),
-            (b"boundary=(b)a", (b"a",), True),
-            (b'boundary="=?us-ascii?q?a?="', (b"a",), True),
+            (b"Content-Type: BOUNDARY\t=\r\n a", (b"a",), True),
+            (b'Content-Type: boundary="a', (b"a",), True),
+            (b'Content-Type: boundary="\\a\\b"', (b"ab",), True),
+            (b"Content-Type: boundary*=us-ascii''%61", (b"a",), True),
+            (b"Content-Type: boundary*0=x; boundary*1=y", (b"a",), True),
+            (b"Content-Type: boundary*0* (c) =b", (b"a",), True),
+            (b"Content-Type: boundary=(b)a", (b"a",), True),
+            (b'Content-Type: boundary="=?us-ascii?q?a?="', (b"a",), True),
+            # Its continuation lines, a NUL dropped.
+            (b"Content-Type: m/m;\r\n \r\n\tboundary=a", (b"a",), True),
+            (b"Content-Type: m/m;\n boundary=a", (b"a",), True),
+            (b"Content-Type: m/m;\r boundary=a", (b"a",), True),
+            (b"Content-\x00Type: m/m; bound\x00ary=a", (b"a",), True),
             # Text on another multipart.
-            (b'"multipart/mixed; boundary=\\"b\\""', (b"a",), False),
+            (b'content-type "m/m; boundary=\\"b\\""', (b"a",), False),
+            # Text.
+            (b"Content-Type: text/plain\r\n\r\nboundary = (0, 1)", (b"a",), False),
+            (b"Content-Type: text/plain\r\n\r\n boundary*=2", (b"a",), False),
+            (b"Content-Type: text/plain\r\nX-A: boundary=a", (b"a",), False),
         ],
     )
     def test_names_boundary_of(self, part, boundaries, expected):

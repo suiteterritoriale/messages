@@ -310,10 +310,14 @@ _HEADER_LINE = re.compile(rb"[\x21-\x39\x3b-\x7e]+:.*|[ \t]+[^ \t].*")
 _FIELD_START = re.compile(rb"[\x21-\x39\x3b-\x7e]+:")
 # A line that is no continuation, so may start a field.
 _UNFOLDED_LINE = re.compile(rb"(?:^|\n)[^ \t]")
-# A ``boundary`` parameter: the mark of its RFC 2231 form, then its value,
+# A ``Content-Type`` and the lines continuing it, wherever it is.
+_CONTENT_TYPE_LINES = re.compile(
+    rb"content-type[^\r\n]*+(?:(?:\r*\n|\r)[ \t\f\v][^\r\n]*+)*+"
+)
+# A ``boundary`` parameter: the mark of its RFC 2231 form, or its value,
 # quoted (the quote may be left open) or not, or the comment before it.
 _BOUNDARY_VALUE = re.compile(
-    rb'boundary(\*[0-9*]*)?\s*=\s*(?:"([^"\r\n]*)|(\(|[^";(\s]+))'
+    rb'boundary(?:(\*)|\s*=\s*(?:"([^"\r\n]*)|(\(|[^";(\s]+)))'
 )
 
 
@@ -407,14 +411,16 @@ def names_boundary_of(
     """Whether the part ``body[start:end]`` holds a boundary that is,
     begins or begins with one of ``boundaries`` (lowercased): its own, or
     one of a multipart in it. Or whether it may: a boundary is in RFC 2231
-    form, holds an encoded word, or follows a comment."""
-    part = body[start:end].lower()
+    form, holds an encoded word, or follows a comment. Only after a
+    ``Content-Type``: a text may say ``boundary = (0, 1)``."""
+    part = body[start:end].lower().replace(b"\x00", b"")
     values = set()
-    for extended, quoted, token in _BOUNDARY_VALUE.findall(part):
-        value = quoted or token
-        if extended or value == b"(" or b"=?" in value:
-            return True
-        values.add(value.replace(b"\\", b""))
+    for field in _CONTENT_TYPE_LINES.findall(part):
+        for extended, quoted, token in _BOUNDARY_VALUE.findall(field):
+            value = quoted or token
+            if extended or value == b"(" or b"=?" in value:
+                return True
+            values.add(value.replace(b"\\", b""))
     return any(
         value.startswith(other) or other.startswith(value)
         for value in values - {b""}

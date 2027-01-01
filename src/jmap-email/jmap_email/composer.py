@@ -81,8 +81,10 @@ _HEADER_FACTORY.map_to_type("references", _MessageIdsHeader)
 _HEADER_FACTORY.map_to_type("content-id", _MessageIdsHeader)
 
 # An empty encoded-word and the white space before it, unless it ends the
-# header.
-_EMPTY_ENCODED_WORD_RE = re.compile(rb"(?:\r\n)?[ \t]+=\?utf-8\?q\?\?=(?=\r\n[ \t])")
+# header. The lookbehind keeps this linear on a header full of spaces.
+_EMPTY_ENCODED_WORD_RE = re.compile(
+    rb"(?:\r\n)?(?<![ \t])[ \t]+=\?utf-8\?q\?\?=(?=\r\n[ \t])"
+)
 
 
 class _ComposePolicy(EmailPolicy):
@@ -315,6 +317,8 @@ def format_address(name: str, email: str) -> str:
     # not be the thing that mints a second mailbox.
     if not is_valid_addr_spec(email):
         return ""
+    # A quote an encoded-word holds is a character of the name, not syntax.
+    starts_quoted = _sanitize_header_value(name or "").startswith('"')
     name = _header_text(name or "")
     # The stdlib may fold a name of white space only (a no-break space) and
     # the address after it into one encoded-word: the recipient is lost.
@@ -335,6 +339,7 @@ def format_address(name: str, email: str) -> str:
     # the quoting side rather than the encoded-word side.
     already_quoted = (
         len(name) >= 2
+        and starts_quoted
         and name.startswith('"')
         and name.endswith('"')
         and _is_terminated_quoted_string(name)

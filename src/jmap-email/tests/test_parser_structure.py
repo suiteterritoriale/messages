@@ -1019,6 +1019,27 @@ class TestBoundaryReuseDefence:
         assert ("BoundaryReuseAmbiguousStructure" in defects) is reused
         assert bool(parsed["attachments"]) is not reused
 
+    @pytest.mark.parametrize(
+        "text", [b"boundary = (0, 1)", b"boundary*=2", b"boundary=X is the edge"]
+    )
+    def test_the_text_of_a_carried_message_is_no_reuse(self, text):
+        raw_email = (
+            b"From: a@b.co\r\n"
+            b"Content-Type: multipart/mixed; boundary=X\r\n\r\n"
+            b"--X\r\n\r\n"
+            b"note\r\n"
+            b"--X\r\n"
+            b"Content-Type: message/rfc822\r\n\r\n"
+            b"From: c@d.co\r\n"
+            b"Content-Type: text/plain\r\n\r\n" + text + b"\r\n"
+            b"--X--\r\n"
+        )
+        parsed = parse_email(raw_email, extensions=True)
+        assert parsed is not None
+        assert "BoundaryReuseAmbiguousStructure" not in parsed["_ext"]["defects"]
+        assert [v["value"] for v in parsed["bodyValues"].values()] == ["note"]
+        assert len(parsed["attachments"]) == 1
+
     def test_defects_records_the_signal_when_caller_asks(self):
         """``BoundaryReuseAmbiguousStructure`` is emitted into the
         defects channel so a programmatic consumer can flag the

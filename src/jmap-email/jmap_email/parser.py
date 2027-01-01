@@ -204,7 +204,8 @@ def _disposition(part: _Part) -> dispositions.Disposition:
 
 
 _QUOTED_VALUE_RE = re.compile(r'"(?:[^"\\]|\\.)*"', re.DOTALL)
-_FOLD_IN_TYPE_OR_PARAM_RE = re.compile(r"/[ \t]*[\r\n]|[\r\n][ \t\r\n]*[/=]")
+# From the last line break only: linear on a value full of folds.
+_FOLD_IN_TYPE_OR_PARAM_RE = re.compile(r"/[ \t]*[\r\n]|[\r\n][ \t]*[/=]")
 # Far more than mailers write.
 _MAX_MULTIPART_PARAMS = 100
 
