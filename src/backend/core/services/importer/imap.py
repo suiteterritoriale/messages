@@ -52,7 +52,7 @@ UNSELECTABLE_FOLDER_ATTRIBUTES = frozenset({"\\noselect", "\\nonexistent"})
 # The last two are captured as escaped in a quoted string.
 # https://www.rfc-editor.org/info/rfc9051/#section-7.3.1-13
 FOLDER_LINE_PATTERN = re.compile(
-    r'\s*\((?P<attributes>[^)]*)\)\s*(?:NIL|"(?P<delimiter>\\?[^"])")\s*'
+    r'\s*\((?P<attributes>[^)]*)\)\s*(?:NIL|"(?P<delimiter>\\.|[^"])")\s*'
     r'(?:"(?P<quoted>(?:[^"\\]|\\.)+)"|(?P<atom>[^"\s].*))',
     re.IGNORECASE | re.DOTALL,
 )

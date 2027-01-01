@@ -1479,15 +1479,17 @@ class TestWebpushSender:
         """The endpoint is the client's choice: its body may have any length."""
         _configure_webpush(settings)
         ch = self._web_channel()
-        response = mock.Mock(status_code=201)
+        # Without ``content``, ``text`` or ``iter_content``: reading one fails.
+        response = mock.Mock(spec=["status_code", "close"], status_code=201)
         session = _ssrf_session_returning(response)
         with (
             mock.patch.object(push.webpush, "_load_vapid", return_value=_vapid_mock()),
             mock.patch("http_ece.encrypt", return_value=b"ciphertext"),
             mock.patch.object(push.webpush, "SSRFSafeSession", return_value=session),
         ):
-            push.send_webpush(_items(ch), "t-1")
+            result = push.send_webpush(_items(ch), "t-1")
 
+        assert result.delivered == 1
         assert session.post.call_args.kwargs["stream"] is True
         response.close.assert_called_once_with()
 

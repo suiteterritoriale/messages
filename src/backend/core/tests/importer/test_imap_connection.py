@@ -215,8 +215,11 @@ class TestImapFolderHelpers:
         [
             ('() "." "Archive.Label.Sous Label"', "Archive/Label/Sous Label"),
             ('() "." INBOX.Archive.Envoy&AOk-s', "INBOX/Archive/Envoyés"),
-            # Quoted strings escape the backslash, in the delimiter and the name.
+            # Quoted strings escape these two, in the delimiter and the name.
             ('() "\\\\" "Archive\\\\Label"', "Archive/Label"),
+            ('() "\\"" "Archive\\"Label"', "Archive/Label"),
+            # A server that forgets to
+            ('() "\\" "Archive"', "Archive"),
             # Decoded before splitting: "-" also closes the UTF-7 sequences.
             ('() "-" "Parent-&AMk-t&AOk-"', "Parent/Été"),
             # Only the delimiter splits: a dot is part of the name elsewhere.

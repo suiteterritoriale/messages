@@ -301,7 +301,7 @@ class TestBlobAPI:
         # Should be denied
         assert response.status_code == status.HTTP_403_FORBIDDEN
 
-    @pytest.mark.parametrize("mailbox_id", [str(uuid.uuid4()), "not-a-uuid"])
+    @pytest.mark.parametrize("mailbox_id", [str(uuid.UUID(int=0)), "not-a-uuid"])
     def test_upload_unknown_mailbox(self, api_client, mailbox_id):
         """An unknown or malformed mailbox id gives a 404."""
         client, _ = api_client

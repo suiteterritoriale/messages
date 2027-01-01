@@ -310,8 +310,8 @@ and this project adheres to
 - A thread comment can no longer reference a message of another thread
 - The submit API refuses a recipient address too long to store, instead of
   accepting the message without that recipient
-- Archived threads no longer stay at the top of the Starred view: threads are
-  sorted by the date shown
+- Archived threads no longer stay at the top of "All messages" with the Starred
+  filter: threads are sorted by the date shown
 - Creating or updating a label ignores the threads its mailbox has no access to
 - With web threads (off by default), a channel could be read with its secrets
   still encrypted, and saved so

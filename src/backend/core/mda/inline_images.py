@@ -23,10 +23,13 @@ from core.services.attachments import guess_mime_extension
 
 logger = logging.getLogger(__name__)
 
-# Matches src="data:<mime>;base64,<data>" in HTML img tags. Not past a "<", or
-# the time is quadratic on many unclosed tags.
+# The inside of an img tag. Not past the next "<img", or the time is quadratic on
+# many unclosed tags. Another "<" may be in an attribute, such as alt="a < b".
+_IN_IMG_TAG = r"[^<>]*(?:<(?!img\b)[^<>]*)*"
+
+# Matches src="data:<mime>;base64,<data>" in HTML img tags
 _HTML_BASE64_IMG_RE = re.compile(
-    r'(<img\b[^<>]*\bsrc=["\'])data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(["\'][^<>]*>)'
+    rf'(<img\b{_IN_IMG_TAG}\bsrc=["\'])data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)(["\']{_IN_IMG_TAG}>)'
 )
 
 # Matches ![alt](data:<mime>;base64,<data>) in markdown text. The alt text has

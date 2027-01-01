@@ -925,10 +925,11 @@ def test_has_uid_does_not_read_another_property():
 
 def test_an_answer_too_large_is_refused_before_it_is_all_read():
     service = CalDAVService(url="http://caldav.example/")
-    raw = io.BytesIO(b"x" * 1_000_000)
+    body = io.BytesIO(b"x" * 1_000_000)
     response = requests.Response()
     response.status_code = 200
-    response.raw = raw
+    response.raw = mock.Mock(spec=["read", "close"])
+    response.raw.read.side_effect = body.read
     with (
         mock.patch("core.services.calendar.service.MAX_RESPONSE_BYTES", 100_000),
         mock.patch("requests.Session.request", return_value=response) as request,
@@ -938,6 +939,8 @@ def test_an_answer_too_large_is_refused_before_it_is_all_read():
 
     # Without it, Requests reads the whole body itself.
     assert request.call_args.kwargs["stream"] is True
+    assert body.tell() < 200_000
+    response.raw.close.assert_called_once_with()
 
 
 def test_get_resource_reads_utf8_without_a_charset():

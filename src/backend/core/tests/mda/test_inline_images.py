@@ -49,6 +49,14 @@ class TestExtractFromHtml:
         assert f'src="cid:{images[0]["cid"]}"' in result_html
         assert "data:image" not in result_html
 
+    @pytest.mark.parametrize("tag", ['<img alt="a < b" {}>', '<img {} alt="a < b">'])
+    def test_less_than_sign_in_an_attribute(self, tag):
+        html = tag.format(f'src="data:image/png;base64,{_1PX_PNG_B64}"')
+        result_html, images = extract_inline_images_html(html)
+
+        assert len(images) == 1
+        assert result_html == tag.format(f'src="cid:{images[0]["cid"]}"')
+
     def test_multiple_images_get_distinct_cids(self):
         html = (
             f'<img src="data:image/png;base64,{_1PX_PNG_B64}">'
