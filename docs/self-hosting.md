@@ -243,6 +243,47 @@ They share the memory of the application, loaded once before they start. So a `H
 - **Technical Domain**: Secure DNS records for your technical domain
 - **Environment Files**: Never commit production secrets
 
+### Changing the Encryption Keys
+
+`DJANGO_SECRET_KEY` and `SALT_KEY` together encrypt the DKIM private keys and
+the secrets of the channels in the database. A value stays encrypted with the
+keys of the day it was saved, so the previous key must stay configured until
+every value is encrypted again. The blobs and the OIDC refresh tokens have their
+own keys.
+
+To change `DJANGO_SECRET_KEY` without downtime:
+
+1. Deploy with the new key in `DJANGO_SECRET_KEY_FALLBACKS`, so that every
+   process can read it.
+2. Deploy with the two swapped: the new key in `DJANGO_SECRET_KEY`, the previous
+   one in `DJANGO_SECRET_KEY_FALLBACKS`.
+3. Once no web or worker process of step 1 is left, encrypt the values again. It
+   can run while the app does:
+
+   ```bash
+   python manage.py reencrypt_fields
+   ```
+
+4. Check that nothing needs the previous key any more: every line must say
+   `0 to encrypt again, 0 unreadable`.
+
+   ```bash
+   python manage.py reencrypt_fields --dry-run
+   ```
+
+5. Deploy without the previous key. This also ends the sessions opened before
+   step 2 and not used since.
+
+To change `SALT_KEY`, the steps are the same with a single list, whose first key
+encrypts: `old,new` in step 1, `new,old` in step 2, then `new`.
+
+- **Keep the previous key in a safe place**: an older database backup needs it.
+- **If a value is unreadable**, no configured key decrypts it. It is left as it
+  is, and is readable again once its key is back in the list.
+- **If a key leaked**, encrypting again is not enough: whoever has it and a copy
+  of the database reads the secrets of that copy. Replace those too: DKIM keys,
+  webhook secrets, IMAP and CalDAV passwords.
+
 ### IP Reputation Management
 
 **Monitoring:**

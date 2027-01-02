@@ -154,9 +154,8 @@ def session_hash(session_key: str) -> str:
 def _channel_settings(channel: models.Channel) -> dict | None:
     """Return the channel's decrypted settings dict, or ``None`` if unreadable.
 
-    ``encrypted_settings`` normally decrypts to a dict, but after a Fernet key
-    rotation that leaves a row undecryptable, ``EncryptedJSONField.to_python``
-    swallows the ``InvalidToken`` and hands back the *raw JSON string* instead.
+    ``encrypted_settings`` normally decrypts to a dict, but when no key decrypts
+    it, it is an ``UnreadableValue``: the *raw JSON string*.
     Reading it as a dict then raises ``AttributeError`` — a PERMANENT failure
     (it repeats identically on every retry). Collapsing that to ``None`` here
     gives all three senders one uniform contract: an unreadable device is

@@ -38,7 +38,7 @@ Variables holding a secret can also be read from a file, which suits Docker/Kube
 
 | Area | Variables accepting a `_FILE` suffix |
 |------|--------------------------------------|
-| Django | `DJANGO_SECRET_KEY`, `DJANGO_SERVER_TO_SERVER_API_TOKENS` |
+| Django | `DJANGO_SECRET_KEY`, `DJANGO_SECRET_KEY_FALLBACKS`, `DJANGO_SERVER_TO_SERVER_API_TOKENS` |
 | Database, cache, broker & search | `DB_PASSWORD`, `REDIS_URL`, `CELERY_BROKER_URL`, `OPENSEARCH_URL` |
 | Object storage | `AWS_S3_ACCESS_KEY_ID`, `AWS_S3_SECRET_ACCESS_KEY`, `STORAGE_MESSAGE_IMPORTS_ACCESS_KEY`, `STORAGE_MESSAGE_IMPORTS_SECRET_KEY`, `STORAGE_MESSAGE_BLOBS_ACCESS_KEY`, `STORAGE_MESSAGE_BLOBS_SECRET_KEY`, `STORAGE_MESSAGE_EXPORTS_ACCESS_KEY`, `STORAGE_MESSAGE_EXPORTS_SECRET_KEY` |
 | Encryption keys | `SALT_KEY`, `MESSAGES_BLOBS_ENCRYPT_KEYS`, `OIDC_STORE_REFRESH_TOKEN_KEY` |
@@ -63,7 +63,8 @@ environment:
 | Variable | Default | Description | Required |
 |----------|---------|-------------|----------|
 | `DJANGO_CONFIGURATION` | `Development` | Django configuration class to use (Development, Production, Test, etc.) | Required |
-| `DJANGO_SECRET_KEY` | None | Secret key for cryptographic signing | Required |
+| `DJANGO_SECRET_KEY` | None | Secret key for cryptographic signing. With `SALT_KEY`, it also encrypts the DKIM private keys and the secrets of the channels: to change it, see [Changing the Encryption Keys](./self-hosting.md#changing-the-encryption-keys), or they become unreadable. | Required |
+| `DJANGO_SECRET_KEY_FALLBACKS` | `[]` | Comma-separated previous values of `DJANGO_SECRET_KEY`. They still decrypt, and still verify signatures such as those of sessions. Keep the previous key here until `python manage.py reencrypt_fields` has run: see [Changing the Encryption Keys](./self-hosting.md#changing-the-encryption-keys). A key that holds a comma, or starts or ends with a space, cannot be listed. | Optional |
 | `DJANGO_ALLOWED_HOSTS` | `[]` | List of allowed hostnames | Required |
 | `DJANGO_SETTINGS_MODULE` | `messages.settings` | Django settings module | Required |
 | `DJANGO_SUPERUSER_PASSWORD` | `admin` | Default superuser password for development | Dev |
@@ -374,7 +375,7 @@ gitignored `src/frontend/android/keystore.properties`, never in
 | `ALLOWED_HOSTS` | `[]` | Django host/domain allow-list setting (`settings.ALLOWED_HOSTS`). In the Base/Production configurations it is populated from the `DJANGO_ALLOWED_HOSTS` env var (see above); the Development configuration hardcodes `["*"]`. The `bucket_cors` management command also reads it to build S3 CORS origins. | Optional |
 | `DJANGO_SERVER_TO_SERVER_API_TOKENS` | `[]` | Comma-separated API tokens for server-to-server auth | Optional |
 | `SSRF_ALLOWED_HOSTS` | `[]` | Comma-separated list of exact, case-insensitive hostnames that bypass the SSRF private/internal-IP checks (webhook URLs, image proxy, IMAP, CalDAV). Use only for trusted destinations that resolve to a private address from inside the platform network (e.g. app-to-app traffic on an internal overlay). Each entry is a deliberate hole in the SSRF protection — keep the list as narrow as possible. | Optional |
-| `SALT_KEY` | `[]` | Key(s) for Django Fernet-encrypted model fields. Accepts a comma-separated list for rotation (`new_key,old_key`); the first is used to encrypt, all are tried to decrypt. | Optional |
+| `SALT_KEY` | `[]` | Key(s) that encrypt the DKIM private keys and the secrets of the channels, with `DJANGO_SECRET_KEY`. Accepts a comma-separated list for rotation (`new_key,old_key`); the first is used to encrypt, all are tried to decrypt. To change it, see [Changing the Encryption Keys](./self-hosting.md#changing-the-encryption-keys). Without it, neither can be saved or read. | Required |
 
 ## Monitoring & Observability
 

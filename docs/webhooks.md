@@ -201,8 +201,10 @@ webhook discards a message is by **explicitly** returning
 [JSON action body](#json-action-body)). Other failures split two ways:
 
 * A **transient** failure — a `4xx`/`5xx`, a timeout, a connection error,
-  a receiver that is temporarily down — is held for **RETRY** and re-fired
-  by the sweep until it recovers (bounded by the deferral window).
+  a receiver that is temporarily down, a secret that `SALT_KEY` and
+  `DJANGO_SECRET_KEY` no longer decrypt (logged as an `ERROR`) — is held for
+  **RETRY** and re-fired by the sweep until it recovers (bounded by the
+  deferral window).
 * A **config** failure that waiting cannot fix — the URL is refused by the
   [SSRF guard](#security-notes) (resolves to an internal address, or won't
   resolve), or the channel is missing its secret / url / auth_method —
@@ -225,6 +227,7 @@ trade against stalling all inbound; the `ERROR` log is your signal to fix it.
 | HTTP `2xx` + `{"action": "drop"}`               | DROP            | The **only** path to DROP — the receiver deliberately discards the email.    |
 | HTTP `2xx` + other JSON action body             | see below       | Body parsed for `action` / `is_spam` / `add_labels`; default is CONTINUE.    |
 | Any non-2xx (`4xx`/`5xx`/`3xx`), timeout, conn. | RETRY           | Transient — held, re-fired by the sweep, bounded by the deferral window.   |
+| Unreadable secret (wrong encryption key)        | RETRY + alert   | The right key brings it back. Held like the row above, `log.error`.          |
 | SSRF rejection (internal / unresolvable URL)    | CONTINUE + alert | Config error retry can't fix; deliver past it, `log.error`. URL never dialed.|
 | Missing secret / url / auth_method (misconfig)  | CONTINUE + alert | Non-DRF misconfig retry can't fix; deliver past it, `log.error`.             |
 

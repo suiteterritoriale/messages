@@ -22,6 +22,7 @@ from celery.utils.log import get_task_logger
 from jmap_email import parse_email, single_from_address
 
 from core import models
+from core.fields import UnreadableValue
 from core.mda.addresses import normalize_address
 from core.services.ssrf import SSRFValidationError, validate_hostname
 from core.utils import ThreadReindexDeferrer, ThreadStatsUpdateDeferrer
@@ -725,10 +726,13 @@ def uid_fetch_message(imap_connection, uid: int) -> tuple[list[str], bytes | Non
 
 
 def _imap_credentials(channel: models.Channel) -> dict[str, Any]:
+    if isinstance(channel.encrypted_settings, UnreadableValue):
+        # The right key brings them back: do not stop a continuous import.
+        raise TransientImportError("The stored credentials cannot be decrypted")
     creds = (channel.encrypted_settings or {}).get("imap")
     if not creds:
         raise ValueError(f"IMAP import channel {channel.id} has no stored credentials")
-    # EncryptedJSONField (TextField-backed) round-trips every value as a STRING,
+    # The encrypted field round-trips every value as a STRING,
     # so ``imap_port`` comes back as "993" and ``use_ssl`` as "False" (which is
     # truthy!). Coerce them back to int/bool or the connection manager forces an
     # SSL handshake on a plaintext port / mis-detects STARTTLS.

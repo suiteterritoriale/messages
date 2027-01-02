@@ -65,8 +65,7 @@ class PrettyJSONWidget(forms.Textarea):
 
 
 # Apply pretty JSON widget globally to every ModelAdmin (in-house and
-# third-party). EncryptedJSONField inherits from TextField, not JSONField,
-# so encrypted columns are unaffected.
+# third-party). No form shows an encrypted JSON field, which it would apply to.
 admin.ModelAdmin.formfield_overrides = {
     **admin.ModelAdmin.formfield_overrides,
     JSONField: {"widget": PrettyJSONWidget},

@@ -2,7 +2,7 @@
 
 Single schema change for this PR.
 
-- Adds ``encrypted_settings`` (EncryptedJSONField) for per-type secrets.
+- Adds ``encrypted_settings`` (EncryptedJSONStringValuesField) for per-type secrets.
 - Adds ``user`` (FK to User, SET_NULL). Set on scope_level=user channels —
   the User the channel is bound to. Otherwise an optional creator-audit
   pointer (the user who created the row via DRF). May be NULL on any
@@ -21,9 +21,10 @@ Single schema change for this PR.
 """
 
 import django.db.models.deletion
-import encrypted_fields.fields
 from django.conf import settings
 from django.db import migrations, models
+
+import core.fields
 
 
 def backfill_scope_level(apps, schema_editor):
@@ -68,7 +69,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name="channel",
             name="encrypted_settings",
-            field=encrypted_fields.fields.EncryptedJSONField(
+            field=core.fields.EncryptedJSONStringValuesField(
                 blank=True,
                 default=dict,
                 help_text="Encrypted channel settings (e.g., app-specific passwords)",

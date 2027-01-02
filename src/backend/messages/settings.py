@@ -391,6 +391,8 @@ class Base(Configuration):
     # Security
     ALLOWED_HOSTS = values.ListValue([])
     SECRET_KEY = SecretFileValue(None)
+    # Previous values of SECRET_KEY, which also encrypts the fields of core.fields
+    SECRET_KEY_FALLBACKS = SecretFileListValue([])
     SERVER_TO_SERVER_API_TOKENS = SecretFileListValue([])
 
     # SSRF allowlist: hostnames that bypass the private/internal-IP checks in
@@ -907,7 +909,7 @@ class Base(Configuration):
         default=0, environ_name="MESSAGES_BLOBS_OFFLOAD_MIN_SIZE", environ_prefix=None
     )
 
-    # Django fernet encrypted fields settings
+    # Encrypts the fields of core.fields, with SECRET_KEY
     # Comma-separated for key rotation: SALT_KEY=new_key,old_key
     SALT_KEY = SecretFileListValue([], environ_name="SALT_KEY", environ_prefix=None)
 
@@ -2274,7 +2276,6 @@ class Test(Base):
 
     AWS_S3_DOMAIN_REPLACE = None
 
-    # Add a test encryption key for django-fernet-encrypted-fields
     SALT_KEY = ["test-salt-for-development-only"]
 
     FEATURE_MAILBOX_ADMIN_CHANNELS = ["api_key", "widget", "webhook"]

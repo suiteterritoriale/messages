@@ -18,6 +18,16 @@ and this project adheres to
 - `make test-keycloak-theme` runs the Playwright specs of the `lst-dsfr` theme
   against Keycloak alone
 - Enable passkeys in the dev realm
+- `DJANGO_SECRET_KEY_FALLBACKS` holds the previous values of
+  `DJANGO_SECRET_KEY`. Changing that key without it makes the DKIM private
+  keys and the secrets of the channels unreadable
+
+  _⚠️ Do not change `DJANGO_SECRET_KEY` while deploying this version, nor go
+  back to an older version after changing it: older versions ignore this
+  variable, and encrypt again the values they cannot read._
+- `python manage.py reencrypt_fields` encrypts these again after a change of
+  `DJANGO_SECRET_KEY` or `SALT_KEY`, and tells when the previous key can be
+  removed, see `docs/self-hosting.md`
 - Display a service message in a banner on top of the app, configured
   from the site configuration in the Django admin
 - Warn that an auto-reply is active for the selected mailbox with a banner
@@ -310,6 +320,10 @@ and this project adheres to
 - A thread comment can no longer reference a message of another thread
 - The submit API refuses a recipient address too long to store, instead of
   accepting the message without that recipient
+- A DKIM key or a channel saved while `SALT_KEY` or `DJANGO_SECRET_KEY` was
+  wrong was encrypted twice, and stayed unreadable with the right key. An
+  error is now logged when a value cannot be decrypted, and a blocking webhook
+  whose secret is unreadable holds the messages instead of being skipped
 - Archived threads no longer stay at the top of "All messages" with the Starred
   filter: threads are sorted by the date shown
 - Creating or updating a label ignores the threads its mailbox has no access to

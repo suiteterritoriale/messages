@@ -22,7 +22,7 @@ from django.contrib.auth import models as auth_models
 from django.contrib.auth.base_user import AbstractBaseUser
 from django.contrib.sites.models import Site
 from django.core import validators
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import connection, models, transaction
 from django.db.models import Case, Exists, F, Q, Value, When
 from django.db.models.fields import BooleanField
@@ -61,7 +61,11 @@ from core.enums import (
     thread_event_type_choices,
     user_event_type_choices,
 )
-from core.fields import EncryptedJSONField, EncryptedTextField
+from core.fields import (
+    EncryptedJSONStringValuesField,
+    EncryptedTextField,
+    UnreadableValue,
+)
 from core.mda.addresses import (
     AddrSpecValidator,
     address_domain,
@@ -596,7 +600,7 @@ class Channel(BaseModel):
         help_text="Mailbox that receives messages from this channel",
     )
 
-    encrypted_settings = EncryptedJSONField(
+    encrypted_settings = EncryptedJSONStringValuesField(
         "encrypted settings",
         default=dict,
         blank=True,
@@ -786,6 +790,13 @@ class Channel(BaseModel):
         after.
         """
         from core.enums import ChannelTypes  # pylint: disable=import-outside-toplevel
+
+        if isinstance(self.encrypted_settings, UnreadableValue):
+            # Replacing it would lose what the right key still decrypts, for a
+            # secret encrypted with the wrong one.
+            raise ImproperlyConfigured(
+                f"The secrets of channel {self.pk} cannot be decrypted."
+            )
 
         if self.type == ChannelTypes.API_KEY:
             plaintext = "msgk_" + secrets.token_urlsafe(32)
@@ -3568,6 +3579,8 @@ class DKIMKey(BaseModel):
 
     def get_private_key_bytes(self) -> bytes:
         """Get the private key as bytes."""
+        if isinstance(self.private_key, UnreadableValue):
+            raise ImproperlyConfigured(f"DKIM key {self.pk} cannot be decrypted.")
         return self.private_key.encode("utf-8")
 
     def get_dns_record_value(self) -> str:

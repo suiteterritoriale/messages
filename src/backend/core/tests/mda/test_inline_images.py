@@ -58,6 +58,15 @@ class TestExtractFromHtml:
         assert len(images) == 1
         assert result_html == tag.format(f'src="cid:{images[0]["cid"]}"')
 
+    def test_data_src_is_not_the_image(self):
+        other = 'data-src="data:image/png;base64,AAAA"'
+        html = f'<img {other} src="data:image/png;base64,{_1PX_PNG_B64}">'
+        result_html, images = extract_inline_images_html(html)
+
+        assert [image["content"] for image in images] == [_1PX_PNG]
+        assert result_html == f'<img {other} src="cid:{images[0]["cid"]}">'
+        assert extract_inline_images_html(f"<img {other}>") == (f"<img {other}>", [])
+
     def test_multiple_images_get_distinct_cids(self):
         html = (
             f'<img src="data:image/png;base64,{_1PX_PNG_B64}">'

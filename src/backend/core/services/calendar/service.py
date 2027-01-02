@@ -27,6 +27,7 @@ import requests
 from defusedxml.ElementTree import ParseError as DefusedParseError
 from icalendar.parser import Contentlines
 
+from core.fields import UnreadableValue
 from core.mda.addresses import ascii_lower
 from core.services.calendar.answer import (
     check_invitation,
@@ -1305,6 +1306,8 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         ``encrypted_settings`` so a DB read does not surface them.
         """
         settings = channel.settings or {}
+        if isinstance(channel.encrypted_settings, UnreadableValue):
+            raise ValueError("CalDAV channel has unreadable credentials.")
         secrets = channel.encrypted_settings or {}
         url = settings.get("url")
         if not url:

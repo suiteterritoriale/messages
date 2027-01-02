@@ -1189,8 +1189,8 @@ class TestApnsSender:
         assert "content-available" not in aps
 
     def test_unreadable_settings_are_skipped_not_transient(self, settings):
-        """A device whose ``encrypted_settings`` no longer decrypts (a Fernet
-        key rotation leaves ``to_python`` returning the raw JSON string) is a
+        """A device whose ``encrypted_settings`` no longer decrypts (the field
+        then gives the raw JSON string) is a
         PERMANENT failure, uniform across senders: skip it, never count a
         transient (no futile 5-retry loop) and never delete (the row self-heals
         when the device re-registers). The gateway is never even contacted."""

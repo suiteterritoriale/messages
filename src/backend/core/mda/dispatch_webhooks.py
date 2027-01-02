@@ -53,6 +53,7 @@ from jmap_email import parse_email
 from jmap_email.types import JmapEmail
 
 from core import enums, models
+from core.fields import UnreadableValue
 from core.mda.addresses import normalize_address
 from core.mda.inbound_pipeline import (
     DEFERRAL_MAX_AGE,
@@ -857,6 +858,12 @@ def _deliver_signed_webhook(
     out-of-band non-blocking task, so signing/SSRF/timeout/response
     handling can never drift between them.
     """
+    if isinstance(channel.encrypted_settings, UnreadableValue):
+        # Unlike a missing secret, the right key brings it back: a blocking
+        # webhook is not skipped meanwhile.
+        logger.error("Webhook channel %s has an unreadable secret", channel.id)
+        return _failure(blocking, Decision.RETRY)
+
     secret = (channel.encrypted_settings or {}).get("secret")
     if not secret:
         # The create path always mints a secret; a row without one is a

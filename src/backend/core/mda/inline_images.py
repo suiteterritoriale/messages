@@ -29,10 +29,11 @@ logger = logging.getLogger(__name__)
 _DATA_URL = r"data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/\n\r =]+)"
 
 # Matches src="data:<mime>;base64,<data>" in HTML img tags. Another "<" may be in
-# an attribute, such as alt="a < b".
+# an attribute, such as alt="a < b". data-src is another attribute.
+_SRC = r"(?<![\w-])src=[\"']"
 _HTML_BASE64_IMG_RE = re.compile(
-    r"(<img\b(?:(?!<img\b|\bsrc=[\"']data:image/[a-zA-Z0-9.+-]+;base64,)[^>])*+"
-    rf"src=[\"']){_DATA_URL}([\"'](?:(?!<img\b)[^>])*+>)"
+    rf"(<img\b(?:(?!<img\b|{_SRC}data:image/[a-zA-Z0-9.+-]+;base64,)[^>])*+"
+    rf"{_SRC}){_DATA_URL}([\"'](?:(?!<img\b)[^>])*+>)"
 )
 
 # Matches ![alt](data:<mime>;base64,<data>) in markdown text
