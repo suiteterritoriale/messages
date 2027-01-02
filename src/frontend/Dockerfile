@@ -24,9 +24,16 @@ RUN chmod g=u /etc/passwd
 # Run all npm commands as the user running the container.
 USER ${DOCKER_USER}
 
+# ---- Dev and tools services ----
+# scripts/with-packages.sh installs the packages when the container starts. The
+# lockfile is copied so that compose recreates the container when it changes.
+FROM frontend-dev-base AS frontend-dev
+
+COPY .npmrc package-lock.json /tmp/lockfile/
+
 # ---- Production dependency install (ONLY for the prod build below) ----
 # frontend-build runs `npm run build`, which needs node_modules present in the
-# image; the dev/tools services use the lean frontend-dev-base above instead.
+# image; the dev/tools services use the lean frontend-dev above instead.
 # .npmrc sets install-strategy=linked (symlinked/deduplicated node_modules).
 FROM frontend-dev-base AS frontend-deps
 

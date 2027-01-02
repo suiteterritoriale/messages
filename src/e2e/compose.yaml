@@ -126,12 +126,14 @@ services:
     extends:
       file: ../../compose.yaml
       service: frontend-base
+    entrypoint: ["sh", "scripts/with-packages.sh"]
     command: ["npm", "run", "dev"]
     env_file:
       - ../../deploy/env/frontend.defaults
       - ../../deploy/env/frontend.e2e
     volumes:
       - ../frontend/:/home/frontend/
+      - frontend-node-modules:/home/frontend/node_modules
     ports: !reset []
 
   # Service to proxy the Docker socket to the tools container
@@ -173,3 +175,9 @@ services:
     command: npm run test
     ports:
       - "8932:8932"
+
+volumes:
+  # Shared with the dev stack. `make install-frozen-front` creates it.
+  frontend-node-modules:
+    name: st-messages_frontend-node-modules
+    external: true

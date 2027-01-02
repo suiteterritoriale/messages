@@ -185,7 +185,7 @@ app?" is `isNativePlatform()` (`platform.ts`). `main.tsx` also tags
 | --- | --- |
 | App is blank | Dev stack down (`make start`), or on Android the tunnel dropped (`make mobile-android-reverse`) |
 | Requests fail after an emulator reboot | Tunnel dropped → `make mobile-android-reverse` |
-| Gradle / Xcode can't find a Capacitor plugin | Plugin paths point into `src/frontend/node_modules/.store/…` → `make install-frozen-front` then `make mobile-build` (see *Why the plugin paths* below) |
+| Gradle / Xcode can't find a Capacitor plugin | Plugin paths point into `src/frontend/node_modules/.store/…` → `make mobile-build` (see *Why the plugin paths* below) |
 | Login opens the browser and never comes back | `MOBILE_AUTH_SCHEME` mismatch between Vite and the native build (use the `make` targets, never a bare `./gradlew`), scheme missing from the backend `MOBILE_AUTH_CALLBACK_SCHEMES`, or not lowercase |
 | Second La Suite app asks for credentials again (Android) | Emulator without Play services → use a Google Play / Google APIs image |
 | Second La Suite app asks for credentials again (iOS) | IdP cookie is not persistent (tick "Remember me"), or the `eidas1` ACR mapping was removed from the dev realm |
@@ -197,12 +197,11 @@ app?" is `isNativePlatform()` (`platform.ts`). `main.tsx` also tags
 | OTA never triggers | By design in a hot-reload session; disable `MOBILE_DEV_SERVER_URL` to test it |
 | Push registration fails on the emulator | Same Play-services requirement as SSO |
 
-**Why the plugin paths.** The frontend dependencies live in
-`src/frontend/node_modules` **on the host**, installed by the container through
-the bind mount (`make bootstrap`, `make update`, …). Gradle and SPM resolve the
-Capacitor plugins through relative paths into that tree, so it is deliberately
-kept inside the bind mount rather than masked by a Docker volume (see
-`compose.yaml`). npm installs with `install-strategy=linked`
+**Why the plugin paths.** Gradle and SPM resolve the Capacitor plugins through
+relative paths into `src/frontend/node_modules` **on the host**. The dev stack
+keeps its packages in a Docker volume instead, so `make mobile-build` also
+installs them on the host, through the bind mount, the first time and when
+`package-lock.json` changed. npm installs with `install-strategy=linked`
 (`src/frontend/.npmrc`), so those paths point at
 `node_modules/.store/<pkg>@<ver>-<hash>/…`; the hash derives from the lockfile,
 so the committed paths are valid on any machine with the same
