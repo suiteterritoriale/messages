@@ -10,6 +10,7 @@ and this project adheres to
 
 ### Added
 
+- Document STARTTLS for pymta in the self-hosting guide
 - `WEB_THREADS` sets the threads of each web process (experimental, 1 by
   default), see `docs/self-hosting.md`
 - Support passkey sign-in in the `lst-dsfr` Keycloak theme (off by default)
