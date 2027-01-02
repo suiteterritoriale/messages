@@ -250,6 +250,11 @@ class TestImapFolderHelpers:
             (b"() NIL INBOX", '"INBOX"', "INBOX"),
             # Extended data (RFC 5258) after the name.
             (b'() "/" "a" ("CHILDINFO" ("SUBSCRIBED"))', '"a"', "a"),
+            (b'() "/" INBOX ("CHILDINFO" ("SUBSCRIBED"))', '"INBOX"', "INBOX"),
+            (b'() "/" a (CHILDINFO ("SUBSCRIBED"))', '"a"', "a"),
+            # Not valid without quotes, but sent by some servers.
+            (b'() "/" Sent Items', '"Sent Items"', "Sent Items"),
+            (b'() "/" Old (2020)', '"Old (2020)"', "Old (2020)"),
         ],
     )
     def test_folder_names_whatever_their_form(self, folder_info, quoted, label):

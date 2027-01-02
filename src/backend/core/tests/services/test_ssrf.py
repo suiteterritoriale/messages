@@ -420,7 +420,7 @@ class TestMalformedURLs:
     @patch("requests.adapters.HTTPAdapter.send")
     @patch("core.services.ssrf.socket.getaddrinfo")
     def test_location(self, mock_dns, mock_send, location):
-        """requests reads the Location of a redirect it does not follow."""
+        """A redirect to a malformed URL is not followed."""
         mock_dns.return_value = _addrinfo(PUBLIC_IP)
 
         def send(request, **_kwargs):
@@ -436,6 +436,32 @@ class TestMalformedURLs:
         with pytest.raises(requests.exceptions.InvalidURL):
             SSRFSafeSession().get("https://legit.com/", timeout=1)
         assert mock_send.call_count == 1
+
+    @patch("requests.adapters.HTTPAdapter.send")
+    @patch("core.services.ssrf.socket.getaddrinfo")
+    def test_the_body_of_a_redirect_is_not_read(self, mock_dns, mock_send):
+        """It has no limit. The accents of a Location are in UTF-8."""
+        mock_dns.return_value = _addrinfo(PUBLIC_IP)
+        responses = []
+
+        def send(request, **_kwargs):
+            response = requests.Response()
+            response.status_code = 200 if responses else 302
+            # As http.client reads it.
+            response.headers["Location"] = "/é".encode().decode("latin-1")
+            response.request = request
+            response.url = request.url
+            response.raw = MagicMock()
+            responses.append(response)
+            return response
+
+        mock_send.side_effect = send
+        response = SSRFSafeSession().get("https://legit.com/", timeout=1, stream=True)
+
+        assert response.request.path_url == "/%C3%A9"
+        assert len(responses) == 2
+        responses[0].raw.stream.assert_not_called()
+        responses[0].raw.close.assert_called_once_with()
 
     @patch("requests.adapters.HTTPAdapter.send")
     @patch("core.services.ssrf.socket.getaddrinfo")

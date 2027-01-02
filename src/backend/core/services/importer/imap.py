@@ -27,7 +27,7 @@ from core.mda.addresses import normalize_address
 from core.services.ssrf import SSRFValidationError, validate_hostname
 from core.utils import ThreadReindexDeferrer, ThreadStatsUpdateDeferrer
 
-from .channel import mark_started, record_progress
+from .channel import mark_started, record_progress, write_state
 from .utils import (
     FAILURE_ERROR,
     FLUSH_EVERY,
@@ -58,6 +58,9 @@ FOLDER_LINE_PATTERN = re.compile(
     r'(?:"(?P<quoted>(?:[^"\\]|\\.)++)"|(?P<atom>[^"\s].*))',
     re.IGNORECASE | re.DOTALL,
 )
+# The extended data that can follow a name (RFC 5258), as ("CHILDINFO" ("SUBSCRIBED")).
+# A name without quotes cannot hold a "(", but some servers send spaces in it.
+EXTENDED_DATA_PATTERN = re.compile(r'\s\("?[\w-]+"?\s\(')
 # The size imaplib leaves in front of a name sent as a literal.
 LITERAL_SIZE_PATTERN = re.compile(rb"\{\d+\}$")
 
@@ -364,7 +367,9 @@ def _parse_imap_folder_info(folder_info: str) -> tuple[str, str | None] | None:
     attributes = {a.lower() for a in match["attributes"].split()}
     if attributes & UNSELECTABLE_FOLDER_ATTRIBUTES:
         return None
-    folder_name = match["quoted"] or match["atom"].strip()
+    folder_name = (
+        match["quoted"] or EXTENDED_DATA_PATTERN.split(match["atom"], 1)[0].strip()
+    )
     if folder_name == "/":
         return None
     return folder_name, match["delimiter"]
@@ -727,7 +732,9 @@ def uid_fetch_message(imap_connection, uid: int) -> tuple[list[str], bytes | Non
 
 def _imap_credentials(channel: models.Channel) -> dict[str, Any]:
     if isinstance(channel.encrypted_settings, UnreadableValue):
-        # The right key brings them back: do not stop a continuous import.
+        # The right key brings them back, whenever it comes: forget the stuck
+        # runs, or too many of them stop the import for good.
+        write_state(channel.id, stuck_marker=None, stuck_count=0)
         raise TransientImportError("The stored credentials cannot be decrypted")
     creds = (channel.encrypted_settings or {}).get("imap")
     if not creds:

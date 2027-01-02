@@ -763,13 +763,30 @@ def test_an_import_goes_on_once_its_credentials_are_readable_again(settings):
         source_type=enums.ImportSource.IMAP.value,
         recipient=factories.MailboxFactory(),
         user=factories.UserFactory(),
-        imap_credentials={"username": "u", "password": "p"},
+        imap_credentials={
+            "imap_server": "imap.test",
+            "imap_port": 993,
+            "use_ssl": True,
+            "username": "u",
+            "password": "p",
+        },
     )
-    settings.SALT_KEY = ["wrong"]
-    with mock.patch("core.services.importer.imap.IMAPConnectionManager") as imap:
+    right_key, settings.SALT_KEY = settings.SALT_KEY, ["wrong"]
+    limits = {enums.ImportSource.IMAP.value: 3}
+    with (
+        mock.patch("core.services.importer.imap.IMAPConnectionManager") as imap,
+        mock.patch.dict("core.services.importer.tasks.STUCK_RETRY_LIMITS", limits),
+    ):
+        imap.side_effect = TimeoutError
+        # More runs than an import can be stuck for.
+        for _ in range(4):
+            assert run_import_task(str(channel.id))["status"] == "RETRY"
+        imap.assert_not_called()
+        assert _reload(channel).is_active
+
+        settings.SALT_KEY = right_key
         assert run_import_task(str(channel.id))["status"] == "RETRY"
-    imap.assert_not_called()
-    assert _reload(channel).is_active
+        imap.assert_called_once()
 
 
 def test_no_request_is_sent_without_the_credentials_of_a_calendar(settings):

@@ -944,6 +944,82 @@ def test_an_answer_too_large_is_refused_before_it_is_all_read():
     response.raw.close.assert_called_once_with()
 
 
+def _streamed(status_code, body, **headers):
+    """Return an answer as an adapter gives it, with its body not read yet."""
+    response = requests.Response()
+    response.status_code = status_code
+    response.headers.update(headers)
+    response.request = mock.Mock()
+    response.url = CALENDAR
+    response.raw = mock.Mock(spec=["read", "close", "_original_response"])
+    response.raw._original_response = None
+    response.raw.read.side_effect = body.read
+    return response
+
+
+def test_the_body_of_a_redirect_is_bounded_too():
+    """Requests reads it whole to prepare the next request, even if nothing follows."""
+    service = CalDAVService(url="http://caldav.example/")
+    body = io.BytesIO(b"x" * 1_000_000)
+    moved = _streamed(302, body, Location="/elsewhere")
+    with (
+        mock.patch("core.services.calendar.service.MAX_RESPONSE_BYTES", 100_000),
+        mock.patch("requests.adapters.HTTPAdapter.send", return_value=moved) as send,
+        pytest.raises(CalDAVError, match="too large"),
+    ):
+        service._get_resource(CALENDAR + "event.ics")
+
+    send.assert_called_once()
+    assert body.tell() < 200_000
+
+
+@pytest.mark.parametrize("status_code", [429, 503])
+def test_a_large_error_can_be_tried_again(status_code):
+    """Its body is not read."""
+    service = CalDAVService(url="http://caldav.example/")
+    body = io.BytesIO(b"x" * 1_000_000)
+    error = _streamed(status_code, body)
+    with (
+        mock.patch("core.services.calendar.service.MAX_RESPONSE_BYTES", 100_000),
+        mock.patch("requests.adapters.HTTPAdapter.send", return_value=error),
+        pytest.raises(CalDAVTransientError) as raised,
+    ):
+        service._request("GET", CALENDAR + "event.ics")
+
+    assert raised.value.status_code == status_code
+    assert body.tell() == 0
+    error.raw.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("with_another_copy", [False, True])
+def test_a_stored_event_with_an_unsafe_time_zone_is_not_said_missing(with_another_copy):
+    """A safe copy in the same calendar still gets the answer."""
+    unsafe = SERIES.replace(
+        "BEGIN:VEVENT",
+        "BEGIN:VTIMEZONE\nTZID:X\nBEGIN:STANDARD\nDTSTART:20200101T000000\n"
+        "TZOFFSETFROM:+0000\nTZOFFSETTO:+0100\nRRULE:FREQ=MONTHLY;COUNT=2\n"
+        "END:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT",
+        1,
+    )
+    found = [(CALENDAR + "a.ics", '"1"', unsafe)]
+    if with_another_copy:
+        found.append((CALENDAR + "b.ics", '"2"', SERIES))
+    service = CalDAVService(url="http://caldav.example/")
+    with (
+        mock.patch.object(service, "list_calendars", return_value=[{"id": CALENDAR}]),
+        mock.patch.object(service, "_find_by_uid", return_value=found),
+        mock.patch.object(service, "_put_resource") as put,
+    ):
+        result = service.apply_reply(_reply((None, "ACCEPTED", 0)), ATTENDEE)
+
+    if with_another_copy:
+        assert result == {"applied": True, "reason": "applied"}
+        assert put.call_args.args[0] == CALENDAR + "b.ics"
+    else:
+        assert result == {"applied": False, "reason": "unsafe-time-zone"}
+        put.assert_not_called()
+
+
 def _xml_answer(text):
     response = requests.Response()
     response.status_code = 200

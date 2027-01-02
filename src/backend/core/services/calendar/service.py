@@ -48,6 +48,7 @@ from core.services.calendar.reply_order import (
 )
 from core.services.calendar.untrusted_ics import UnsafeTimeZoneError, parse_ics
 from core.services.ssrf import (
+    NoRedirectSession,
     SSRFProtectedAdapter,
     SSRFValidationError,
     validate_hostname,
@@ -63,6 +64,9 @@ CALDAV_TIMEOUT = 20
 CALDAV_TIME_LIMIT = 60
 # The server may be one a user configured.
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+
+# Why ``apply_reply`` leaves an event that ``parse_ics`` refuses.
+UNSAFE_TIME_ZONE = "unsafe-time-zone"
 
 DAV_NS = "DAV:"
 CALDAV_NS = "urn:ietf:params:xml:ns:caldav"
@@ -253,7 +257,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
 
     @property
     def session(self):
-        """Lazily-created ``requests.Session`` with auth and headers applied.
+        """Lazily-created ``NoRedirectSession`` with auth and headers applied.
 
         When ``ssrf_protect`` is True (per-mailbox channels — URL is
         user-supplied and untrusted), an ``SSRFProtectedAdapter`` is
@@ -265,7 +269,7 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
         guarantee.
         """
         if self._session is None:
-            s = requests.Session()
+            s = NoRedirectSession()
             if self.username or self.password:
                 s.auth = (self.username, self.password)
             s.headers.update(self.extra_headers)
@@ -339,13 +343,16 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                     self.deadline, time.monotonic() + CALDAV_TIME_LIMIT
                 )
             resp = session.request(method, url, stream=True, **kwargs)
-            _load_body(resp)
+            # The body of an error is not used: its size must not hide the status.
+            if resp.status_code < 400:
+                _load_body(resp)
         except requests.exceptions.RequestException as exc:
             # Surface network-level failures (timeout, connection reset, DNS,
             # SSL) as CalDAVError so callers can handle them uniformly with
             # protocol errors instead of leaking ``requests`` exceptions.
             raise CalDAVTransientError(f"{method} {url} failed: {exc}") from exc
         if resp.status_code >= 400:
+            resp.close()
             transient = resp.status_code == 429 or resp.status_code >= 500
             raise (CalDAVTransientError if transient else CalDAVError)(
                 f"{method} {url} failed: HTTP {resp.status_code}",
@@ -1035,12 +1042,16 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
             reply, received_at=received_at, organizer=attendee_key(organizer_email)
         )
 
+        reason = ReplyOutcome.NO_MATCHING_EVENT
         for calendar in self._organizer_calendars(reply.organizer):
             for resource_url, etag, stored_ics in self._find_by_uid(
                 calendar["id"], reply.uid
             ):
                 try:
                     stored = parse_ics(stored_ics)
+                except UnsafeTimeZoneError:
+                    reason = UNSAFE_TIME_ZONE
+                    continue
                 except Exception:  # pylint: disable=broad-exception-caught
                     logger.debug("Skipping unparseable stored event", exc_info=True)
                     continue
@@ -1050,8 +1061,13 @@ class CalDAVService:  # pylint: disable=too-many-instance-attributes
                     continue
                 return self._apply_reply_to_resource(resource_url, stored, etag, reply)
 
-        logger.info("No stored event matches iTIP REPLY UID %r", reply.uid)
-        return {"applied": False, "reason": ReplyOutcome.NO_MATCHING_EVENT}
+        if reason == UNSAFE_TIME_ZONE:
+            logger.warning(
+                "iTIP REPLY not applied: the time zone of the stored event is unsafe"
+            )
+        else:
+            logger.info("No stored event matches iTIP REPLY UID %r", reply.uid)
+        return {"applied": False, "reason": reason}
 
     def _organizer_calendars(self, organizer):
         """Return the writable calendars that can be of ``organizer``.

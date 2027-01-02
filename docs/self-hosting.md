@@ -251,6 +251,9 @@ keys of the day it was saved, so the previous key must stay configured until
 every value is encrypted again. The blobs and the OIDC refresh tokens have their
 own keys.
 
+If the current `DJANGO_SECRET_KEY` holds a comma, or starts or ends with a space,
+do not change it: `DJANGO_SECRET_KEY_FALLBACKS` cannot list it.
+
 To change `DJANGO_SECRET_KEY` without downtime:
 
 1. Deploy with the new key in `DJANGO_SECRET_KEY_FALLBACKS`, so that every
@@ -276,6 +279,9 @@ To change `DJANGO_SECRET_KEY` without downtime:
 
 To change `SALT_KEY`, the steps are the same with a single list, whose first key
 encrypts: `old,new` in step 1, `new,old` in step 2, then `new`.
+
+If `SALT_KEY` or `DJANGO_SECRET_KEY_FALLBACKS` already hold other previous keys,
+keep them all until step 5: some values may still use them.
 
 - **Keep the previous key in a safe place**: an older database backup needs it.
 - **If a value is unreadable**, no configured key decrypts it. It is left as it

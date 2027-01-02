@@ -222,6 +222,17 @@ class SSRFProtectedAdapter(TotalTimeoutAdapter):
         )
 
 
+class NoRedirectSession(requests.Session):
+    """A Session that leaves the redirects alone.
+
+    With ``allow_redirects=False``, Requests still prepares the next request,
+    and for that loads the whole body of the redirect, even with ``stream``.
+    """
+
+    def get_redirect_target(self, resp):
+        return None
+
+
 class SSRFSafeSession:
     """HTTP Session with built-in SSRF protection.
 
@@ -288,7 +299,7 @@ class SSRFSafeSession:
     ) -> tuple[requests.Session, str]:
         """Return an SSRF-pinned Session bound to ``url``'s validated IP."""
         validated_ip, hostname, scheme, port = self._validate_and_unpack(url)
-        session = requests.Session()
+        session = NoRedirectSession()
         adapter = SSRFProtectedAdapter(
             dest_ip=validated_ip,
             dest_port=port,
@@ -337,15 +348,9 @@ class SSRFSafeSession:
         for _ in range(MAX_REDIRECTS + 1):
             session, _ = self._pinned_session(current_url, deadline)
 
-            try:
-                response = getattr(session, method)(
-                    current_url, timeout=timeout, allow_redirects=False, **kwargs
-                )
-            except ValueError as exc:
-                if isinstance(exc, requests.RequestException):
-                    raise
-                # requests reads a Location even when it does not follow it.
-                raise requests.exceptions.InvalidURL("Invalid redirect") from exc
+            response = getattr(session, method)(
+                current_url, timeout=timeout, allow_redirects=False, **kwargs
+            )
 
             if response.status_code not in REDIRECT_STATUS_CODES:
                 return response
@@ -356,9 +361,12 @@ class SSRFSafeSession:
                 return response
 
             try:
+                # http.client reads the headers as latin-1, a URL is in UTF-8.
+                location = location.encode("latin-1").decode("utf-8")
                 next_url = urljoin(current_url, location)
             except ValueError as exc:
-                raise SSRFValidationError("Invalid redirect URL") from exc
+                response.close()
+                raise requests.exceptions.InvalidURL("Invalid redirect") from exc
             # Refuse an HTTPS→HTTP downgrade: a redirect must not silently drop
             # the connection from TLS to cleartext. Same-scheme or an HTTP→HTTPS
             # upgrade is fine.
