@@ -199,16 +199,14 @@ start-deps: $(KEYCLOAK_THEME_JAR) ## start the slow infra deps (postgres, redis,
 .PHONY: start-deps
 
 # Fail fast (before booting a broken stack) when the project has not been
-# bootstrapped: `make bootstrap` creates the gitignored env files and installs
-# the frontend dependencies. start/start-full depend on this.
+# bootstrapped: `make bootstrap` creates the gitignored env files.
+# start/start-full depend on this.
 check-bootstrapped:
 	@test -f deploy/env/backend.local || { \
 		printf "\n$(BOLD)✗ Not bootstrapped$(RESET): env files are missing.\n  Run $(BOLD)make bootstrap$(RESET) first.\n\n" >&2; exit 1; }
-	@test -d src/frontend/node_modules/.bin || { \
-		printf "\n$(BOLD)✗ Not bootstrapped$(RESET): frontend dependencies are not installed.\n  Run $(BOLD)make bootstrap$(RESET) first.\n\n" >&2; exit 1; }
 .PHONY: check-bootstrapped
 
-start: check-bootstrapped build-python-base $(KEYCLOAK_THEME_JAR) ## start the light dev stack (backend, worker, frontend, keycloak, postgresql, redis)
+start: check-bootstrapped install-frozen-front build-python-base $(KEYCLOAK_THEME_JAR) ## start the light dev stack (backend, worker, frontend, keycloak, postgresql, redis)
 	@$(COMPOSE) stop backend-dev worker-dev worker-ui opensearch objectstorage mailcatcher mta-in-py mpa >/dev/null 2>&1 || true
 	@$(COMPOSE) up --build -d --wait \
 		postgresql \
@@ -219,7 +217,7 @@ start: check-bootstrapped build-python-base $(KEYCLOAK_THEME_JAR) ## start the l
 		worker-dev-light
 .PHONY: start
 
-start-full: check-bootstrapped build-python-base $(KEYCLOAK_THEME_JAR) ## start the full dev stack (adds OpenSearch, object storage, mailcatcher and the MTAs)
+start-full: check-bootstrapped install-frozen-front build-python-base $(KEYCLOAK_THEME_JAR) ## start the full dev stack (adds OpenSearch, object storage, mailcatcher and the MTAs)
 	@$(COMPOSE) stop backend-dev-light worker-dev-light >/dev/null 2>&1 || true
 	@$(COMPOSE) up --build -d --wait \
 		postgresql \
@@ -736,24 +734,37 @@ help:
 .PHONY: help
 
 shell-front: ## open a shell in the frontend container
-	@$(COMPOSE) run --rm --build frontend-tools /bin/sh
+	@$(COMPOSE) run --rm --build --entrypoint /bin/sh frontend-tools
 .PHONY: shell-front
 
 # Front
-install-front: ## install the frontend locally (freezes the lockfile, then runs the dependency guardrail)
+# The packages are in the frontend-node-modules volume, not on the host. Docker mounts it on
+# src/frontend/node_modules, which it would create as root on Linux.
+# The containers install them when they start, if the lockfile changed: see with-packages.sh.
+src/frontend/node_modules:
+	@mkdir -p $@
+
+install-front: src/frontend/node_modules ## install the frontend locally (freezes the lockfile, then runs the dependency guardrail)
 	@args="$(filter-out $@,$(MAKECMDGOALS))" && \
-	$(COMPOSE) run --rm --build frontend-tools npm install $${args:-${1}}
+	$(COMPOSE) run --rm --build --entrypoint npm frontend-tools install --package-lock-only $${args:-${1}}
 	@$(COMPOSE) run --rm frontend-tools npm run check:deps
 .PHONY: install-front
 
-install-frozen-front: ## install the frontend locally, following the frozen lockfile
-	@echo "Installing frontend dependencies, this might take a few minutes..."
-	@$(COMPOSE) run --rm --build frontend-tools npm ci
+install-frozen-front: src/frontend/node_modules ## install the frontend locally if the lockfile changed
+	@$(COMPOSE) run --rm --build frontend-tools true
 .PHONY: install-frozen-front
 
-install-frozen-front-amd64: ## install the frontend locally, following the frozen lockfile
-	@$(COMPOSE) run --rm --build frontend-tools-amd64 npm ci
+install-frozen-front-amd64: src/frontend/node_modules ## install the frontend locally if the lockfile changed
+	@$(COMPOSE) run --rm --build frontend-tools-amd64 true
 .PHONY: install-frozen-front-amd64
+
+# Only for an IDE or a native mobile build. npm writes this file at the end of an install.
+src/frontend/node_modules/.package-lock.json: src/frontend/package-lock.json
+	@mkdir -p $(@D)
+	@$(COMPOSE) run --rm --build frontend-mobile-native npm ci
+
+install-front-host: src/frontend/node_modules/.package-lock.json ## install the frontend packages on the host too, for an IDE
+.PHONY: install-front-host
 
 build-front: ## build the frontend locally
 	@$(COMPOSE) run --rm --build -e SOURCE_VERSION=$(MOBILE_OTA_BUILD_ID) frontend-tools npm run build
@@ -771,14 +782,14 @@ build-front: ## build the frontend locally
 # instead of the timestamp fallback — the id then matches the OTA manifest's.
 MOBILE_OTA_BUILD_ID ?= $(shell git rev-parse --short=8 HEAD)
 
-# Mobile (Capacitor). The web bundle is built in a container (frontend-mobile,
+# Mobile (Capacitor). The web bundle is built in a container (frontend-mobile-native,
 # which carries the env_file so the NEXT_PUBLIC_* vars are inlined) and synced
 # into the native projects. The sync (not a bare copy) also regenerates the
 # gitignored capacitor-cordova-android-plugins/ scaffolding that Gradle needs,
 # so always run `make mobile-build` after a fresh checkout. The native compile /
 # IDE / device steps are macOS- and SDK-bound, so they stay on the host; they
-# read the dependencies straight from src/frontend/node_modules, which the
-# container shares through the bind mount.
+# read the dependencies straight from src/frontend/node_modules, which this
+# target installs when the lockfile changed.
 # MOBILE_OTA_BUILD_ID is passed so `cap sync` stamps it as the builtin bundle version
 # (capacitor.config.ts), letting the OTA freshness check match a same-commit
 # manifest instead of re-downloading on first launch.
@@ -789,8 +800,8 @@ MOBILE_OTA_BUILD_ID ?= $(shell git rev-parse --short=8 HEAD)
 #
 # Hot reload: MOBILE_DEV_SERVER_URL (frontend env files, set by default in dev)
 # is baked as the WebView's server.url at `cap sync` — see docs/mobile.md.
-mobile-build: ## build the web bundle and sync it + native plugins into the projects (container, env-aware)
-	@$(COMPOSE) run --rm --build -e MOBILE_OTA_BUILD_ID=$(MOBILE_OTA_BUILD_ID) -e SOURCE_VERSION=$(MOBILE_OTA_BUILD_ID) -e MOBILE_VERSION_CODE=$(MOBILE_VERSION_CODE) frontend-mobile npm run mobile:build
+mobile-build: src/frontend/node_modules/.package-lock.json ## build the web bundle and sync it + native plugins into the projects (container, env-aware)
+	@$(COMPOSE) run --rm --build -e MOBILE_OTA_BUILD_ID=$(MOBILE_OTA_BUILD_ID) -e SOURCE_VERSION=$(MOBILE_OTA_BUILD_ID) -e MOBILE_VERSION_CODE=$(MOBILE_VERSION_CODE) frontend-mobile-native npm run mobile:build
 .PHONY: mobile-build
 
 # Regenerate the native app icons and splashscreens from src/frontend/assets/

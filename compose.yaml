@@ -352,9 +352,9 @@ services:
     build:
       context: ./src/frontend
       dockerfile: Dockerfile
-      # Lean image with no node_modules baked in — deps are installed into the
-      # bind-mounted source tree by `make install-frozen-front`.
-      target: frontend-dev-base
+      # Lean image with no node_modules baked in: scripts/with-packages.sh
+      # installs them in the frontend-node-modules volume.
+      target: frontend-dev
       args:
         DOCKER_USER: ${DOCKER_USER:-1000}
 
@@ -363,15 +363,12 @@ services:
     env_file:
       - deploy/env/frontend.defaults
       - deploy/env/frontend.local
+    entrypoint: ["sh", "scripts/with-packages.sh"]
     command: ["npm", "run", "dev"]
     volumes:
-      # node_modules deliberately stays inside this bind mount. Moving it to a
-      # named volume makes installs faster, but the volume then masks the path
-      # on the host side, leaving src/frontend/node_modules empty — and the IDE
-      # (TypeScript, ESLint) and the native mobile builds (Gradle, Xcode/SPM,
-      # which resolve ../node_modules/@capacitor/*) read it from there. Mirroring
-      # the tree back out costs more than the install ever saved.
       - ./src/frontend/:/home/frontend/
+      # Not on the host. `make install-front-host` is for those who need it there.
+      - frontend-node-modules:/home/frontend/node_modules
     ports:
       - "8900:3000"
 
@@ -379,11 +376,11 @@ services:
     extends: frontend-base
     profiles:
       - frontend-tools
+    entrypoint: ["sh", "scripts/with-packages.sh"]
     volumes:
       - ./src/backend/core/api/openapi.json:/home/backend/core/api/openapi.json
-      # `make install-frozen-front` runs here, so it installs straight into the
-      # host tree that frontend-dev and the native builds consume.
       - ./src/frontend/:/home/frontend/
+      - frontend-node-modules:/home/frontend/node_modules
 
   frontend-tools-amd64:
     extends: frontend-tools
@@ -393,7 +390,9 @@ services:
   # the NEXT_PUBLIC_* vars Vite inlines at build time are present (frontend-tools
   # has none). The native projects (android/, ios/) are written back to the host
   # through the mount; the native compile (gradle/xcode) stays a host step.
-  frontend-mobile:
+  # It uses the node_modules of the host: Gradle and Xcode read the Capacitor
+  # plugins there, at the paths that `cap sync` writes in the native projects.
+  frontend-mobile-native:
     extends: frontend-base
     profiles:
       - frontend-tools
@@ -407,7 +406,7 @@ services:
     entrypoint:
       - /bin/sh
       - -c
-      - 'grep -q ":x:$$(id -u):" /etc/passwd || echo "builder:x:$$(id -u):0::/home/frontend:/bin/sh" >> /etc/passwd; exec "$$@"'
+      - &register-uid 'grep -q ":x:$$(id -u):" /etc/passwd || echo "builder:x:$$(id -u):0::/home/frontend:/bin/sh" >> /etc/passwd; exec "$$@"'
       - --
     # The Capacitor CLI writes its config under $HOME/.config. HOME is unset for
     # the arbitrary uid, so it falls back to "/" and fails with EACCES on
@@ -419,11 +418,14 @@ services:
       - deploy/env/frontend.defaults
       - deploy/env/frontend.local
     volumes:
-      # `cap sync` runs here and bakes the plugin paths it resolves into the
-      # committed native project files (Package.swift, capacitor.settings.gradle),
-      # which Xcode and Gradle then read from the host. Both sides must therefore
-      # resolve to the same node_modules — hence no masking volume here.
       - ./src/frontend/:/home/frontend/
+
+  # Same, for what needs no native build: icons and OTA bundles.
+  frontend-mobile:
+    extends: frontend-mobile-native
+    entrypoint: ["/bin/sh", "-c", *register-uid, "--", "sh", "scripts/with-packages.sh"]
+    volumes:
+      - frontend-node-modules:/home/frontend/node_modules
 
   crowdin:
     image: crowdin/cli:4.11.0@sha256:9b32eafcfd8ba4b5183bd601bfeb8a65b0d338f2d2fc36df155f4845ee244eff
@@ -592,5 +594,6 @@ services:
       - jmap-email-hypothesis:/app/.hypothesis
 
 volumes:
+  frontend-node-modules:
   jmap-email-hypothesis:
   objectstorage-data:
