@@ -90,6 +90,7 @@ CLAUDE.md
 # Various
 .turbo
 compose.override.yaml
+/tmp/
 
 # Messages
 .aws
