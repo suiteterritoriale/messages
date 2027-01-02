@@ -60,6 +60,17 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 logger = logging.getLogger(__name__)
 
 
+# TODO: replace this module with lasuite.encrypted_fields, once django-lasuite
+# is upgraded to a version that has it. EncryptedTextField and
+# EncryptedJSONStringValuesField keep their names and their format. Its
+# UnreadableValue is true, and using it raises an error. Before switching:
+# - ChannelApiKeyAuthentication must refuse a channel whose settings are
+#   unreadable, and get_imap_username() return None for it. Both rely on
+#   ``encrypted_settings or {}``, and would answer with a server error.
+# - Keep the tests of these fields, and update those that expect an
+#   UnreadableValue to be false, core.fields as the path of the classes, or a
+#   search to find nothing instead of raising a FieldError.
+# - Remove our reencrypt_fields command: lasuite.encrypted_fields has its own.
 class UnreadableValue(str):
     """What the database holds when no key decrypts it.
 
